@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "CLI connections",
-    "description": "dsh-workbench plugin: exposes the AI CLIs already signed in on this machine and inside WSL distros (Claude Code, Codex, Google Antigravity, Cursor, Grok Build) as model providers. Switch between Windows and each WSL distro independently in Settings → CLI connections; inside a WSL Linux DSH Host, only that distro's native Linux CLIs are detected (Windows /mnt/* interop paths are filtered out). Each card supports Install/Update, expands to all available models, and shows account quotas when reported.",
+    "description": "dsh-workbench plugin: exposes the AI CLIs already signed in on this machine and inside WSL distros (Claude Code, Codex, Google Antigravity, Grok Build) as model providers. Switch between Windows and each WSL distro independently in Settings → CLI connections; inside a WSL Linux DSH Host, only that distro's native Linux CLIs are detected (Windows /mnt/* interop paths are filtered out). Each card supports Install/Update, expands to all available models, shows extensions (skills, plugins, MCP), and shows account quotas when reported.",
     "detail": "docs/DETAIL.md"
   }
 }

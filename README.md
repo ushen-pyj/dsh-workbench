@@ -4,8 +4,8 @@ DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发�
 
 | 插件 | 包名 | 作用 |
 | --- | --- | --- |
-| [`plugins/cli-bridge`](plugins/cli-bridge/README.md) | `@dsh-workbench/cli-bridge` | 把本机及各 WSL 发行版内已登录的 AI 厂商 CLI（Claude Code、Codex、Google Antigravity、Cursor、Grok Build）注册为 DSH 可选模型；设置里支持 Windows / WSL 分环境独立管理、查看可用模型与额度，并支持图片输入与过程显示 |
-| [`plugins/wsl-bridge`](plugins/wsl-bridge/README.md) | `@dsh-workbench/wsl-bridge` | Remote-WSL（方案 C）：在各 WSL 发行版内一键部署并运行原生 Linux DSH Host（自动同步安装 `cli-bridge`）；接管「新加工作区」直选 Windows 或 WSL 目录；自定义 WSL 工作区图标配色与发行版徽章；侧边栏新增 WSL 远程工作台可直接嵌入或新标签页打开 Linux Host |
+| [`plugins/cli-bridge`](plugins/cli-bridge/README.md) | `@dsh-workbench/cli-bridge` | 把本机及各 WSL 发行版内已登录的 AI 厂商 CLI（Claude Code、Codex、Google Antigravity、Grok Build）注册为 DSH 可选模型；设置里支持 Windows / WSL 分环境独立管理、查看可用模型、扩展（技能/插件/MCP）与额度，并支持图片输入与过程显示 |
+| [`plugins/wsl-bridge`](plugins/wsl-bridge/README.md) | `@dsh-workbench/wsl-bridge` | WSL 连接：在各 WSL 发行版内一键部署并运行原生 Linux DSH Host（自动同步安装 `cli-bridge`）；接管「新加工作区」直选 Windows 或 WSL 目录；自定义 WSL 工作区图标配色与发行版徽章；侧边栏新增 WSL 远程工作台可直接嵌入或新标签页打开 Linux Host |
 
 ## 安装到 DSH
 
@@ -19,24 +19,46 @@ DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发�
 
 安装的是**目录链接**（pnpm `link:` → 一个 Junction），不是拷贝：改本仓库文件就等于改已安装的插件，见下节。
 
+## 开发与构建
+
+仓库根目录使用 `esbuild` 将各插件的模块化源码（`src/host/`、`src/client/` 及共享的 `shared/`）编译为自包含的零运行时依赖入口文件 `index.js` 和 `client.js`：
+
+```bash
+pnpm install   # 仅在仓库根目录安装开发依赖 esbuild，各插件目录保持零 node_modules
+pnpm build     # 编译全部插件的 index.js 与 client.js（< 100ms）
+pnpm dev       # 监听源码变更自动重建
+pnpm test      # 运行单元测试与产物冒烟测试（node --test）
+```
+
 ## 改动何时生效
 
 | 改动的文件 | 生效方式 |
 | --- | --- |
-| `index.js`（Host 半边） | 模块只在插件激活时加载一次，**不会**热更。改完在「设置 → 插件」里把该插件禁用再启用，或重启 DSH |
-| `client.js`、`locale/*.json`、`icon.svg`、`docs/*` | 浏览器按需从磁盘取，**刷新页面**即可（禁用再启用也会重新拉取） |
+| `src/host/*` / `shared/*`（Host 半边） | 执行 `pnpm build`（或开着 `pnpm dev`）生成 `index.js`。Host 模块只在插件激活时加载一次，**不会**热更，在「设置 → 插件」里禁用再启用，或重启 DSH |
+| `src/client/*` / `shared/client/*`（浏览器半边） | 执行 `pnpm build`（或开着 `pnpm dev`）生成 `client.js`，**刷新页面**即可 |
+| `locale/*.json`、`icon.svg`、`docs/*` | 浏览器按需从磁盘取，**刷新页面**即可 |
 | `package.json`、`cordis.patch.yml` | 需要重新安装 / 重新加载插件条目，改包名要重新安装 |
 
 ## 目录约定
 
 ```
 .
+├── package.json             # 根开发脚本与 esbuild 依赖
+├── scripts/build.mjs        # 统一构建脚本（支持 --watch）
+├── shared/                  # 跨插件共享源码（构建期内联进产物，插件保持独立可分发）
+│   ├── wsl.js               # WSL 路径/编码/探测通用工具
+│   ├── http.js              # Loopback HTTP 鉴权与 JSON 工具
+│   └── client/              # 浏览器侧 React / i18n / nonce 请求封装
+├── tests/                   # node:test 单元测试与 bundle 冒烟测试
 ├── plugins/
-│   └── cli-bridge/          # 一个 bundle = 一个可安装目录
+│   └── <name>/              # 一个 bundle = 一个可独立安装目录
 │       ├── package.json     # name + dsh.bundle.patch(+ dsh.client)
 │       ├── cordis.patch.yml # Loader 插桩
-│       ├── index.js         # Host 半边
-│       ├── client.js        # 浏览器半边（window.__ModuleLoader__ 工厂）
+│       ├── src/
+│       │   ├── host/        # Host 半边模块化源码
+│       │   └── client/      # 浏览器半边模块化源码（支持 JSX 与独立 .css）
+│       ├── index.js         # 构建产物：Host 入口（ESM）
+│       ├── client.js        # 构建产物：浏览器入口（window.__ModuleLoader__ 工厂）
 │       ├── locale/*.json    # meta.title / meta.description
 │       ├── docs/            # 插件详情页文档与配图
 │       └── icon.svg

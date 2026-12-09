@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "dsh-workbench: Remote-WSL integration — runs native Linux DSH Hosts inside WSL distros, adds WSL workspaces directly from New Workspace, styles WSL workspace icons distinctly, and embeds WSL Host workbenches.",
+  "description": "dsh-workbench: WSL integration — runs native Linux DSH Hosts inside WSL distros, adds WSL workspaces directly from New Workspace, styles WSL workspace icons distinctly, and embeds WSL Host workbenches.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ushen-pyj/dsh-workbench.git",

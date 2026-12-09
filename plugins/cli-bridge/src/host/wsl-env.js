@@ -1,0 +1,913 @@
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
+import {
+  cleanOutput,
+  decodeWslBuffer,
+  HIDDEN_WSL_DISTROS,
+  readJson,
+  toWslUncPath,
+  WSL_CLEAN_PATH_SH,
+} from '../../../../shared/wsl.js'
+import { INSTALL_TIMEOUT_MS, ROUTE_PREFIX } from './constants.js'
+import {
+  parseCodexModelsCache,
+  parseCodexServiceTierValue,
+  parseModelList,
+  parseQuota,
+} from './parsers.js'
+import {
+  classifyUpdateOutcome,
+  conciseError,
+  displayLoginCommand,
+  isFile,
+  parseVersionLine,
+  pathDirs,
+  posixDirname,
+  psSingleQuote,
+  sameArgs,
+  shSingleQuote,
+  UNKNOWN_UPDATE_CMD_RE,
+  whichSync,
+} from './process.js'
+import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
+import { writeState } from './state.js'
+
+export function createWslEnvService(rt) {
+  const {
+    providers,
+    byRoute,
+    state,
+    timeoutMs,
+    contextWindow,
+    inFlightActions,
+    wslProbeCache,
+    services,
+    forgetModels,
+    wslRouteFor,
+    isWslConnected,
+    resolveRoute,
+  } = rt
+
+  function runWslCapture(args, timeoutMs = 15_000, stdinText) {
+    const cleanArgs = args.map((arg) => (typeof arg === 'string' ? arg.replace(/\r\n/g, '\n').replace(/\r/g, '\n') : arg))
+    return new Promise((resolveWait) => {
+      const outChunks = []
+      const errChunks = []
+      let child
+      try {
+        child = spawn('wsl.exe', cleanArgs, {
+          stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: { ...process.env, WSL_UTF8: '1' },
+        })
+      } catch (error) {
+        resolveWait({ ok: false, out: '', err: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      if (stdinText !== undefined && child.stdin !== null) {
+        child.stdin.on('error', () => {})
+        child.stdin.end(String(stdinText).replace(/\r\n/g, '\n').replace(/\r/g, '\n'), 'utf8')
+      }
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { child.kill() } catch { /* ignore */ }
+        resolveWait({
+          ok: false,
+          out: cleanOutput(decodeWslBuffer(Buffer.concat(outChunks))),
+          err: `Timed out after ${Math.round(timeoutMs / 1000)}s`,
+        })
+      }, timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+      child.stdout.on('data', (chunk) => outChunks.push(chunk))
+      child.stderr.on('data', (chunk) => errChunks.push(chunk))
+      child.on('error', (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveWait({ ok: false, out: '', err: error.message })
+      })
+      child.on('close', (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveWait({
+          ok: code === 0,
+          out: cleanOutput(decodeWslBuffer(Buffer.concat(outChunks))),
+          err: cleanOutput(decodeWslBuffer(Buffer.concat(errChunks))),
+        })
+      })
+    })
+  }
+
+  async function refreshWslDistros() {
+    if (process.platform !== 'win32') return []
+    const res = await runWslCapture(['-l', '-v'], 8000)
+    if (!res.ok) return rt.getCachedWslDistros()
+    const rows = []
+    for (const rawLine of res.out.split('\n')) {
+      const trimmed = rawLine.trim()
+      const match = /^(\*)?\s*(.+?)\s{2,}(\S+)\s+(\d+)\s*$/.exec(trimmed)
+      if (match === null) continue
+      const name = match[2].trim()
+      if (name === '' || HIDDEN_WSL_DISTROS.has(name.toLowerCase())) continue
+      rows.push({
+        name,
+        state: match[3].trim(),
+        running: /^running$/i.test(match[3].trim()),
+        version: Number(match[4]),
+        isDefault: match[1] === '*',
+      })
+    }
+    rt.setCachedWslDistros(rows)
+    services.stream.registerWslRoutes()
+    return rows
+  }
+
+  function validWslDistro(distro) {
+    return typeof distro === 'string' && rt.getCachedWslDistros().some((d) => d.name === distro)
+  }
+
+  /** Sync connected CLI state & fast mode from Windows into WSL `$HOME/.dsh/dsh-workbench/cli-bridge.json`. */
+  async function syncWslRemoteState(distro) {
+    if (!validWslDistro(distro)) return
+    const connectedMap = {}
+    for (const [providerId, enabled] of Object.entries(state.wslConnected?.[distro] ?? {})) {
+      if (enabled === true) connectedMap[`${ROUTE_PREFIX}${providerId}`] = true
+    }
+    const fastModeMap = {}
+    for (const provider of providers) {
+      if (provider.supportsFastMode !== true) continue
+      const wslRoute = wslRouteFor(distro, provider.id)
+      if (typeof state.fastMode?.[wslRoute] === 'boolean') {
+        fastModeMap[provider.route] = state.fastMode[wslRoute]
+      }
+    }
+    const payload = Object.keys(fastModeMap).length > 0
+      ? { connected: connectedMap, fastMode: fastModeMap }
+      : { connected: connectedMap }
+    const script = 'mkdir -p "$HOME/.dsh/dsh-workbench" && cat > "$HOME/.dsh/dsh-workbench/cli-bridge.json"'
+    await runWslCapture(['-d', distro, '--', 'sh', '-c', script], 8000, JSON.stringify(payload, null, 2))
+  }
+
+  /** Probe every provider inside one WSL distro (filtering out Windows /mnt/* interop paths). */
+  async function probeWslDistro(distro) {
+    if (process.platform !== 'win32') return null
+    if (!validWslDistro(distro)) await refreshWslDistros()
+    if (!validWslDistro(distro)) return null
+
+    // Batch-discover binPath, credentialPath, and existing WSL cli-bridge.json state in one shell call.
+    const lines = [WSL_CLEAN_PATH_SH, 'printf "HOME=%s\\n" "$HOME"']
+    for (const provider of providers) {
+      const bins = provider.bin.map((b) => JSON.stringify(b)).join(' ')
+      const creds = (provider.credentialPaths ?? []).map((c) => JSON.stringify(c)).join(' ')
+      const envCreds = (provider.envCredentials ?? []).map((e) => JSON.stringify(e)).join(' ')
+      lines.push(
+        `b=""`,
+        `for n in ${bins}; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then b="$p"; break; fi; done`,
+        `c=""`,
+        `for rel in ${creds}; do if [ -e "$HOME/$rel" ]; then c="$HOME/$rel"; break; fi; done`,
+        ...(envCreds ? [`if [ -z "$c" ]; then for ev in ${envCreds}; do eval "_val=\\$$ev"; if [ -n "$_val" ]; then c="env:$ev"; break; fi; done; fi`] : []),
+        `printf "PROV=%s\\t%s\\t%s\\n" ${JSON.stringify(provider.id)} "$b" "$c"`,
+      )
+    }
+    lines.push(
+      'if [ -f "$HOME/.dsh/dsh-workbench/cli-bridge.json" ]; then printf "STATE_JSON="; tr -d "\\n" < "$HOME/.dsh/dsh-workbench/cli-bridge.json"; printf "\\n"; fi',
+      'if [ -f "$HOME/.codex/models_cache.json" ]; then',
+      '  _cm=""',
+      '  if command -v python3 >/dev/null 2>&1; then',
+      '    _cm=$(python3 -c \'import json,os; d=json.load(open(os.path.expanduser("~/.codex/models_cache.json"))); print(json.dumps([{"id":m["slug"],"name":m.get("display_name") or m["slug"],"reasoningEfforts":[x.get("effort") for x in (m.get("supported_reasoning_levels") or []) if isinstance(x,dict) and x.get("effort")],"contextWindow":m.get("context_window"),"service_tiers":m.get("service_tiers"),"additional_speed_tiers":m.get("additional_speed_tiers")} for m in d.get("models",[]) if isinstance(m,dict) and m.get("slug") and m.get("visibility")!="hide"]))\' 2>/dev/null || true)',
+      '  elif command -v node >/dev/null 2>&1; then',
+      '    _cm=$(node -e \'const fs=require("fs"),os=require("os"); const d=JSON.parse(fs.readFileSync(os.homedir()+"/.codex/models_cache.json","utf8")); console.log(JSON.stringify((d.models||[]).filter(m=>m&&m.slug&&m.visibility!=="hide").map(m=>({id:m.slug,name:m.display_name||m.slug,reasoningEfforts:(m.supported_reasoning_levels||[]).map(x=>x&&x.effort).filter(Boolean),contextWindow:m.context_window,service_tiers:m.service_tiers,additional_speed_tiers:m.additional_speed_tiers}))))\' 2>/dev/null || true)',
+      '  fi',
+      '  [ -n "$_cm" ] && printf "CODEX_MODELS=%s\\n" "$_cm"',
+      'fi',
+      'if [ -f "$HOME/.codex/config.toml" ]; then',
+      '  _cst=$(awk \'/^[[:space:]]*\\[/{exit} /^[[:space:]]*service_tier[[:space:]]*=/{sub(/^[^=]*=[[:space:]]*/,""); sub(/[[:space:]]*(#.*)?$/,""); gsub(/["\\047[:space:]]/,""); print; exit}\' "$HOME/.codex/config.toml" 2>/dev/null || true)',
+      '  [ -n "$_cst" ] && printf "CODEX_SERVICE_TIER=%s\\n" "$_cst"',
+      'fi',
+    )
+    const batch = await runWslCapture(['-d', distro, '--', 'sh', '-s'], 15_000, lines.join('\n'))
+    if (!batch.ok) return null
+
+    let wslHome = null
+    let wslCodexModels = []
+    let wslCodexConfigFastMode = null
+    const foundById = new Map()
+    for (const line of batch.out.split('\n')) {
+      if (line.startsWith('HOME=')) {
+        wslHome = line.slice(5).trim()
+      } else if (line.startsWith('CODEX_MODELS=')) {
+        wslCodexModels = parseCodexModelsCache(line.slice(13).trim())
+      } else if (line.startsWith('CODEX_SERVICE_TIER=')) {
+        wslCodexConfigFastMode = parseCodexServiceTierValue(line.slice(19).trim())
+      } else if (line.startsWith('PROV=')) {
+        const parts = line.slice(5).split('\t')
+        foundById.set(parts[0], {
+          binPath: parts[1] ? parts[1].trim() : null,
+          credentialPath: parts[2] ? parts[2].trim() : null,
+        })
+      } else if (line.startsWith('STATE_JSON=')) {
+        try {
+          const remoteState = JSON.parse(line.slice(11))
+          let changed = false
+          if (remoteState?.connected !== null && typeof remoteState?.connected === 'object') {
+            for (const provider of providers) {
+              if (remoteState.connected[provider.route] === true && !isWslConnected(distro, provider.id)) {
+                state.wslConnected[distro] = state.wslConnected[distro] ?? {}
+                state.wslConnected[distro][provider.id] = true
+                changed = true
+              }
+            }
+          }
+          if (remoteState?.fastMode !== null && typeof remoteState?.fastMode === 'object') {
+            state.fastMode = state.fastMode ?? {}
+            for (const provider of providers) {
+              if (provider.supportsFastMode !== true) continue
+              const wslRoute = wslRouteFor(distro, provider.id)
+              if (typeof remoteState.fastMode[provider.route] === 'boolean' && typeof state.fastMode[wslRoute] !== 'boolean') {
+                state.fastMode[wslRoute] = remoteState.fastMode[provider.route]
+                changed = true
+              }
+            }
+          }
+          if (changed) {
+            writeState(state)
+            services.stream.registerWslRoutes()
+          }
+        } catch {
+          /* ignore malformed remote json */
+        }
+      }
+    }
+
+    const resultMap = {}
+    await Promise.all(providers.map(async (provider) => {
+      const base = foundById.get(provider.id) ?? { binPath: null, credentialPath: null }
+      let binPath = base.binPath
+      let version = null
+      let broken = false
+      let discovered = []
+      let signedIn = null
+      let quota = []
+
+      if (binPath !== null) {
+        const verRun = await runWslCapture(['-d', distro, '--', binPath, '--version'], 8000)
+        const verCombined = cleanOutput(`${verRun.out}\n${verRun.err}`)
+        if (!verRun.ok && BROKEN_STUB_RE.test(verCombined)) {
+          broken = true
+          binPath = null
+        } else {
+          version = parseVersionLine(verRun.out || verRun.err)
+          let discoverRun = null
+          if (provider.discoverArgs !== undefined) {
+            discoverRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.discoverArgs], 15_000)
+            if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
+          }
+          if (discovered.length === 0 && provider.id === 'codex' && wslCodexModels.length > 0) {
+            discovered = wslCodexModels
+          }
+          let probeRun = null
+          if (provider.probeArgs !== undefined) {
+            probeRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.probeArgs], 20_000)
+            signedIn = parseSignInProbe(probeRun)
+          } else if (discoverRun !== null) {
+            const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
+            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
+              signedIn = false
+            } else if (discoverRun.ok && discovered.length > 0) {
+              signedIn = true
+            }
+          }
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
+              ? probeRun
+              : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
+            if (usageRun.ok) quota = parseQuota(usageRun.out)
+          } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
+            quota = await services.detection.fetchCodexQuota(binPath, provider, distro)
+          }
+        }
+      }
+
+      resultMap[provider.id] = {
+        binPath,
+        credentialPath: base.credentialPath,
+        version,
+        broken,
+        discovered,
+        signedIn,
+        quota,
+        quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+        configFastMode: provider.id === 'codex' ? wslCodexConfigFastMode : null,
+      }
+      if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id))
+    }))
+
+    const entry = { probedAt: Date.now(), home: wslHome, providers: resultMap }
+    wslProbeCache.set(distro, entry)
+    for (const provider of providers) {
+      const info = resultMap[provider.id]
+      if ((info?.discovered?.length ?? 0) > 0 || isWslConnected(distro, provider.id)) {
+        try { ctx.emit('llm/models-updated', wslRouteFor(distro, provider.id)) } catch { /* ignore */ }
+      }
+    }
+    return entry
+  }
+
+  /** Fast single-provider probe inside one WSL distro (used while watching sign-in completion). */
+  async function refreshWslProvider(distro, provider) {
+    if (process.platform !== 'win32') return null
+    if (!validWslDistro(distro)) await refreshWslDistros()
+    if (!validWslDistro(distro)) return null
+    const existingEntry = wslProbeCache.get(distro)
+    if (existingEntry === undefined) {
+      const full = await probeWslDistro(distro)
+      return full?.providers?.[provider.id] ?? null
+    }
+
+    const bins = provider.bin.map((b) => JSON.stringify(b)).join(' ')
+    const creds = (provider.credentialPaths ?? []).map((c) => JSON.stringify(c)).join(' ')
+    const lines = [
+      WSL_CLEAN_PATH_SH,
+      'b=""',
+      `for n in ${bins}; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then b="$p"; break; fi; done`,
+      'c=""',
+      `for rel in ${creds}; do if [ -e "$HOME/$rel" ]; then c="$HOME/$rel"; break; fi; done`,
+      'printf "PROV=%s\\t%s\\n" "$b" "$c"',
+    ]
+    if (provider.id === 'codex') {
+      lines.push(
+        'if [ -f "$HOME/.codex/models_cache.json" ]; then',
+        '  _cm=""',
+        '  if command -v python3 >/dev/null 2>&1; then',
+        '    _cm=$(python3 -c \'import json,os; d=json.load(open(os.path.expanduser("~/.codex/models_cache.json"))); print(json.dumps([{"id":m["slug"],"name":m.get("display_name") or m["slug"],"reasoningEfforts":[x.get("effort") for x in (m.get("supported_reasoning_levels") or []) if isinstance(x,dict) and x.get("effort")],"contextWindow":m.get("context_window"),"service_tiers":m.get("service_tiers"),"additional_speed_tiers":m.get("additional_speed_tiers")} for m in d.get("models",[]) if isinstance(m,dict) and m.get("slug") and m.get("visibility")!="hide"]))\' 2>/dev/null || true)',
+        '  elif command -v node >/dev/null 2>&1; then',
+        '    _cm=$(node -e \'const fs=require("fs"),os=require("os"); const d=JSON.parse(fs.readFileSync(os.homedir()+"/.codex/models_cache.json","utf8")); console.log(JSON.stringify((d.models||[]).filter(m=>m&&m.slug&&m.visibility!=="hide").map(m=>({id:m.slug,name:m.display_name||m.slug,reasoningEfforts:(m.supported_reasoning_levels||[]).map(x=>x&&x.effort).filter(Boolean),contextWindow:m.context_window,service_tiers:m.service_tiers,additional_speed_tiers:m.additional_speed_tiers}))))\' 2>/dev/null || true)',
+        '  fi',
+        '  [ -n "$_cm" ] && printf "CODEX_MODELS=%s\\n" "$_cm"',
+        'fi',
+        'if [ -f "$HOME/.codex/config.toml" ]; then',
+        '  _cst=$(awk \'/^[[:space:]]*\\[/{exit} /^[[:space:]]*service_tier[[:space:]]*=/{sub(/^[^=]*=[[:space:]]*/,""); sub(/[[:space:]]*(#.*)?$/,""); gsub(/["\\047[:space:]]/,""); print; exit}\' "$HOME/.codex/config.toml" 2>/dev/null || true)',
+        '  [ -n "$_cst" ] && printf "CODEX_SERVICE_TIER=%s\\n" "$_cst"',
+        'fi',
+      )
+    }
+    const batch = await runWslCapture(['-d', distro, '--', 'sh', '-s'], 12_000, lines.join('\n'))
+    if (!batch.ok) return existingEntry.providers?.[provider.id] ?? null
+
+    let binPath = null
+    let credentialPath = null
+    let wslCodexModels = []
+    let wslCodexConfigFastMode = existingEntry.providers?.[provider.id]?.configFastMode ?? null
+    for (const line of batch.out.split('\n')) {
+      if (line.startsWith('PROV=')) {
+        const parts = line.slice(5).split('\t')
+        binPath = parts[0] ? parts[0].trim() : null
+        credentialPath = parts[1] ? parts[1].trim() : null
+      } else if (line.startsWith('CODEX_MODELS=')) {
+        wslCodexModels = parseCodexModelsCache(line.slice(13).trim())
+      } else if (line.startsWith('CODEX_SERVICE_TIER=')) {
+        wslCodexConfigFastMode = parseCodexServiceTierValue(line.slice(19).trim())
+      }
+    }
+
+    let version = existingEntry.providers?.[provider.id]?.version ?? null
+    let broken = false
+    let discovered = []
+    let signedIn = null
+    let quota = []
+
+    if (binPath !== null) {
+      if (version === null) {
+        const verRun = await runWslCapture(['-d', distro, '--', binPath, '--version'], 8000)
+        const verCombined = cleanOutput(`${verRun.out}\n${verRun.err}`)
+        if (!verRun.ok && BROKEN_STUB_RE.test(verCombined)) {
+          broken = true
+          binPath = null
+        } else {
+          version = parseVersionLine(verRun.out || verRun.err)
+        }
+      }
+      if (!broken && binPath !== null) {
+        let probeRun = null
+        if (provider.probeArgs !== undefined) {
+          probeRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.probeArgs], 20_000)
+          signedIn = parseSignInProbe(probeRun)
+        }
+        if (signedIn !== false) {
+          let discoverRun = null
+          if (provider.discoverArgs !== undefined) {
+            discoverRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.discoverArgs], 15_000)
+            if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
+          }
+          if (provider.probeArgs === undefined && discoverRun !== null) {
+            const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
+            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
+              signedIn = false
+            } else if (discoverRun.ok && discovered.length > 0) {
+              signedIn = true
+            }
+          }
+          if (discovered.length === 0 && provider.id === 'codex' && wslCodexModels.length > 0) {
+            discovered = wslCodexModels
+          }
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
+              ? probeRun
+              : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
+            if (usageRun.ok) quota = parseQuota(usageRun.out)
+          } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
+            quota = await services.detection.fetchCodexQuota(binPath, provider, distro)
+          }
+        }
+      }
+    }
+
+    const updated = {
+      binPath,
+      credentialPath,
+      version,
+      broken,
+      discovered,
+      signedIn,
+      quota,
+      quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+      configFastMode: provider.id === 'codex' ? wslCodexConfigFastMode : null,
+    }
+    existingEntry.providers = { ...(existingEntry.providers ?? {}), [provider.id]: updated }
+    existingEntry.probedAt = Date.now()
+    if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id))
+    if (discovered.length > 0 || signedIn === true || isWslConnected(distro, provider.id)) {
+      try { ctx.emit('llm/models-updated', wslRouteFor(distro, provider.id)) } catch { /* ignore */ }
+    }
+    return updated
+  }
+
+  /** Interactive environment for sign-in terminals: never force CI=1 or disable colors. */
+  function interactiveEnv(provider) {
+    const env = { ...process.env }
+    delete env.CI
+    if (discoveredPathDirs.length > 0) {
+      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
+      const current = String(env[pathKey] ?? '').split(delimiter).filter((entry) => entry.trim() !== '')
+      const seen = new Set(current.map((entry) => (process.platform === 'win32' ? entry.toLowerCase() : entry)))
+      const merged = [...current]
+      for (const dir of discoveredPathDirs) {
+        const key = process.platform === 'win32' ? dir.toLowerCase() : dir
+        if (!seen.has(key)) {
+          seen.add(key)
+          merged.push(dir)
+        }
+      }
+      env[pathKey] = merged.join(delimiter)
+    }
+    for (const [key, value] of Object.entries(provider?.env ?? {})) {
+      if (typeof value === 'string') env[key] = value
+    }
+    return env
+  }
+
+  function sweepOldLoginScripts(dir) {
+    try {
+      const cutoff = Date.now() - 60 * 60_000
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry)
+        try {
+          if (statSync(full).mtimeMs < cutoff) rmSync(full, { force: true })
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Build the Linux sh command to launch a vendor CLI interactively while preserving Windows interop PATH for OAuth browser opening. */
+  function buildLinuxLoginShellCommand(binPath, loginArgs) {
+    const binDir = posixDirname(binPath)
+    const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(' ')
+    return [
+      'unset CI',
+      `export PATH=${shSingleQuote(binDir)}:"$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.pnpm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.grok/bin:$HOME/.gemini/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/bin:$PATH"`,
+      `exec ${cmdParts}`,
+    ].join('; ')
+  }
+
+  /** Launch a visible interactive terminal window to guide the user through CLI sign-in. */
+  async function launchLoginTerminal({ provider, binPath, distro, displayCommand }) {
+    const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : []
+    const label = distro !== null ? `${provider.name} (WSL: ${distro})` : provider.name
+    const loginDir = join(tmpdir(), 'dsh-cli-bridge', 'login')
+    mkdirSync(loginDir, { recursive: true })
+    sweepOldLoginScripts(loginDir)
+    const stamp = `${provider.id}-${Date.now()}-${randomBytes(3).toString('hex')}`
+
+    if (process.platform === 'win32') {
+      const scriptPath = join(loginDir, `login-${stamp}.ps1`)
+      const psArgs = loginArgs.map(psSingleQuote).join(', ')
+      const invokeLines = distro !== null
+        ? [
+          `$env:WSL_UTF8 = '1'`,
+          `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, loginArgs))}`,
+          `& wsl.exe -d ${psSingleQuote(distro)} -- sh -c $linuxCmd`,
+        ]
+        : [
+          `$bin = ${psSingleQuote(binPath)}`,
+          `$argsList = @(${psArgs})`,
+          '& $bin @argsList',
+        ]
+      const psScript = [
+        '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Remove-Item Env:CI -ErrorAction SilentlyContinue',
+        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in · ${label}`)}`,
+        'try {',
+        '  Write-Host ""',
+        `  Write-Host ${psSingleQuote(`DeepSeek Harness · CLI Bridge`)} -ForegroundColor Cyan`,
+        `  Write-Host ${psSingleQuote(`Sign in to ${label}`)} -ForegroundColor White`,
+        `  Write-Host ${psSingleQuote(`Command: ${displayCommand}`)} -ForegroundColor DarkGray`,
+        `  Write-Host 'Complete sign-in below. DeepSeek Harness will detect it automatically.' -ForegroundColor DarkGray`,
+        '  Write-Host ""',
+        ...invokeLines.map((line) => `  ${line}`),
+        '  $exitCode = $LASTEXITCODE',
+        '  Write-Host ""',
+        '  if ($null -eq $exitCode -or $exitCode -eq 0) {',
+        '    Write-Host "Sign-in finished. You can return to DeepSeek Harness." -ForegroundColor Green',
+        '    Start-Sleep -Seconds 2',
+        '  } else {',
+        '    Write-Host "Sign-in command exited with code $exitCode. Review the output above, then press Enter to close." -ForegroundColor Yellow',
+        '    Read-Host "Press Enter to close" | Out-Null',
+        '  }',
+        '} finally {',
+        '  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
+        '}',
+      ].join('\r\n')
+      // Write with UTF-8 BOM so Windows PowerShell 5.1 reads non-ASCII characters reliably.
+      writeFileSync(scriptPath, `\uFEFF${psScript}`, 'utf8')
+
+      const launchCmd = `$argStr = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + ${psSingleQuote(scriptPath)} + '"'; Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Normal`
+      const launch = await new Promise((resolveWait) => {
+        let err = ''
+        let child
+        try {
+          child = spawn(
+            'powershell.exe',
+            ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', launchCmd],
+            { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: interactiveEnv(provider) },
+          )
+        } catch (error) {
+          resolveWait({ ok: false, err: error instanceof Error ? error.message : String(error) })
+          return
+        }
+        const timer = setTimeout(() => {
+          try { child.kill() } catch { /* ignore */ }
+          resolveWait({ ok: false, err: 'Timed out launching terminal.' })
+        }, 10_000)
+        if (typeof timer.unref === 'function') timer.unref()
+        child.stderr.setEncoding('utf8')
+        child.stderr.on('data', (chunk) => { err = (err + chunk).slice(-4000) })
+        child.on('error', (error) => { clearTimeout(timer); resolveWait({ ok: false, err: error.message }) })
+        child.on('close', (code) => { clearTimeout(timer); resolveWait({ ok: code === 0, err }) })
+      })
+      if (launch.ok) return { status: 'launched', terminal: 'powershell' }
+      try { rmSync(scriptPath, { force: true }) } catch { /* ignore */ }
+      return { status: 'failed', error: conciseError(launch.err, 'Failed to open PowerShell terminal.') }
+    }
+
+    // WSL Guest (Linux DSH Host running inside WSL): open a Windows PowerShell window if Windows interop is reachable.
+    if (process.platform === 'linux' && CURRENT_WSL_DISTRO !== null) {
+      const winPs = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+      const exactDistro = process.env.DSH_WORKBENCH_WSL_DISTRO?.trim() || process.env.WSL_DISTRO_NAME?.trim() || null
+      if (isFile(winPs) && exactDistro !== null) {
+        const linuxCmd = buildLinuxLoginShellCommand(binPath, loginArgs)
+        const psInner = [
+          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+          `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in · ${label}`)}`,
+          `$env:WSL_UTF8 = '1'`,
+          `& wsl.exe -d ${psSingleQuote(exactDistro)} -- sh -c ${psSingleQuote(linuxCmd)}`,
+          'if ($LASTEXITCODE -ne 0) { Read-Host "Press Enter to close" | Out-Null }',
+        ].join('; ')
+        const encoded = Buffer.from(psInner, 'utf16le').toString('base64')
+        const launchCmd = `Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoLogo -NoProfile -EncodedCommand ${encoded}' -WindowStyle Normal`
+        const launch = await services.detection.runCapture(winPs, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', launchCmd], 10_000, provider)
+        if (launch.ok) return { status: 'launched', terminal: 'powershell' }
+      }
+    }
+
+    const scriptPath = join(loginDir, `login-${stamp}.sh`)
+    const shCmd = [shSingleQuote(binPath), ...loginArgs.map(shSingleQuote)].join(' ')
+    const binDir = dirname(binPath)
+    const shScript = [
+      '#!/usr/bin/env sh',
+      'trap \'rm -f "$0"\' EXIT',
+      'unset CI',
+      `export PATH=${shSingleQuote(binDir)}:"$PATH"`,
+      'printf "\\nDeepSeek Harness · CLI Bridge\\n"',
+      `printf "Sign in to %s\\n" ${shSingleQuote(label)}`,
+      `printf "Command: %s\\n\\n" ${shSingleQuote(displayCommand)}`,
+      shCmd,
+      '_code=$?',
+      'printf "\\n"',
+      'if [ "$_code" -eq 0 ]; then',
+      '  printf "Sign-in finished. You can return to DeepSeek Harness.\\n"',
+      '  sleep 2',
+      'else',
+      '  printf "Sign-in exited with code %s. Press Enter to close...\\n" "$_code"',
+      '  read -r _dummy',
+      'fi',
+    ].join('\n')
+    writeFileSync(scriptPath, shScript, 'utf8')
+    try { chmodSync(scriptPath, 0o700) } catch { /* ignore */ }
+
+    if (process.platform === 'darwin') {
+      const osa = await services.detection.runCapture('osascript', [
+        '-e', `tell application "Terminal" to do script ${JSON.stringify(shSingleQuote(scriptPath))}`,
+        '-e', 'tell application "Terminal" to activate',
+      ], 10_000, provider)
+      if (osa.ok) return { status: 'launched', terminal: 'terminal' }
+      try { rmSync(scriptPath, { force: true }) } catch { /* ignore */ }
+      return { status: 'manual' }
+    }
+
+    if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+      const candidates = [
+        { bin: 'x-terminal-emulator', args: ['-e', scriptPath] },
+        { bin: 'gnome-terminal', args: ['--', scriptPath] },
+        { bin: 'konsole', args: ['-e', scriptPath] },
+        { bin: 'xfce4-terminal', args: ['-e', scriptPath] },
+        { bin: 'alacritty', args: ['-e', scriptPath] },
+        { bin: 'kitty', args: [scriptPath] },
+        { bin: 'xterm', args: ['-e', scriptPath] },
+      ]
+      for (const cand of candidates) {
+        const found = whichSync([cand.bin], pathDirs())
+        if (found === undefined) continue
+        try {
+          const child = spawn(found, cand.args, { detached: true, stdio: 'ignore', env: interactiveEnv(provider) })
+          child.unref()
+          return { status: 'launched', terminal: cand.bin }
+        } catch {
+          /* try next terminal */
+        }
+      }
+    }
+
+    try { rmSync(scriptPath, { force: true }) } catch { /* ignore */ }
+    return { status: 'manual' }
+  }
+
+  /** Open an interactive sign-in flow for an installed local CLI. */
+  async function loginProvider(route) {
+    const provider = byRoute.get(route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (inFlightActions.has(provider.id)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
+    }
+    inFlightActions.set(provider.id, 'login')
+    try {
+      let detected = quickDetect(provider)
+      if (detected.binPath === null) {
+        await services.detection.refreshSystemPath()
+        detected = quickDetect(provider)
+      }
+      const command = displayLoginCommand(provider, null)
+      if (detected.binPath === null) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'login', status: 'not-installed', command },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const launch = await launchLoginTerminal({
+        provider,
+        binPath: detected.binPath,
+        distro: null,
+        displayCommand: command,
+      })
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: {
+          action: 'login',
+          status: launch.status,
+          command,
+          terminal: launch.terminal ?? null,
+          error: launch.error ?? null,
+        },
+        state: services.controller.fullStateSnapshot(),
+      }
+    } finally {
+      inFlightActions.delete(provider.id)
+    }
+  }
+
+  /** Open an interactive sign-in flow for an installed CLI inside a WSL distro. */
+  async function loginWslProvider(distro, route) {
+    const target = resolveRoute(route)
+    const provider = target?.provider ?? providers.find((p) => p.route === route || p.id === route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (!validWslDistro(distro)) return { httpStatus: 400, ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+    const lockKey = `wsl:${distro}:${provider.id}`
+    if (inFlightActions.has(lockKey)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
+    }
+    inFlightActions.set(lockKey, 'login')
+    try {
+      let cached = wslProbeCache.get(distro)
+      if (cached === undefined) cached = await probeWslDistro(distro)
+      const info = cached?.providers?.[provider.id]
+      const command = displayLoginCommand(provider, distro)
+      if (!info?.binPath || info.broken) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'login', status: 'not-installed', command },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const launch = await launchLoginTerminal({
+        provider,
+        binPath: info.binPath,
+        distro,
+        displayCommand: command,
+      })
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: {
+          action: 'login',
+          status: launch.status,
+          command,
+          terminal: launch.terminal ?? null,
+          error: launch.error ?? null,
+        },
+        state: services.controller.fullStateSnapshot(),
+      }
+    } finally {
+      inFlightActions.delete(lockKey)
+    }
+  }
+
+  /** Re-probe a single provider's sign-in state (fast path for polling after clicking Sign in). */
+  async function checkLoginProvider(route, distro) {
+    const target = resolveRoute(route)
+    const provider = target?.provider ?? providers.find((p) => p.route === route || p.id === route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (distro !== null) {
+      if (!validWslDistro(distro)) return { httpStatus: 400, ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+      await refreshWslProvider(distro, provider)
+      const full = services.controller.fullStateSnapshot()
+      const item = (full.wslProviders?.[distro] ?? []).find((p) => p.id === provider.id)
+      return {
+        httpStatus: 200,
+        ok: true,
+        signedIn: item?.status === 'ready' || item?.signedIn === true,
+        status: item?.status ?? 'missing',
+        state: full,
+      }
+    }
+    await services.detection.refreshProvider(provider)
+    const full = services.controller.fullStateSnapshot()
+    const item = full.providers.find((p) => p.id === provider.id)
+    return {
+      httpStatus: 200,
+      ok: true,
+      signedIn: item?.status === 'ready' || item?.signedIn === true,
+      status: item?.status ?? 'missing',
+      state: full,
+    }
+  }
+
+  async function installWslProvider(distro, route) {
+    const target = resolveRoute(route)
+    const provider = target?.provider ?? providers.find((p) => p.route === route || p.id === route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (!validWslDistro(distro)) return { httpStatus: 400, ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+    const lockKey = `wsl:${distro}:${provider.id}`
+    if (inFlightActions.has(lockKey)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
+    }
+    inFlightActions.set(lockKey, 'install')
+    try {
+      const cmd = provider.installUnix ?? provider.install
+      if (!cmd) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'install', status: 'failed', error: `No Linux install command configured for ${provider.name}.` },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${cmd}`)
+      const combined = cleanOutput(`${run.out}\n${run.err}`)
+      if (!run.ok) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'install', status: 'failed', error: conciseError(combined, `Failed to install ${provider.name} in ${distro}.`) },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const refreshed = await probeWslDistro(distro)
+      const info = refreshed?.providers?.[provider.id]
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: {
+          action: 'install',
+          status: info?.binPath ? 'installed' : 'installed-restart-needed',
+          afterVersion: info?.version ?? null,
+          loginHint: displayLoginCommand(provider, distro),
+        },
+        state: services.controller.fullStateSnapshot(),
+      }
+    } finally {
+      inFlightActions.delete(lockKey)
+    }
+  }
+
+  async function updateWslProvider(distro, route) {
+    const target = resolveRoute(route)
+    const provider = target?.provider ?? providers.find((p) => p.route === route || p.id === route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (!validWslDistro(distro)) return { httpStatus: 400, ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+    const lockKey = `wsl:${distro}:${provider.id}`
+    if (inFlightActions.has(lockKey)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
+    }
+    inFlightActions.set(lockKey, 'update')
+    try {
+      const before = (await probeWslDistro(distro))?.providers?.[provider.id]
+      if (!before?.binPath) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const updateCmd = provider.updateUnix ?? provider.installUnix ?? null
+      let run
+      let combined = ''
+      if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
+        run = await runWslCapture(['-d', distro, '--', before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS)
+        combined = cleanOutput(`${run.out}\n${run.err}`)
+        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+          run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
+          combined = cleanOutput(`${run.out}\n${run.err}`)
+        }
+      } else if (updateCmd !== null) {
+        run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
+        combined = cleanOutput(`${run.out}\n${run.err}`)
+      } else {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'update', status: 'failed', beforeVersion: before.version, error: `No update command configured for ${provider.name}.` },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      if (!run.ok) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) },
+          state: services.controller.fullStateSnapshot(),
+        }
+      }
+      const after = (await probeWslDistro(distro))?.providers?.[provider.id]
+      const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined })
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: { action: 'update', status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null },
+        state: services.controller.fullStateSnapshot(),
+      }
+    } finally {
+      inFlightActions.delete(lockKey)
+    }
+  }
+
+  /** Scan `SKILL.md` directories for a given set of `{ dir, builtin }` roots (follows symlinks). */
+
+  return {
+    runWslCapture,
+    refreshWslDistros,
+    validWslDistro,
+    syncWslRemoteState,
+    probeWslDistro,
+    refreshWslProvider,
+    loginProvider,
+    loginWslProvider,
+    checkLoginProvider,
+    installWslProvider,
+    updateWslProvider,
+  }
+}

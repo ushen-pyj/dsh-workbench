@@ -13,6 +13,10 @@
 #         estimateUsage: true        # character-based token estimates (real CLI counters win)
 #         thoughts: true             # read the CLI's on-disk thought summary (~/.gemini/antigravity-cli/brain)
 #         thoughtDir: null           # override that directory
+#         nativeSessions: true       # reuse same-vendor native CLI sessions (pooled ACP / --resume)
+#         acpIdleTtlMs: 600000       # idle TTL for pooled ACP subprocesses (10 min)
+#         maxAcpPoolSize: 8          # max pooled ACP subprocesses
+#         preserveToolLedger: true   # include concise prior CLI tool actions on handoff/rebuild
 #         providers:
 #           antigravity:
 #             acp: true              # drive `agy acp` (streaming text, tool calls, cache-hit usage)
@@ -21,7 +25,7 @@
 #             promptOnStdin: true    # write the prompt to stdin (argv has a Windows length limit)
 #             printTimeout: true     # let the CLI end its own turn under timeoutMs
 #             quotaArgs: ['usage']   # command that prints the account quota
-#             models: [{ id: default, name: 'Antigravity (CLI default)' }]
+#             models: [{ id: gemini-4-neon-high, name: 'Gemini 4 Neon (High)' }]
 - insert:
     - id: dsh-workbench-cli-bridge
       name: '@dsh-workbench/cli-bridge'

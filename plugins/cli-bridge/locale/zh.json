@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "CLI 连接",
-    "description": "dsh-workbench 插件：把本机及各 WSL 发行版内已登录的 AI 命令行工具（Claude Code、Codex、Google Antigravity、Cursor、Grok Build）注册为模型提供者。在「设置 → CLI 连接」中可按环境切换 Windows 本机与各个 WSL 发行版独立检测、安装、更新与连接；运行在 WSL Linux DSH Host 内部时会自动过滤 Windows /mnt/* 路径，仅识别当前 WSL 发行版内原生安装的 CLI，并与 Windows 端连接状态保持同步。",
+    "description": "dsh-workbench 插件：把本机及各 WSL 发行版内已登录的 AI 命令行工具（Claude Code、Codex、Google Antigravity、Grok Build）注册为模型提供者。在「设置 → CLI 连接」中可按环境切换 Windows 本机与各个 WSL 发行版独立检测、安装、更新与连接；运行在 WSL Linux DSH Host 内部时会自动过滤 Windows /mnt/* 路径，仅识别当前 WSL 发行版内原生安装的 CLI，并与 Windows 端连接状态保持同步。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

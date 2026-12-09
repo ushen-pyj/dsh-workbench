@@ -1,0 +1,612 @@
+import { envFilterEnabled } from '../api.js'
+
+/** Normalize a WSL distro name to the route slug used by the Host half. */
+export function wslDistroSlug(distro) {
+  return String(distro ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'wsl'
+}
+
+/**
+ * Which environment a Session's workspace belongs to.
+ *
+ * A Windows DSH opens both Windows folders and WSL folders: a WSL folder is
+ * addressed through `\\wsl.localhost\<distro>\...`. A Linux absolute path
+ * means the page itself runs inside a WSL Host, where there is nothing to
+ * filter (all routes there are that distro's own). An empty/missing cwd
+ * returns `unknown` instead of assuming Windows so a blank Session whose
+ * metadata has not landed yet never hides WSL models.
+ */
+export function workspaceEnvironmentOf(cwd) {
+  const raw = String(cwd ?? '').trim()
+  if (raw === '') return { kind: 'unknown' }
+  const normalized = raw.replace(/\//g, '\\')
+  const wsl = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)/i.exec(normalized)
+  if (wsl !== null) return { kind: 'wsl', distro: wsl[1].trim().toLowerCase() }
+  if (raw.startsWith('/')) return { kind: 'guest' }
+  return { kind: 'windows' }
+}
+
+/** Whether a CLI provider group belongs to the Session's workspace environment. */
+export function groupMatchesEnvironment(group, env) {
+  const label = typeof group?.name === 'string' ? group.name : ''
+  const labelMatch = /\(WSL:\s*([^)]+)\)\s*$/i.exec(label)
+  const id = typeof group?.id === 'string' ? group.id : ''
+  const isWslId = id.startsWith('dsh-workbench-wsl-')
+  if (env.kind === 'wsl') {
+    if (labelMatch !== null) {
+      return labelMatch[1].trim().toLowerCase() === env.distro
+    }
+    if (isWslId) {
+      return id.startsWith(`dsh-workbench-wsl-${wslDistroSlug(env.distro)}-`)
+    }
+    return false
+  }
+  return labelMatch === null && !isWslId
+}
+
+/**
+ * Keep only the CLI providers of the Session's own environment.
+ *
+ * The model catalog is Host-wide, so without this a Windows workspace also
+ * offers WSL models (and vice versa); sending one is rejected later by the
+ * workspace-isolation check. The group that carries a cross-environment
+ * current selection is narrowed to just that single model and placed after
+ * the environment's own CLI groups so the trigger keeps its label without
+ * burying the workspace's usable models.
+ */
+export function filterModelStateForSession(state, cwd) {
+  if (state === null || typeof state !== 'object') return state
+  const groups = Array.isArray(state.groups) ? state.groups : []
+  if (groups.length === 0) return state
+  const env = workspaceEnvironmentOf(cwd)
+  if (env.kind === 'guest' || env.kind === 'unknown') return state
+  const current = state.current ?? null
+  const keptMatching = []
+  const keptRetained = []
+  let changed = false
+  for (const group of groups) {
+    const isCli = typeof group?.id === 'string' && group.id.startsWith('dsh-workbench-')
+    if (!isCli) {
+      keptMatching.push(group)
+      continue
+    }
+    if (groupMatchesEnvironment(group, env)) {
+      keptMatching.push(group)
+      continue
+    }
+    changed = true
+    if (current !== null && current.provider === group.id) {
+      const allModels = Array.isArray(group.models) ? group.models : []
+      const models = allModels.filter((model) => model.id === current.model)
+      if (models.length > 0) {
+        keptRetained.push(models.length === allModels.length ? group : { ...group, models })
+      }
+    }
+  }
+  if (!changed) return state
+  return { ...state, groups: [...keptMatching, ...keptRetained] }
+}
+
+/**
+ * Resolve a Session's workspace path across all available client stores.
+ *
+ * A newly created blank Session (`sessions.create({ workspaceId })`) first
+ * appears in `sessions.list` as a placeholder without `cwd`, while
+ * `workspaces.list` already records the workspace path and `sessionIds`,
+ * and the live binding's `workingDirectory` projection also carries it.
+ */
+function resolveSessionCwd(sessionId, sessions, workspaces) {
+  try {
+    const list = sessions?.list?.getSnapshot?.()
+    const fromList = list?.byId?.[sessionId]?.cwd
+    if (typeof fromList === 'string' && fromList.trim() !== '') return fromList.trim()
+  } catch {
+    /* ignore */
+  }
+  try {
+    const items = workspaces?.list?.getSnapshot?.()?.items
+    if (Array.isArray(items)) {
+      const ws = items.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
+      if (typeof ws?.path === 'string' && ws.path.trim() !== '') return ws.path.trim()
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const binding = sessions?.binding?.(sessionId)
+    const wd = binding?.session?.projections?.faceOf?.('workingDirectory')?.getSnapshot?.()
+    if (typeof wd === 'string' && wd.trim() !== '') return wd.trim()
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+// --------------------------------- Per-workspace / per-env model auto-sync
+
+const WORKSPACE_MODELS_STORAGE_KEY = 'dsh-workbench-cli-workspace-models-v1'
+
+function normalizeWorkspaceKey(cwd) {
+  const raw = String(cwd ?? '').trim()
+  if (raw === '') return null
+  if (raw.startsWith('/') && !raw.startsWith('//')) {
+    return raw.replace(/\/+$/, '') || '/'
+  }
+  return raw.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+function envKeyOf(env) {
+  if (env === null || env === undefined) return null
+  if (env.kind === 'windows') return 'windows'
+  if (env.kind === 'wsl' && typeof env.distro === 'string' && env.distro !== '') return `wsl:${env.distro}`
+  if (env.kind === 'guest') return 'guest'
+  return null
+}
+
+function vendorIdOfProvider(providerId) {
+  const id = String(providerId ?? '')
+  if (!id.startsWith('dsh-workbench-')) return null
+  if (id.startsWith('dsh-workbench-wsl-')) {
+    const match = /-(claude|codex|antigravity|grok)$/.exec(id)
+    return match !== null ? match[1] : null
+  }
+  const rest = id.slice('dsh-workbench-'.length)
+  return rest === '' ? null : rest
+}
+
+function sanitizeSelection(sel) {
+  if (sel === null || typeof sel !== 'object') return null
+  if (typeof sel.provider !== 'string' || sel.provider === '') return null
+  if (typeof sel.model !== 'string' || sel.model === '') return null
+  return {
+    provider: sel.provider,
+    model: sel.model,
+    ...(typeof sel.reasoningEffort === 'string' && sel.reasoningEffort !== ''
+      ? { reasoningEffort: sel.reasoningEffort }
+      : {}),
+  }
+}
+
+function sameSelection(a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return false
+  return a.provider === b.provider
+    && a.model === b.model
+    && (a.reasoningEffort ?? undefined) === (b.reasoningEffort ?? undefined)
+}
+
+function loadWorkspaceModelPrefs() {
+  const empty = { byWorkspace: {}, byEnv: {} }
+  try {
+    const raw = globalThis.localStorage?.getItem(WORKSPACE_MODELS_STORAGE_KEY)
+    if (!raw) return empty
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object') return empty
+    const byWorkspace = {}
+    const byEnv = {}
+    if (parsed.byWorkspace !== null && typeof parsed.byWorkspace === 'object') {
+      for (const [k, v] of Object.entries(parsed.byWorkspace)) {
+        const clean = sanitizeSelection(v)
+        if (clean !== null) byWorkspace[k] = clean
+      }
+    }
+    if (parsed.byEnv !== null && typeof parsed.byEnv === 'object') {
+      for (const [k, v] of Object.entries(parsed.byEnv)) {
+        const clean = sanitizeSelection(v)
+        if (clean !== null) byEnv[k] = clean
+      }
+    }
+    return { byWorkspace, byEnv }
+  } catch {
+    return empty
+  }
+}
+
+const workspaceModelPrefs = loadWorkspaceModelPrefs()
+
+function persistWorkspaceModelPrefs() {
+  try {
+    globalThis.localStorage?.setItem(WORKSPACE_MODELS_STORAGE_KEY, JSON.stringify(workspaceModelPrefs))
+  } catch {
+    /* ignore storage quota / private mode */
+  }
+}
+
+function selectionMatchesEnv(selection, env, groups = null) {
+  if (selection === null || selection === undefined) return false
+  const providerId = typeof selection.provider === 'string' ? selection.provider : ''
+  if (!providerId.startsWith('dsh-workbench-')) return true
+  if (env.kind === 'guest' || env.kind === 'unknown') return true
+  const group = Array.isArray(groups) ? groups.find((g) => g?.id === providerId) : null
+  return groupMatchesEnvironment(group ?? { id: providerId, name: '' }, env)
+}
+
+function recordWorkspacePreference(cwd, selection, groups, { onlyIfEmpty = false } = {}) {
+  const clean = sanitizeSelection(selection)
+  if (clean === null) return
+  const wsKey = normalizeWorkspaceKey(cwd)
+  const env = workspaceEnvironmentOf(cwd)
+  const envKey = envKeyOf(env)
+  if (!selectionMatchesEnv(clean, env, groups)) return
+  let changed = false
+  if (wsKey !== null && (!onlyIfEmpty || workspaceModelPrefs.byWorkspace[wsKey] === undefined)) {
+    if (!sameSelection(workspaceModelPrefs.byWorkspace[wsKey], clean)) {
+      workspaceModelPrefs.byWorkspace[wsKey] = clean
+      changed = true
+    }
+  }
+  if (envKey !== null && (!onlyIfEmpty || workspaceModelPrefs.byEnv[envKey] === undefined)) {
+    if (!sameSelection(workspaceModelPrefs.byEnv[envKey], clean)) {
+      workspaceModelPrefs.byEnv[envKey] = clean
+      changed = true
+    }
+  }
+  if (changed) persistWorkspaceModelPrefs()
+}
+
+function seedPrefsFromSessionList(sessions) {
+  try {
+    const byId = sessions?.list?.getSnapshot?.()?.byId
+    if (byId === null || typeof byId !== 'object') return
+    const entries = Object.values(byId)
+      .filter((item) => item !== null && typeof item === 'object' && typeof item.cwd === 'string' && item.cwd.trim() !== '')
+      .sort((a, b) => Number(b.updatedAt ?? b.createdAt ?? 0) - Number(a.updatedAt ?? a.createdAt ?? 0))
+    for (const item of entries) {
+      const pv = item.projectionValues?.modelSelection
+      const sel = pv?.next ?? pv?.pending ?? pv?.lastUsed ?? null
+      if (sel !== null) recordWorkspacePreference(item.cwd, sel, null, { onlyIfEmpty: true })
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function buildSelectionForModel(group, model, preferredEffort) {
+  const efforts = Array.isArray(model?.reasoning?.efforts) ? model.reasoning.efforts : []
+  let effort
+  if (typeof preferredEffort === 'string' && preferredEffort !== '' && efforts.some((e) => e?.id === preferredEffort)) {
+    effort = preferredEffort
+  } else if (typeof model?.reasoning?.defaultEffort === 'string' && model.reasoning.defaultEffort !== '') {
+    effort = model.reasoning.defaultEffort
+  }
+  return {
+    provider: group.id,
+    model: model.id,
+    ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+  }
+}
+
+function resolveRoutableSelection(candidate, groups, { allowProviderFallback = false } = {}) {
+  if (candidate === null || candidate === undefined || !Array.isArray(groups)) return null
+  const group = groups.find((g) => g?.id === candidate.provider)
+  if (group === undefined || !Array.isArray(group.models) || group.models.length === 0) return null
+  const exact = group.models.find((m) => m?.id === candidate.model)
+  if (exact !== undefined) return buildSelectionForModel(group, exact, candidate.reasoningEffort)
+  if (allowProviderFallback) return buildSelectionForModel(group, group.models[0], candidate.reasoningEffort)
+  return null
+}
+
+function matchingGroupsForEnv(groups, env) {
+  if (!Array.isArray(groups)) return []
+  if (env.kind === 'guest' || env.kind === 'unknown') return groups
+  return groups.filter((group) => {
+    const isCli = typeof group?.id === 'string' && group.id.startsWith('dsh-workbench-')
+    return !isCli || groupMatchesEnvironment(group, env)
+  })
+}
+
+function pickFallbackSelectionForEnv(rawCurrent, matchingGroups, cwd, env) {
+  const wsKey = normalizeWorkspaceKey(cwd)
+  const envKey = envKeyOf(env)
+  const byWs = wsKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byWorkspace[wsKey], matchingGroups, { allowProviderFallback: true }) : null
+  if (byWs !== null) return byWs
+  const byEnv = envKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byEnv[envKey], matchingGroups, { allowProviderFallback: true }) : null
+  if (byEnv !== null) return byEnv
+  // Map the same vendor CLI across environments (e.g. Windows Antigravity <-> WSL Antigravity).
+  const currentVendor = vendorIdOfProvider(rawCurrent?.provider)
+  if (currentVendor !== null) {
+    const sameVendorGroup = matchingGroups.find((g) => vendorIdOfProvider(g?.id) === currentVendor && Array.isArray(g?.models) && g.models.length > 0)
+    if (sameVendorGroup !== undefined) {
+      const sameModel = sameVendorGroup.models.find((m) => m?.id === rawCurrent?.model)
+      return buildSelectionForModel(sameVendorGroup, sameModel ?? sameVendorGroup.models[0], rawCurrent?.reasoningEffort)
+    }
+  }
+  // Otherwise prefer the first available CLI group in this environment, then any group.
+  const firstCli = matchingGroups.find((g) => typeof g?.id === 'string' && g.id.startsWith('dsh-workbench-') && Array.isArray(g?.models) && g.models.length > 0)
+  if (firstCli !== undefined) return buildSelectionForModel(firstCli, firstCli.models[0], undefined)
+  const firstAny = matchingGroups.find((g) => Array.isArray(g?.models) && g.models.length > 0)
+  if (firstAny !== undefined) return buildSelectionForModel(firstAny, firstAny.models[0], undefined)
+  return null
+}
+
+const autoSelectingSessions = new Set()
+const lastAutoAttemptBySession = new Map()
+
+/** Wrap one Session directory's snapshot source & select verb (idempotent per directory). */
+function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers) {
+  const store = directory?.store
+  if (store === null || typeof store !== 'object' || typeof store.getSnapshot !== 'function') return
+  if (store.__dshWorkbenchEnvFilter === true) return
+  const originalGetSnapshot = store.getSnapshot.bind(store)
+  const originalSubscribe = typeof store.subscribe === 'function' ? store.subscribe.bind(store) : null
+  const originalSelect = typeof directory.select === 'function' ? directory.select.bind(directory) : null
+  // `useSyncExternalStore` requires an unchanged reference while neither the
+  // underlying directory snapshot nor the Session's resolved cwd changed.
+  let cachedRaw = null
+  let cachedCwd
+  let cachedValue = null
+  let activeSubscribers = 0
+  const currentCwd = () => resolveSessionCwd(sessionId, sessions, getWorkspaces())
+
+  const runWorkspaceModelSync = (raw) => {
+    if (originalSelect === null) return
+    if (activeSubscribers <= 0) return
+    if (raw === null || typeof raw !== 'object') return
+    if (raw.status !== 'ready' || raw.pending !== null || raw.current === null) return
+    if (!Array.isArray(raw.groups) || raw.groups.length === 0) return
+    try {
+      if (sessions?.subagentAddress?.(sessionId) !== undefined) return
+    } catch {
+      /* ignore */
+    }
+    const cwd = currentCwd()
+    if (cwd === null) return
+    const env = workspaceEnvironmentOf(cwd)
+    if (env.kind === 'unknown') return
+    const matchingGroups = matchingGroupsForEnv(raw.groups, env)
+    if (matchingGroups.length === 0) return
+
+    const current = raw.current
+    const isCurrentCli = typeof current.provider === 'string' && current.provider.startsWith('dsh-workbench-')
+    const currentGroup = raw.groups.find((g) => g?.id === current.provider)
+    const isCrossEnvMismatch = (env.kind === 'windows' || env.kind === 'wsl')
+      && isCurrentCli
+      && !groupMatchesEnvironment(currentGroup ?? { id: current.provider, name: '' }, env)
+
+    let isBlank = false
+    let hasExplicitModel = false
+    try {
+      const binding = sessions?.binding?.(sessionId)
+      isBlank = binding?.session?.getSnapshot?.()?.blank === true
+        || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.blank === true
+      const projected = binding?.session?.projections?.faceOf?.('modelSelection')?.getSnapshot?.()
+      hasExplicitModel = projected?.next != null
+    } catch {
+      /* ignore */
+    }
+
+    // Seed remembered preference from sessions that already have a valid explicit model.
+    if (hasExplicitModel && !isCrossEnvMismatch) {
+      recordWorkspacePreference(cwd, current, raw.groups, { onlyIfEmpty: true })
+      return
+    }
+
+    let target = null
+    if (isCrossEnvMismatch) {
+      seedPrefsFromSessionList(sessions)
+      target = pickFallbackSelectionForEnv(current, matchingGroups, cwd, env)
+    } else if (isBlank && !hasExplicitModel) {
+      seedPrefsFromSessionList(sessions)
+      const wsKey = normalizeWorkspaceKey(cwd)
+      const envKey = envKeyOf(env)
+      target = (wsKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byWorkspace[wsKey], matchingGroups) : null)
+        ?? (envKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byEnv[envKey], matchingGroups) : null)
+    }
+
+    if (target === null || sameSelection(target, current)) return
+    const wsKey = normalizeWorkspaceKey(cwd) ?? ''
+    const attemptKey = `${wsKey}|${current.provider}/${current.model}|${target.provider}/${target.model}/${target.reasoningEffort ?? ''}`
+    if (autoSelectingSessions.has(sessionId) || lastAutoAttemptBySession.get(sessionId) === attemptKey) return
+    autoSelectingSessions.add(sessionId)
+    lastAutoAttemptBySession.set(sessionId, attemptKey)
+    queueMicrotask(() => {
+      void Promise.resolve(originalSelect(target))
+        .catch(() => {})
+        .finally(() => {
+          autoSelectingSessions.delete(sessionId)
+        })
+    })
+  }
+
+  if (originalSelect !== null && directory.__dshWorkbenchSelectWrapped !== true) {
+    directory.select = async function wrappedSelect(selection) {
+      const result = await originalSelect(selection)
+      try {
+        if (result === undefined || result?.ok !== false) {
+          const cwd = currentCwd()
+          if (cwd !== null) {
+            const raw = originalGetSnapshot()
+            recordWorkspacePreference(cwd, selection, raw?.groups ?? null)
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      return result
+    }
+    try {
+      Object.defineProperty(directory, '__dshWorkbenchSelectWrapped', { value: true, enumerable: false })
+    } catch {
+      /* ignore */
+    }
+  }
+
+  store.getSnapshot = () => {
+    const raw = originalGetSnapshot()
+    try {
+      const cwd = currentCwd()
+      if (raw === cachedRaw && cwd === cachedCwd && cachedValue !== null) return cachedValue
+      const next = filterModelStateForSession(raw, cwd)
+      cachedRaw = raw
+      cachedCwd = cwd
+      cachedValue = next
+      return next
+    } catch {
+      return raw
+    }
+  }
+
+  if (originalSubscribe !== null) {
+    store.subscribe = (listener) => {
+      activeSubscribers += 1
+      const unsubs = []
+      const onStoreChange = () => {
+        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
+        listener()
+      }
+      const unsubStore = originalSubscribe(onStoreChange)
+      if (typeof unsubStore === 'function') unsubs.push(unsubStore)
+      let lastCwd = currentCwd()
+      const onMetaChange = () => {
+        const nextCwd = currentCwd()
+        if (nextCwd === lastCwd) return
+        lastCwd = nextCwd
+        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
+        listener()
+      }
+      const addSub = (observable) => {
+        try {
+          const off = observable?.subscribe?.(onMetaChange)
+          if (typeof off === 'function') unsubs.push(off)
+        } catch {
+          /* ignore */
+        }
+      }
+      addSub(sessions?.list)
+      addSub(getWorkspaces()?.list)
+      try {
+        addSub(sessions?.binding?.(sessionId)?.session?.projections?.faceOf?.('workingDirectory'))
+      } catch {
+        /* ignore */
+      }
+      if (metaWatchers !== undefined) metaWatchers.add(onMetaChange)
+      // Check immediately on mount (e.g. switching to another workspace's blank session).
+      queueMicrotask(() => {
+        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
+      })
+      return () => {
+        activeSubscribers = Math.max(0, activeSubscribers - 1)
+        if (metaWatchers !== undefined) metaWatchers.delete(onMetaChange)
+        for (const off of unsubs) {
+          try { off() } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  try {
+    Object.defineProperty(store, '__dshWorkbenchEnvFilter', { value: true, enumerable: false })
+  } catch {
+    /* a frozen store simply stays unfiltered */
+  }
+}
+
+/**
+ * Install the per-Session filter once the model-directory service exists.
+ * Both services are optional here: a composition without model selection
+ * simply never calls the patch.
+ */
+export function installModelEnvironmentFilter(context) {
+  if (!envFilterEnabled) return
+  try {
+    let workspacesService
+    const metaWatchers = new Set()
+    const notifyMetaWatchers = () => {
+      for (const watcher of metaWatchers) {
+        try { watcher() } catch { /* ignore */ }
+      }
+    }
+    try {
+      context.inject(['workspaces'], (wsScope) => {
+        const ws = wsScope.get('workspaces')
+        workspacesService = ws
+        notifyMetaWatchers()
+        let unsubWs
+        try {
+          unsubWs = ws?.list?.subscribe?.(notifyMetaWatchers)
+        } catch {
+          unsubWs = undefined
+        }
+        wsScope.effect(() => () => {
+          if (typeof unsubWs === 'function') {
+            try { unsubWs() } catch { /* ignore */ }
+          }
+          if (workspacesService === ws) workspacesService = undefined
+        })
+      })
+    } catch {
+      /* workspaces service is optional */
+    }
+
+    context.inject(['modelDirectories', 'sessions'], (scope) => {
+      try {
+        const resolver = scope.get('modelDirectories')
+        const sessions = scope.get('sessions')
+        if (resolver === undefined || typeof resolver.directoryFor !== 'function') return
+        seedPrefsFromSessionList(sessions)
+        const rawResolver = resolver[Symbol.for('cordis.original')] ?? resolver
+        const getWorkspaces = () => workspacesService ?? scope.get('workspaces')
+        const original = rawResolver.directoryFor
+        const hasOwnOriginal = Object.prototype.hasOwnProperty.call(rawResolver, 'directoryFor')
+        const wrapExisting = () => {
+          // Wrap directories already materialized before this plugin loaded
+          // (for example, a restored WSL session on desktop startup).
+          const wrapped = new Set()
+          const wrapOne = (directory, id) => {
+            if (directory === undefined || directory === null || typeof id !== 'string' || id === '') return
+            if (wrapped.has(directory)) return
+            wrapped.add(directory)
+            const already = directory.store?.__dshWorkbenchEnvFilter === true
+            wrapDirectory(directory, id, sessions, getWorkspaces, metaWatchers)
+            if (!already) {
+              try { void directory.load?.().catch?.(() => {}) } catch { /* subagent or cold session */ }
+            }
+          }
+          try {
+            const liveDirs = rawResolver?.live?.directories?.values
+            if (liveDirs !== undefined && typeof liveDirs[Symbol.iterator] === 'function') {
+              for (const dir of liveDirs) {
+                if (typeof dir?.sessionId === 'string') wrapOne(dir, dir.sessionId)
+              }
+            }
+          } catch {
+            /* private field layout changed */
+          }
+          try {
+            const byId = sessions?.list?.getSnapshot?.()?.byId ?? {}
+            for (const id of Object.keys(byId)) {
+              if (sessions?.scope?.(id) === undefined || sessions?.binding?.(id) === undefined) continue
+              try { wrapOne(resolver.directoryFor(id), id) } catch { /* ignore */ }
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        const patched = function directoryFor(sessionId) {
+          const directory = original.call(this, sessionId)
+          try {
+            wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers)
+          } catch {
+            /* leave that directory unfiltered */
+          }
+          return directory
+        }
+        scope.effect(() => {
+          rawResolver.directoryFor = patched
+          wrapExisting()
+          return () => {
+            if (rawResolver.directoryFor === patched) {
+              if (hasOwnOriginal) rawResolver.directoryFor = original
+              else delete rawResolver.directoryFor
+            }
+          }
+        })
+      } catch {
+        /* model selection is unavailable in this composition */
+      }
+    })
+  } catch {
+    /* context.inject is unavailable; the picker simply stays unfiltered */
+  }
+}

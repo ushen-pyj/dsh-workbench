@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "WSL 连接",
-    "description": "dsh-workbench 插件：为 DeepSeek Harness 提供 Remote-WSL（方案 C）能力。在各 WSL 发行版内一键部署并运行原生 Linux DSH Host（完整 Linux bash、Landlock 沙箱、Linux PTY 终端，并自动安装 CLI 连接以独立调用 WSL 内安装的 CLI）；支持在「新加工作区」中直接浏览并添加 WSL 目录、以独立图标颜色与发行版徽章区分 WSL 与 Windows 工作区，并可在侧边栏 WSL 面板中直接嵌入使用或新标签页打开 WSL Linux Host。",
+    "description": "dsh-workbench 插件：为 DeepSeek Harness 提供 WSL 连接能力。在各 WSL 发行版内一键部署并运行原生 Linux DSH Host（完整 Linux bash、Landlock 沙箱、Linux PTY 终端，并自动安装 CLI 连接以独立调用 WSL 内安装的 CLI）；支持在「新加工作区」中直接浏览并添加 WSL 目录、以独立图标颜色与发行版徽章区分 WSL 与 Windows 工作区，并可在侧边栏 WSL 面板中直接嵌入使用或新标签页打开 WSL Linux Host。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

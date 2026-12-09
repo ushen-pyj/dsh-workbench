@@ -1,0 +1,697 @@
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { cleanOutput, readJson, WSL_CLEAN_PATH_SH } from '../../../../shared/wsl.js'
+import { INSTALL_TIMEOUT_MS } from './constants.js'
+import {
+  parseCodexModelsCache,
+  parseCodexRateLimits,
+  parseModelList,
+  parseQuota,
+  readCodexConfigFastMode,
+} from './parsers.js'
+import {
+  classifyUpdateOutcome,
+  compareSemver,
+  conciseError,
+  extractSemver,
+  installCommandFor,
+  isFile,
+  isNpmManaged,
+  parseVersionLine,
+  pathDirs,
+  sameArgs,
+  setDiscoveredPathDirs,
+  shSingleQuote,
+  spawnDescriptor,
+  UNKNOWN_UPDATE_CMD_RE,
+  updateCommandFor,
+  whichSync,
+} from './process.js'
+import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
+
+export function createDetectionService(rt) {
+  const {
+    providers,
+    byRoute,
+    state,
+    timeoutMs,
+    probeCache,
+    inFlightActions,
+    wslProbeCache,
+    services,
+    forgetModels,
+    isConnected,
+    spawnEnv,
+    wslRouteFor,
+    resolveRoute,
+  } = rt
+
+  function runCapture(binPath, argv, timeout, provider) {
+    return new Promise((resolveWait) => {
+      let out = ''
+      let err = ''
+      let child
+      const descriptor = spawnDescriptor(binPath, argv)
+      try {
+        child = descriptor.shell
+          ? spawn(descriptor.command, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: true, env: spawnEnv(provider) })
+          : spawn(descriptor.file, descriptor.args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv(provider) })
+      } catch (error) {
+        resolveWait({ ok: false, out: '', err: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          /* already gone */
+        }
+      }, timeout)
+      if (typeof timer.unref === 'function') timer.unref()
+      child.stdout.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => {
+        out = (out + chunk).slice(-64_000)
+      })
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk) => {
+        err = (err + chunk).slice(-16_000)
+      })
+      child.on('error', (error) => {
+        clearTimeout(timer)
+        resolveWait({ ok: false, out, err: error.message })
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        resolveWait({ ok: code === 0, out, err })
+      })
+    })
+  }
+
+  /** Run a platform shell command (PowerShell on Windows, bash/sh on Unix). */
+  function runShellCommand(command, timeout, provider) {
+    if (process.platform === 'win32') {
+      const script = [
+        'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+        '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
+        "$ErrorActionPreference = 'Continue'",
+        command,
+        'if (-not $?) { if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } }',
+      ].join('\n')
+      return runCapture(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        timeout,
+        provider,
+      )
+    }
+    const shellBin = isFile('/bin/bash') ? '/bin/bash' : '/bin/sh'
+    const shellArgs = shellBin === '/bin/bash' ? ['-lc', command] : ['-c', command]
+    return runCapture(shellBin, shellArgs, timeout, provider)
+  }
+
+  /** Refresh User/Machine PATH from Windows Registry and discover MSIX-bundled Codex Desktop CLI dirs. */
+  async function refreshSystemPath() {
+    if (process.platform !== 'win32') return
+    try {
+      const psCmd = [
+        "$paths = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) -join ';'",
+        "$codexDirs = @(Get-ItemProperty 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\OpenAI.Codex_*' -ErrorAction SilentlyContinue | Sort-Object PSChildName -Descending | ForEach-Object { if ($_.PackageRootFolder) { Join-Path $_.PackageRootFolder 'app\\resources' } })",
+        "($paths + ';' + ($codexDirs -join ';'))",
+      ].join('; ')
+      const run = await runCapture(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          psCmd,
+        ],
+        5000,
+      )
+      if (!run.ok) return
+      const entries = cleanOutput(run.out)
+        .split(/\r?\n/)
+        .join(';')
+        .split(';')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '')
+      const seen = new Set()
+      const next = []
+      for (const dir of entries) {
+        const key = dir.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        next.push(dir)
+      }
+      setDiscoveredPathDirs(next)
+    } catch {
+      /* registry read is best-effort */
+    }
+  }
+
+  async function probeVersion(binPath, provider) {
+    if (binPath === null || binPath === undefined) return { version: null, broken: false }
+    const run = await runCapture(binPath, ['--version'], 5000, provider)
+    const combined = cleanOutput(`${run.out}\n${run.err}`)
+    if (!run.ok && BROKEN_STUB_RE.test(combined)) {
+      return { version: null, broken: true }
+    }
+    return { version: parseVersionLine(run.out || run.err), broken: false }
+  }
+
+  /** Query Codex's account rate limits via a one-shot `codex app-server --listen stdio://` JSON-RPC call. */
+  function fetchCodexQuota(binPath, provider, distro = null, timeoutMs = 20_000) {
+    if (typeof binPath !== 'string' || binPath.trim() === '') return Promise.resolve([])
+    return new Promise((resolveWait) => {
+      let child
+      try {
+        if (distro !== null) {
+          child = spawn('wsl.exe', ['-d', distro, '--', binPath, 'app-server', '--listen', 'stdio://'], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            env: { ...process.env, WSL_UTF8: '1' },
+          })
+        } else {
+          const descriptor = spawnDescriptor(binPath, ['app-server', '--listen', 'stdio://'])
+          child = descriptor.shell
+            ? spawn(descriptor.command, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: true, env: spawnEnv(provider) })
+            : spawn(descriptor.file, descriptor.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv(provider) })
+        }
+      } catch {
+        resolveWait([])
+        return
+      }
+
+      let settled = false
+      let requestedLimits = false
+      let buf = ''
+      let killTimer = null
+
+      const finish = (quota) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { child.stdin?.end() } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          try { child.kill() } catch { /* already gone */ }
+        }, 500)
+        if (typeof killTimer.unref === 'function') killTimer.unref()
+        resolveWait(quota)
+      }
+
+      const timer = setTimeout(() => finish([]), timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+
+      if (child.stdin !== null) {
+        child.stdin.on('error', () => {})
+      }
+
+      child.stdout.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => {
+        if (settled) return
+        buf += chunk
+        let idx
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).replace(/\r$/, '').trim()
+          buf = buf.slice(idx + 1)
+          if (line === '' || line[0] !== '{') continue
+          let msg
+          try {
+            msg = JSON.parse(line)
+          } catch {
+            continue
+          }
+          if (msg === null || typeof msg !== 'object') continue
+          if (msg.id === 1 && !requestedLimits) {
+            requestedLimits = true
+            if (msg.error !== undefined) {
+              finish([])
+              return
+            }
+            try {
+              child.stdin?.write(
+                `${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`
+                + `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} })}\n`,
+                'utf8',
+              )
+            } catch {
+              finish([])
+              return
+            }
+          } else if (msg.id === 2) {
+            finish(msg.error !== undefined ? [] : parseCodexRateLimits(msg.result))
+            return
+          }
+        }
+      })
+      child.stderr.on('data', () => { /* drain stderr so the child never blocks on a full pipe */ })
+      child.on('error', () => finish([]))
+      child.on('close', () => {
+        if (killTimer !== null) clearTimeout(killTimer)
+        finish([])
+      })
+
+      try {
+        child.stdin?.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              clientInfo: { name: 'dsh-cli-bridge', version: '1.0.0' },
+              capabilities: { experimentalApi: true },
+            },
+          })}\n`,
+          'utf8',
+        )
+      } catch {
+        finish([])
+      }
+    })
+  }
+
+  /** Probe one provider's version, sign-in state, models, and quota. */
+  async function refreshProvider(provider) {
+    const detected = quickDetect(provider)
+    let version = null
+    let broken = false
+    let discovered = []
+    let signedIn = null
+    let quota = []
+    if (detected.binPath !== null) {
+      const verProbe = await probeVersion(detected.binPath, provider)
+      version = verProbe.version
+      broken = verProbe.broken
+      if (!broken) {
+        let discoverRun = null
+        if (provider.discoverArgs !== undefined) {
+          discoverRun = await runCapture(detected.binPath, provider.discoverArgs, 15_000, provider)
+          if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
+        }
+        if (discovered.length === 0 && typeof provider.modelsCachePath === 'string' && provider.modelsCachePath !== '') {
+          const cacheFile = join(homedir(), provider.modelsCachePath)
+          const rawCache = readJson(cacheFile)
+          if (rawCache !== undefined) discovered = parseCodexModelsCache(rawCache)
+        }
+        let probeRun = null
+        if (provider.probeArgs !== undefined) {
+          probeRun = await runCapture(detected.binPath, provider.probeArgs, 20_000, provider)
+          signedIn = parseSignInProbe(probeRun)
+        } else if (discoverRun !== null) {
+          const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
+          if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
+            signedIn = false
+          } else if (discoverRun.ok && discovered.length > 0) {
+            signedIn = true
+          }
+        }
+        if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+          const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
+            ? probeRun
+            : await runCapture(detected.binPath, provider.quotaArgs, 20_000, provider)
+          if (usageRun.ok) quota = parseQuota(usageRun.out)
+        } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
+          quota = await fetchCodexQuota(detected.binPath, provider)
+        }
+      }
+    }
+    const configFastMode = provider.id === 'codex'
+      ? readCodexConfigFastMode(join(homedir(), '.codex', 'config.toml'))
+      : null
+    probeCache.set(provider.id, {
+      discovered,
+      version,
+      broken,
+      signedIn,
+      quota,
+      quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+      configFastMode,
+    })
+    if (signedIn === false) forgetModels(provider.route)
+    if (discovered.length > 0 || isConnected(provider.route)) {
+      try {
+        ctx.emit('llm/models-updated', provider.route)
+      } catch {
+        /* an older Host without the event still refreshes on reload */
+      }
+    }
+    return { provider, detected, version, broken, discovered, signedIn, quota }
+  }
+
+  function providerSupportsQuota(provider) {
+    return (Array.isArray(provider?.quotaArgs) && provider.quotaArgs.length > 0)
+      || provider?.quotaSource === 'codex-app-server'
+  }
+
+  /** Lightweight per-route quota refresh with in-flight deduplication and short-window throttling. */
+  const QUOTA_REFRESH_MIN_INTERVAL_MS = 20_000
+  const quotaInFlight = new Map()
+  async function refreshProviderQuota(route, explicitDistro = null, { force = false } = {}) {
+    let target = resolveRoute(route)
+    let distro = target?.distro ?? explicitDistro
+    let provider = target?.provider ?? null
+    if (provider === null && distro !== null) {
+      provider = providers.find((p) => p.route === route || p.id === route) ?? null
+    }
+    if (provider === null) {
+      return { ok: false, error: `Unknown provider "${String(route)}".` }
+    }
+    if (distro !== null && !services.wslEnv.validWslDistro(distro)) {
+      return { ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+    }
+    const resolvedRoute = distro !== null ? wslRouteFor(distro, provider.id) : provider.route
+    if (!providerSupportsQuota(provider)) {
+      return { ok: true, route: resolvedRoute, quota: [], state: services.controller.fullStateSnapshot() }
+    }
+    const existingEntry = distro !== null
+      ? (wslProbeCache.get(distro)?.providers?.[provider.id] ?? null)
+      : (probeCache.get(provider.id) ?? null)
+    const now = Date.now()
+    if (!force && existingEntry !== null && typeof existingEntry.quotaUpdatedAt === 'number'
+      && now - existingEntry.quotaUpdatedAt < QUOTA_REFRESH_MIN_INTERVAL_MS
+      && Array.isArray(existingEntry.quota) && existingEntry.quota.length > 0) {
+      return { ok: true, route: resolvedRoute, quota: existingEntry.quota, state: services.controller.fullStateSnapshot() }
+    }
+    const inflight = quotaInFlight.get(resolvedRoute)
+    if (inflight !== undefined) return inflight
+
+    const operation = (async () => {
+      let quota = []
+      if (distro !== null) {
+        let cacheEntry = wslProbeCache.get(distro)
+        if (cacheEntry === undefined) {
+          cacheEntry = await services.wslEnv.probeWslDistro(distro)
+        }
+        const info = cacheEntry?.providers?.[provider.id] ?? null
+        const binPath = info?.broken ? null : (info?.binPath ?? null)
+        if (binPath !== null && info?.signedIn !== false) {
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+            const usageRun = await services.wslEnv.runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
+            if (usageRun.ok) quota = parseQuota(usageRun.out)
+          } else if (provider.quotaSource === 'codex-app-server') {
+            quota = await fetchCodexQuota(binPath, provider, distro)
+          }
+          if (cacheEntry !== undefined && info !== null) {
+            const nextQuota = quota.length > 0 ? quota : (Array.isArray(info.quota) ? info.quota : [])
+            cacheEntry.providers = {
+              ...(cacheEntry.providers ?? {}),
+              [provider.id]: { ...info, quota: nextQuota, quotaUpdatedAt: Date.now() },
+            }
+          }
+        }
+      } else {
+        const detected = quickDetect(provider)
+        const cached = probeCache.get(provider.id)
+        const binPath = cached?.broken ? null : detected.binPath
+        if (binPath !== null && cached?.signedIn !== false) {
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+            const usageRun = await runCapture(binPath, provider.quotaArgs, 20_000, provider)
+            if (usageRun.ok) quota = parseQuota(usageRun.out)
+          } else if (provider.quotaSource === 'codex-app-server') {
+            quota = await fetchCodexQuota(binPath, provider)
+          }
+          const nextQuota = quota.length > 0 ? quota : (Array.isArray(cached?.quota) ? cached.quota : [])
+          if (cached !== undefined) {
+            probeCache.set(provider.id, { ...cached, quota: nextQuota, quotaUpdatedAt: Date.now() })
+          } else {
+            probeCache.set(provider.id, {
+              discovered: [],
+              version: null,
+              broken: false,
+              signedIn: detected.credentialPath !== null ? true : null,
+              quota: nextQuota,
+              quotaUpdatedAt: Date.now(),
+              configFastMode: null,
+            })
+          }
+        }
+      }
+      const nextEntry = distro !== null
+        ? (wslProbeCache.get(distro)?.providers?.[provider.id] ?? null)
+        : (probeCache.get(provider.id) ?? null)
+      return {
+        ok: true,
+        route: resolvedRoute,
+        quota: Array.isArray(nextEntry?.quota) ? nextEntry.quota : quota,
+        state: services.controller.fullStateSnapshot(),
+      }
+    })()
+
+    quotaInFlight.set(resolvedRoute, operation)
+    const clear = () => {
+      if (quotaInFlight.get(resolvedRoute) === operation) quotaInFlight.delete(resolvedRoute)
+    }
+    operation.then(clear, clear)
+    return operation
+  }
+
+  /** Probe version, sign-in state, discovered models and quotas, then publish detected metadata. */
+  let versionsInFlight = null
+  function refreshVersions() {
+    // The activation warmup and the settings page's first auto-probe can overlap;
+    // one probe pass serves both instead of spawning every CLI twice.
+    if (versionsInFlight !== null) return versionsInFlight
+    const operation = (async () => {
+      await refreshSystemPath()
+      return Promise.all(providers.map((provider) => refreshProvider(provider)))
+    })()
+    versionsInFlight = operation
+    const clear = () => {
+      if (versionsInFlight === operation) versionsInFlight = null
+    }
+    operation.then(clear, clear)
+    return operation
+  }
+
+  /** Install a missing CLI using its platform installer command, then refresh detection state. */
+  async function installProvider(route) {
+    const provider = byRoute.get(route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (inFlightActions.has(provider.id)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
+    }
+    inFlightActions.set(provider.id, 'install')
+    try {
+      const existing = quickDetect(provider)
+      if (existing.binPath !== null) {
+        const refreshed = await refreshProvider(provider)
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: {
+            action: 'install',
+            status: 'already-installed',
+            afterVersion: refreshed.version,
+            loginHint: provider.loginHint ?? null,
+          },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+      const installCmd = installCommandFor(provider)
+      if (installCmd === null || installCmd.trim() === '') {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'install', status: 'failed', error: `No install command is configured for ${provider.name}.` },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+      const run = await runShellCommand(installCmd, INSTALL_TIMEOUT_MS, provider)
+      const combined = cleanOutput(`${run.out}\n${run.err}`)
+      if (!run.ok) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: {
+            action: 'install',
+            status: 'failed',
+            error: conciseError(combined, `Failed to install ${provider.name}.`),
+          },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+      await refreshSystemPath()
+      const refreshed = await refreshProvider(provider)
+      const status = refreshed.detected.binPath !== null ? 'installed' : 'installed-restart-needed'
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: {
+          action: 'install',
+          status,
+          afterVersion: refreshed.version,
+          loginHint: provider.loginHint ?? null,
+        },
+        state: { providers: services.controller.snapshot() },
+      }
+    } finally {
+      inFlightActions.delete(provider.id)
+    }
+  }
+
+  /** Check for and apply an update for an installed CLI, reporting whether it updated or was already latest. */
+  async function updateProvider(route) {
+    const provider = byRoute.get(route)
+    if (provider === undefined) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` }
+    if (inFlightActions.has(provider.id)) {
+      return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
+    }
+    inFlightActions.set(provider.id, 'update')
+    try {
+      await refreshSystemPath()
+      const detected = quickDetect(provider)
+      if (detected.binPath === null) {
+        await refreshProvider(provider)
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+
+      const beforeVersion = (await probeVersion(detected.binPath, provider)).version
+      const beforeSemver = extractSemver(beforeVersion)
+      const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0
+      const updateCmd = updateCommandFor(provider)
+
+      // Path 1: npm-managed package (e.g. Codex CLI) — check registry first so already-latest returns fast.
+      if (!provider.customUpdate && provider.npmPackage !== undefined && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
+        const npmBin = whichSync(['npm'], pathDirs())
+        if (npmBin !== undefined) {
+          let latestVersion = null
+          const viewRun = await runCapture(npmBin, ['view', provider.npmPackage, 'version'], 15_000, provider)
+          if (viewRun.ok) {
+            latestVersion = parseVersionLine(viewRun.out)
+            const latestSemver = extractSemver(latestVersion)
+            if (beforeSemver !== null && latestSemver !== null) {
+              const cmp = compareSemver(beforeSemver, latestSemver)
+              if (cmp !== null && cmp >= 0) {
+                const refreshed = await refreshProvider(provider)
+                return {
+                  httpStatus: 200,
+                  ok: true,
+                  result: {
+                    action: 'update',
+                    status: 'up-to-date',
+                    beforeVersion,
+                    afterVersion: refreshed.version ?? beforeVersion,
+                    latestVersion: latestSemver,
+                  },
+                  state: { providers: services.controller.snapshot() },
+                }
+              }
+            }
+          }
+          const upgradeRun = await runCapture(npmBin, ['install', '-g', `${provider.npmPackage}@latest`], INSTALL_TIMEOUT_MS, provider)
+          const combined = cleanOutput(`${upgradeRun.out}\n${upgradeRun.err}`)
+          if (!upgradeRun.ok) {
+            return {
+              httpStatus: 200,
+              ok: true,
+              result: {
+                action: 'update',
+                status: 'failed',
+                beforeVersion,
+                error: conciseError(combined, `Failed to update ${provider.name}.`),
+              },
+              state: { providers: services.controller.snapshot() },
+            }
+          }
+          await refreshSystemPath()
+          const refreshed = await refreshProvider(provider)
+          const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+          return {
+            httpStatus: 200,
+            ok: true,
+            result: {
+              action: 'update',
+              status,
+              beforeVersion,
+              afterVersion: refreshed.version,
+              latestVersion,
+            },
+            state: { providers: services.controller.snapshot() },
+          }
+        }
+      }
+
+      // Path 2: built-in self-update subcommand (e.g. `agy update`, `codex update`, `grok update`),
+      // with fallback to the platform update/install command if the CLI lacks that subcommand.
+      let run
+      let combined = ''
+      if (!provider.customUpdate && hasUpdateArgs) {
+        run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
+        combined = cleanOutput(`${run.out}\n${run.err}`)
+        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+          run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
+          combined = cleanOutput(`${run.out}\n${run.err}`)
+        }
+      } else if (updateCmd !== null) {
+        run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
+        combined = cleanOutput(`${run.out}\n${run.err}`)
+      } else {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: {
+            action: 'update',
+            status: 'failed',
+            beforeVersion,
+            error: `No update command is configured for ${provider.name}.`,
+          },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+
+      if (!run.ok) {
+        return {
+          httpStatus: 200,
+          ok: true,
+          result: {
+            action: 'update',
+            status: 'failed',
+            beforeVersion,
+            error: conciseError(combined, `Failed to update ${provider.name}.`),
+          },
+          state: { providers: services.controller.snapshot() },
+        }
+      }
+
+      await refreshSystemPath()
+      const refreshed = await refreshProvider(provider)
+      const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+      return {
+        httpStatus: 200,
+        ok: true,
+        result: {
+          action: 'update',
+          status,
+          beforeVersion,
+          afterVersion: refreshed.version,
+          latestVersion: null,
+        },
+        state: { providers: services.controller.snapshot() },
+      }
+    } finally {
+      inFlightActions.delete(provider.id)
+    }
+  }
+
+
+  return {
+    runCapture,
+    runShellCommand,
+    refreshSystemPath,
+    probeVersion,
+    fetchCodexQuota,
+    refreshProvider,
+    providerSupportsQuota,
+    refreshProviderQuota,
+    refreshVersions,
+    installProvider,
+    updateProvider,
+  }
+}

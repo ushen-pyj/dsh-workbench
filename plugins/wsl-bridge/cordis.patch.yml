@@ -1,4 +1,4 @@
-# dsh-workbench · WSL bridge: Remote-WSL Linux DSH Host manager, WSL workspace picker, and distinct workspace icon coloring.
+# dsh-workbench · WSL bridge: WSL Linux DSH Host manager, WSL workspace picker, and distinct workspace icon coloring.
 #
 # Every key below is optional; the values shown are the built-in defaults.
 # - insert:

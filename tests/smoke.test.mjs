@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import test from 'node:test'
+import vm from 'node:vm'
+
+function createStubHostCtx() {
+  const registeredAdapters = []
+  const registeredRoutes = []
+  const registeredSkillProviders = []
+  const cleanups = []
+  const listeners = new Map()
+
+  const webServer = {
+    getOrigin: () => 'http://127.0.0.1:64319',
+    register(spec) {
+      registeredRoutes.push(spec)
+      return () => {}
+    },
+  }
+  const skills = {
+    registerProvider(factory) {
+      const provider = factory({ invalidate: () => {} })
+      registeredSkillProviders.push(provider)
+      return () => {}
+    },
+  }
+  const services = { webServer, skills }
+
+  const ctx = {
+    llm: {
+      registerAdapter(routes, adapter) {
+        registeredAdapters.push({ routes, adapter })
+        const handle = () => {}
+        handle.replace = (next) => { registeredAdapters.push({ routes: next, adapter, replaced: true }) }
+        return handle
+      },
+    },
+    get: (name) => services[name],
+    on(event, fn) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(fn)
+      listeners.set(event, set)
+      return () => set.delete(fn)
+    },
+    emit: () => {},
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+    },
+    logger: { warn: () => {}, info: () => {} },
+  }
+
+  return {
+    ctx,
+    registeredAdapters,
+    registeredRoutes,
+    registeredSkillProviders,
+    disposeAll() {
+      for (const fn of cleanups.reverse()) fn()
+    },
+  }
+}
+
+function loadClientBundle(relPath) {
+  const code = readFileSync(resolve(relPath), 'utf8')
+  let spec = null
+  const React = {
+    createElement: (...args) => ({ type: args[0], props: args[1] ?? {}, children: args.slice(2) }),
+    useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    Fragment: 'Fragment',
+  }
+  const ReactDOM = { createPortal: (node) => node }
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(next) { spec = next },
+      },
+    },
+    globalThis: {},
+    document: {
+      head: { appendChild: () => {} },
+      body: {},
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove: () => {}, parentNode: null }),
+      querySelectorAll: () => [],
+    },
+    navigator: { platform: 'Win32' },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, state: {} }) }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(code, sandbox, { filename: relPath })
+  assert.ok(spec !== null, `${relPath} did not register via window.__ModuleLoader__.load`)
+  const plugin = spec.factory((name) => {
+    if (name === 'react') return React
+    if (name === 'react-dom') return ReactDOM
+    throw new Error(`Unexpected external module: ${name}`)
+  })
+  return { spec, plugin }
+}
+
+test('cli-bridge host bundle exports contract and mounts cleanly', async () => {
+  const mod = await import('../plugins/cli-bridge/index.js')
+  assert.deepEqual(mod.inject, ['llm'])
+  assert.equal(typeof mod.apply, 'function')
+  assert.equal(typeof mod.__internals, 'object')
+  for (const key of [
+    'BUILTIN',
+    'buildProviders',
+    'hashText',
+    'hashMessages',
+    'extractAssistantPlainText',
+    'extractCliActionLine',
+    'blocksToText',
+    'trimTranscriptEntries',
+    'buildPrompt',
+    'buildDeltaPrompt',
+    'createAcpSession',
+    'createAcpSessionPool',
+    'createSessionContinuityStore',
+  ]) {
+    assert.ok(key in mod.__internals, `missing __internals.${key}`)
+  }
+
+  const host = createStubHostCtx()
+  mod.apply(host.ctx, {})
+  assert.ok(host.registeredAdapters.length >= 1, 'adapter should be registered')
+  assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/cli-bridge'))
+  assert.equal(host.registeredSkillProviders.length, 1)
+  host.disposeAll()
+})
+
+test('wsl-bridge host bundle exports contract and mounts cleanly', async () => {
+  const mod = await import('../plugins/wsl-bridge/index.js')
+  assert.deepEqual(mod.inject, [])
+  assert.equal(typeof mod.apply, 'function')
+  assert.equal(typeof mod.parseWslUncPath, 'function')
+  assert.equal(typeof mod.toWslUncPath, 'function')
+
+  const host = createStubHostCtx()
+  mod.apply(host.ctx, {})
+  assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/wsl-bridge'))
+  host.disposeAll()
+})
+
+test('cli-bridge client bundle loads and registers slots', () => {
+  const { spec, plugin } = loadClientBundle('plugins/cli-bridge/client.js')
+  assert.equal(spec.id, '@dsh-workbench/cli-bridge')
+  assert.equal(typeof plugin.apply, 'function')
+
+  const registeredSlots = []
+  const context = {
+    effect: (fn) => { fn() },
+    locale: { register: () => () => {}, bind: () => (k) => k, subscribe: () => () => {} },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (meta) => { registeredSlots.push(meta); return () => {} },
+    },
+    inject: () => {},
+    get: () => undefined,
+  }
+  plugin.apply(context)
+  assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-cli-bridge'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-codex-fast'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-cli-quota'))
+})
+
+test('wsl-bridge client bundle loads and registers slots', () => {
+  const { spec, plugin } = loadClientBundle('plugins/wsl-bridge/client.js')
+  assert.equal(spec.id, '@dsh-workbench/wsl-bridge')
+  assert.equal(typeof plugin.apply, 'function')
+
+  const registeredSlots = []
+  const context = {
+    effect: (fn) => { fn() },
+    locale: { getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
+    workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+    uiWorkspace: { pickDirectory: async () => null },
+    layout: { selectPanel: () => {} },
+    contextMenus: { register: () => () => {} },
+    slots: {
+      inject: (_name, fn) => {
+        const res = fn()
+        if (res && typeof res[Symbol.iterator] === 'function') {
+          for (const _ of res) { /* consume generator */ }
+        }
+      },
+      register: (meta) => { registeredSlots.push(meta); return () => {} },
+    },
+  }
+  plugin.apply(context)
+  assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-wsl-bridge'))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.panellist' && s.id === 'dsh-workbench-wsl-bridge'))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.workspaces.directoryFlow' && s.priority === -100))
+})
