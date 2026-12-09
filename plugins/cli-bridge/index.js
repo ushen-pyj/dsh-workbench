@@ -1,5 +1,5 @@
 /**
- * CLI Bridge — Host half.
+ * dsh-workbench · CLI bridge — Host half.
  *
  * Borrows locally installed, already signed-in vendor CLIs (Codex, Google
  * Antigravity, Cursor, Grok Build) and exposes each one as an LLM provider
@@ -24,14 +24,14 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
-/** Every route this plugin owns is prefixed, so it cannot collide with an adapter's own routes. */
-const ROUTE_PREFIX = 'cli-'
+/** Every route this plugin owns is prefixed with the repository name, so it cannot collide with an adapter's own routes. */
+const ROUTE_PREFIX = 'dsh-workbench-'
 
 /** Durable state (which CLIs the user connected) survives a plugin reload and a restart. */
-const STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'cli-bridge', 'state.json')
+const STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-workbench', 'cli-bridge.json')
 
 /** HTTP surface used by the Client half. An exact route wins over `/api` and the SPA fallback. */
-const ROUTE_PATH = '/plugin/cli-bridge'
+const ROUTE_PATH = '/plugin/dsh-workbench/cli-bridge'
 
 const DEFAULT_TIMEOUT_MS = 10 * 60_000
 const DEFAULT_CONTEXT_WINDOW = 200_000
@@ -189,10 +189,11 @@ function pathDirs() {
   return out
 }
 
-/** Read a JSON file, returning undefined for a missing or malformed file. */
+/** Read a JSON file, returning undefined for a missing or malformed file. Tolerates a UTF-8 BOM. */
 function readJson(path) {
   try {
-    return JSON.parse(readFileSync(path, 'utf8'))
+    const raw = readFileSync(path, 'utf8')
+    return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw)
   } catch {
     return undefined
   }
@@ -725,7 +726,7 @@ export function apply(ctx, config) {
 
   ctx.effect(
     () => ctx.llm.registerAdapter(providers.map((provider) => provider.route), adapter),
-    'cli-bridge: adapter',
+    'dsh-workbench: adapter',
   )
 
   // ---------------------------------------------------------------- detection
@@ -888,7 +889,7 @@ export function apply(ctx, config) {
    */
   function requestAllowed(req) {
     if (req.method === 'GET') return true
-    const header = req.headers['x-dsh-cli-bridge']
+    const header = req.headers['x-dsh-workbench-cli-bridge']
     if (typeof header === 'string' && header === nonce) return true
     const origin = req.headers.origin
     if (typeof origin !== 'string') return false
@@ -969,14 +970,14 @@ export function apply(ctx, config) {
       } catch {
         endpoint = ROUTE_PATH
       }
-      table.push({ kind: 'global', name: '__DSH_CLI_BRIDGE__', value: { endpoint, nonce } })
+      table.push({ kind: 'global', name: '__DSH_WORKBENCH_CLI_BRIDGE__', value: { endpoint, nonce } })
     })
 
     return () => {
       disposeInject()
       disposeRoute()
     }
-  }, 'cli-bridge: settings route')
+  }, 'dsh-workbench: settings route')
 
   // Warm the version/model cache once, so the first settings visit is populated
   // and discovery-only routes (Antigravity) advertise their real model list.
@@ -985,5 +986,5 @@ export function apply(ctx, config) {
     return () => {
       probeCache.clear()
     }
-  }, 'cli-bridge: warmup')
+  }, 'dsh-workbench: warmup')
 }

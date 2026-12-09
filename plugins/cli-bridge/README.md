@@ -1,4 +1,7 @@
-# CLI Bridge
+# dsh-workbench · CLI bridge
+
+Part of the [`dsh-workbench`](../../README.md) repository
+(`@dsh-workbench/cli-bridge`).
 
 Uses the AI vendor CLIs already installed and signed in on this machine as
 selectable model providers inside DeepSeek Harness.
@@ -14,14 +17,15 @@ Supported out of the box:
 
 ## What it does
 
-- **Settings → CLI Bridge** is a new settings section that lists each vendor
-  CLI, whether its executable was found, whether the account is signed in (a
-  known credential file, or a probe such as `agy usage`), and the models it
+- **Settings → Workbench · CLI bridge** is a new settings section that lists each
+  vendor CLI, whether its executable was found, whether the account is signed in
+  (a known credential file, or a probe such as `agy usage`), and the models it
   offers. **Connect** / **Disconnect** toggles are stored under
-  `$DSH_HOME/cli-bridge/state.json`.
-- **A connected CLI becomes an LLM provider route** (`cli-codex`,
-  `cli-antigravity`, `cli-cursor`, `cli-grok`), so its models appear in the
-  composer model picker and in `/model` under their own provider group.
+  `$DSH_HOME/dsh-workbench/cli-bridge.json`.
+- **A connected CLI becomes an LLM provider route** (`dsh-workbench-codex`,
+  `dsh-workbench-antigravity`, `dsh-workbench-cursor`, `dsh-workbench-grok`), so
+  its models appear in the composer model picker and in `/model` under their own
+  provider group.
 - **The Models settings page** gets a summary card listing every connected CLI
   and the models it currently advertises.
 - Each request flattens the session transcript into one prompt and runs the
@@ -42,7 +46,8 @@ Supported out of the box:
 The plugin row in `cordis.patch.yml` accepts (all optional):
 
 ```yaml
-- name: '@local/dsh-cli-bridge'
+- id: dsh-workbench-cli-bridge
+  name: '@dsh-workbench/cli-bridge'
   config:
     timeoutMs: 600000          # per-request CLI timeout
     maxPromptChars: 120000     # transcript characters sent to the CLI

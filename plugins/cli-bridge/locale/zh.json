@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "CLI 桥接",
-    "description": "把本机已登录的 AI 厂商 CLI（Codex、Google Antigravity、Cursor、Grok Build）注册为模型提供者。在「设置 → CLI 桥接」中连接，之后该 CLI 的模型会以自己的分组出现在输入框的模型选择器里。每次请求会在会话工作目录中运行厂商 CLI，提示词通过该厂商自己的账号发出，工具与审批策略也由该 CLI 自己决定；不会转发工具调用，CLI 只返回文本。",
+    "title": "DSH Workbench · CLI 桥接",
+    "description": "dsh-workbench 插件：把本机已登录的 AI 厂商 CLI（Codex、Google Antigravity、Cursor、Grok Build）注册为模型提供者。在「设置 → Workbench · CLI 桥接」中连接，之后该 CLI 的模型会以自己的分组出现在输入框的模型选择器里。每次请求会在会话工作目录中运行厂商 CLI，提示词通过该厂商自己的账号发出，工具与审批策略也由该 CLI 自己决定；不会转发工具调用，CLI 只返回文本。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

@@ -1,23 +1,23 @@
 /**
- * CLI Bridge — Client half.
+ * dsh-workbench · CLI bridge — Client half.
  *
  * Registers one Settings section (connect/disconnect the locally signed-in
  * vendor CLIs), its navigation icon, and a summary card on the Models page.
  * Everything talks to the Host half through the exact route the Host
- * registers at `/plugin/cli-bridge`.
+ * registers at `/plugin/dsh-workbench/cli-bridge`.
  */
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-cli-bridge',
+  id: '@dsh-workbench/cli-bridge',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
     const EN = {
-      sectionTitle: 'CLI Bridge',
+      sectionTitle: 'Workbench · CLI bridge',
       sectionDesc:
         'Use the AI vendor CLIs already signed in on this machine as selectable models. DeepSeek Harness keeps the session, the conversation log, and the model picker; the vendor CLI does the inference in the session workspace.',
-      iconLabel: 'CLI Bridge',
+      iconLabel: 'Workbench CLI bridge',
       refresh: 'Refresh',
       refreshing: 'Checking…',
       connect: 'Connect',
@@ -52,19 +52,19 @@ window.__ModuleLoader__.load({
       needReload: 'The Host is reachable but the page predates the plugin. Reload the page to finish connecting.',
       footerNote:
         'The CLI runs with your own account and its own permissions. Prompts are flattened from the session transcript; the vendor CLI keeps its own tools and approval policy.',
-      modelsTitle: 'CLI Bridge',
+      modelsTitle: 'Workbench · CLI bridge',
       modelsDesc: 'Models provided by AI CLIs signed in on this machine.',
-      modelsEmpty: 'No CLI is connected yet. Open Settings → CLI Bridge to connect one.',
-      modelsOpen: 'Open Settings → CLI Bridge',
+      modelsEmpty: 'No CLI is connected yet. Open Settings → Workbench · CLI bridge to connect one.',
+      modelsOpen: 'Open Settings → Workbench · CLI bridge',
       modelsShow: 'show',
       modelsHide: 'hide',
     }
 
     const ZH = {
-      sectionTitle: 'CLI 桥接',
+      sectionTitle: 'Workbench · CLI 桥接',
       sectionDesc:
         '把本机已登录的 AI 厂商 CLI 当作可选模型使用。会话、对话记录和模型选择仍由 DeepSeek Harness 持有，实际推理交给厂商 CLI 在会话工作目录中完成。',
-      iconLabel: 'CLI 桥接',
+      iconLabel: 'Workbench CLI 桥接',
       refresh: '重新检测',
       refreshing: '检测中…',
       connect: '连接',
@@ -99,10 +99,10 @@ window.__ModuleLoader__.load({
       needReload: 'Host 可访问，但当前页面早于插件加载。刷新页面后再连接。',
       footerNote:
         'CLI 使用你自己的账号和它自身的权限策略运行。提示词由会话记录摊平而来；工具与审批策略仍由厂商 CLI 自己持有。',
-      modelsTitle: 'CLI 桥接',
+      modelsTitle: 'Workbench · CLI 桥接',
       modelsDesc: '由本机已登录的 AI CLI 提供的模型。',
-      modelsEmpty: '还没有连接任何 CLI。到「设置 → CLI 桥接」中连接一个。',
-      modelsOpen: '打开「设置 → CLI 桥接」',
+      modelsEmpty: '还没有连接任何 CLI。到「设置 → Workbench · CLI 桥接」中连接一个。',
+      modelsOpen: '打开「设置 → Workbench · CLI 桥接」',
       modelsShow: '展开',
       modelsHide: '收起',
     }
@@ -210,7 +210,7 @@ window.__ModuleLoader__.load({
       const fallback = dictFor(context)
       let bound
       try {
-        bound = context?.locale?.bind?.('cli-bridge')
+        bound = context?.locale?.bind?.('dsh-workbench-cli-bridge')
       } catch {
         bound = undefined
       }
@@ -229,16 +229,16 @@ window.__ModuleLoader__.load({
 
     /** The Host injects `{ endpoint, nonce }` as a page global; without it we fall back to the exact path. */
     function bridgeTarget() {
-      const injected = globalThis.__DSH_CLI_BRIDGE__
+      const injected = globalThis.__DSH_WORKBENCH_CLI_BRIDGE__
       if (injected !== null && typeof injected === 'object' && typeof injected.endpoint === 'string') {
         return { endpoint: injected.endpoint, nonce: typeof injected.nonce === 'string' ? injected.nonce : null }
       }
-      return { endpoint: '/plugin/cli-bridge', nonce: null }
+      return { endpoint: '/plugin/dsh-workbench/cli-bridge', nonce: null }
     }
 
     async function request(method, payload) {
       const target = bridgeTarget()
-      const headers = { 'x-dsh-cli-bridge': target.nonce ?? '', accept: 'application/json' }
+      const headers = { 'x-dsh-workbench-cli-bridge': target.nonce ?? '', accept: 'application/json' }
       if (method === 'POST') headers['content-type'] = 'application/json'
       const response = await fetch(target.endpoint, {
         method,
@@ -550,8 +550,8 @@ window.__ModuleLoader__.load({
       apply(context) {
         try {
           context.effect(
-            () => context.locale.register('cli-bridge', { zh: ZH, en: EN }),
-            'cli-bridge: dictionary',
+            () => context.locale.register('dsh-workbench-cli-bridge', { zh: ZH, en: EN }),
+            'dsh-workbench: dictionary',
           )
         } catch {
           /* the page still renders through the local fallback dictionary */
@@ -563,21 +563,21 @@ window.__ModuleLoader__.load({
 
         context.slots.inject('settings.section', () => context.slots.register({
           name: 'settings.section',
-          id: 'cli-bridge',
+          id: 'dsh-workbench-cli-bridge',
           order: 25,
           label: () => makeTranslate(context)('sectionTitle'),
         }, Page))
 
         context.slots.inject('settings.section.icon', () => context.slots.register({
           name: 'settings.section.icon',
-          id: 'cli-bridge',
+          id: 'dsh-workbench-cli-bridge',
           order: 25,
           label: () => t('iconLabel'),
         }, BridgeIcon))
 
         context.slots.inject('settings.models.footer', () => context.slots.register({
           name: 'settings.models.footer',
-          id: 'cli-bridge',
+          id: 'dsh-workbench-cli-bridge',
           order: 40,
           label: () => t('modelsTitle'),
         }, Footer))

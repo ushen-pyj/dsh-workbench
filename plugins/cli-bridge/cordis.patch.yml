@@ -1,9 +1,9 @@
-# CLI Bridge: borrow the vendor CLIs already signed in on this machine.
+# dsh-workbench · CLI bridge: borrow the vendor CLIs already signed in on this machine.
 #
 # Every key below is optional; the values shown are the built-in defaults.
 # - insert:
-#     - id: cli-bridge
-#       name: '@local/dsh-cli-bridge'
+#     - id: dsh-workbench-cli-bridge
+#       name: '@dsh-workbench/cli-bridge'
 #       config:
 #         timeoutMs: 600000          # per-request CLI timeout
 #         maxPromptChars: 120000     # transcript characters sent to the CLI
@@ -17,5 +17,5 @@
 #             extraArgs: []
 #             models: [{ id: default, name: 'Codex (CLI default)' }]
 - insert:
-    - id: cli-bridge
-      name: '@local/dsh-cli-bridge'
+    - id: dsh-workbench-cli-bridge
+      name: '@dsh-workbench/cli-bridge'

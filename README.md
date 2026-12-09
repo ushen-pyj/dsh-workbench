@@ -1,24 +1,30 @@
-# DSH Workbench
+# dsh-workbench
 
-DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发的 DSH bundle，插件本体放在 `plugins/` 下，每个子目录就是一个可以单独安装的 bundle。
+DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发的 DSH bundle。插件本体放在 `plugins/` 下，每个子目录就是一个可以单独安装的 bundle。
 
-| 插件 | 作用 |
-| --- | --- |
-| [`plugins/cli-bridge`](plugins/cli-bridge/README.md) | 把本机已登录的 AI 厂商 CLI（Codex、Google Antigravity、Cursor、Grok Build）注册为 DSH 可选模型 |
+| 插件 | 包名 | 作用 |
+| --- | --- | --- |
+| [`plugins/cli-bridge`](plugins/cli-bridge/README.md) | `@dsh-workbench/cli-bridge` | 把本机已登录的 AI 厂商 CLI（Codex、Google Antigravity、Cursor、Grok Build）注册为 DSH 可选模型；设置里新增「Workbench · CLI 桥接」一栏 |
 
 ## 安装到 DSH
 
-每个 `plugins/<name>/` 目录本身就是一个完整的 bundle 包（含 `package.json` 的 `dsh.bundle.patch` 和可选的 `dsh.client`）。三种安装方式任选其一：
+每个 `plugins/<name>/` 目录本身就是一个完整的 bundle 包（含 `package.json` 的 `dsh.bundle.patch` 和可选的 `dsh.client`）。两种安装方式：
 
-1. **界面安装**：DSH 中打开「设置 → 插件」，选择添加本地插件并指向 `D:\workspace\dsh-workbench\plugins\cli-bridge`。
-2. **CLI 安装**：
-   ```powershell
-   dsh --profile desktop plugin add D:\workspace\dsh-workbench\plugins\cli-bridge
-   ```
-   具体子命令以 `dsh --help` 为准。
-3. **让 Agent 安装**：把该目录告诉 DSH 会话里的 Agent，由它调用 Plugin Manager 安装。
+1. **界面安装**：DSH 中打开「设置 → 插件」，添加本地插件并指向
+   `D:\workspace\dsh-workbench\plugins\cli-bridge`。
+2. **让 Agent 安装**：在 DSH 会话里把该目录告诉 Agent，由它调用 Plugin Manager 的 `install_bundle` 安装。
 
-安装后是**目录链接**，不是拷贝：直接修改本仓库中的文件即可，Host 半边的改动需要重新加载插件（禁用再启用）或重启 DSH，浏览器半边的改动刷新页面即可。
+> 若某个环境里 `dsh` 已在 `PATH` 上，也可以用 CLI，但子命令名以 `dsh --help` 为准（本仓库未验证）。
+
+安装的是**目录链接**（pnpm `link:` → 一个 Junction），不是拷贝：改本仓库文件就等于改已安装的插件，见下节。
+
+## 改动何时生效
+
+| 改动的文件 | 生效方式 |
+| --- | --- |
+| `index.js`（Host 半边） | 模块只在插件激活时加载一次，**不会**热更。改完在「设置 → 插件」里把该插件禁用再启用，或重启 DSH |
+| `client.js`、`locale/*.json`、`icon.svg`、`docs/*` | 浏览器按需从磁盘取，**刷新页面**即可（禁用再启用也会重新拉取） |
+| `package.json`、`cordis.patch.yml` | 需要重新安装 / 重新加载插件条目，改包名要重新安装 |
 
 ## 目录约定
 
@@ -37,8 +43,25 @@ DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发�
 └── .gitignore
 ```
 
+## 命名约定
+
+所有命名以仓库名 `dsh-workbench` 为根，便于同仓库收纳多个插件且互不冲突：
+
+| 类型 | 形式 | 示例 |
+| --- | --- | --- |
+| npm 包名 | `@dsh-workbench/<插件>` | `@dsh-workbench/cli-bridge` |
+| Loader 条目 id | `dsh-workbench-<插件>` | `dsh-workbench-cli-bridge` |
+| 客户端模块 id | 同包名 | `@dsh-workbench/cli-bridge` |
+| 设置分区 / 图标 / 模型页卡片 id | 同条目 id | `dsh-workbench-cli-bridge` |
+| 本地化命名空间 | 同条目 id | `dsh-workbench-cli-bridge` |
+| 模型提供者路由 | `dsh-workbench-<厂商>` | `dsh-workbench-antigravity` |
+| HTTP 端点 | `/plugin/dsh-workbench/<插件>` | `/plugin/dsh-workbench/cli-bridge` |
+| 运行时状态文件 | `$DSH_HOME/dsh-workbench/<插件>.json` | `$DSH_HOME/dsh-workbench/cli-bridge.json` |
+| 页面全局注入 | `__DSH_WORKBENCH_<插件>__` | `__DSH_WORKBENCH_CLI_BRIDGE__` |
+| 界面标题 | `Workbench · <功能>` | `Workbench · CLI 桥接` |
+
 ## 开发约定
 
-- 新插件放在 `plugins/<kebab-case-name>/`，包名统一使用 `@local/<name>`。
+- 新插件放在 `plugins/<kebab-case-name>/`，按上表取包名与各项 id。
 - 新增或修改插件时同步更新本 README 的插件表。
 - 不要在仓库里提交凭据、token 或 `$DSH_HOME` 下的运行时状态。

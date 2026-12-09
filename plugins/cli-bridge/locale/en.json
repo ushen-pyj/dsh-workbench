@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "CLI Bridge",
-    "description": "Exposes the AI vendor CLIs already signed in on this machine (Codex, Google Antigravity, Cursor, Grok Build) as model providers. Connect one in Settings → CLI Bridge; its models then appear in the composer model picker under that provider's own group. Each request runs the vendor CLI in the session workspace, so the prompt leaves the machine through that vendor's own account and the CLI applies its own tool and approval policy. Tool calls are not forwarded: the CLI answers with text only.",
+    "title": "DSH Workbench · CLI bridge",
+    "description": "dsh-workbench plugin: exposes the AI vendor CLIs already signed in on this machine (Codex, Google Antigravity, Cursor, Grok Build) as model providers. Connect one in Settings → Workbench · CLI bridge; its models then appear in the composer model picker under that provider's own group. Each request runs the vendor CLI in the session workspace, so the prompt leaves the machine through that vendor's own account and the CLI applies its own tool and approval policy. Tool calls are not forwarded: the CLI answers with text only.",
     "detail": "docs/DETAIL.md"
   }
 }
