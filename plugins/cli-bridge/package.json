@@ -1,9 +1,9 @@
 {
   "name": "@dsh-workbench/cli-bridge",
-  "version": "1.0.1",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
-  "description": "dsh-workbench: uses the AI vendor CLIs already signed in on this machine as selectable model providers.",
+  "description": "dsh-workbench: uses the AI vendor CLIs already signed in on this machine and inside WSL distros as selectable model providers.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ushen-pyj/dsh-workbench.git",

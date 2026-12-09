@@ -1,1 +1,1 @@
-![One settings row per signed-in CLI, each with a connect control, next to the model picker that lists the connected CLI's models](preview.svg)
+![One card per signed-in CLI with its name, vendor and connection status, an expandable list of the models it offers, and the account quota with remaining percentages and reset countdowns](preview.svg)

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "WSL connections",
+    "description": "dsh-workbench plugin: Remote-WSL support for DeepSeek Harness. Run native Linux DSH Hosts inside your WSL distros (native bash, Landlock sandbox, Linux PTY terminal, and each distro's own CLIs via CLI Bridge), add WSL directories directly from New Workspace, distinguish WSL workspaces with custom icon colors and optional distro badges, and embed or launch WSL Linux DSH Hosts from the sidebar.",
+    "detail": "docs/DETAIL.md"
+  }
+}

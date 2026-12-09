@@ -1,0 +1,45 @@
+{
+  "name": "@dsh-workbench/wsl-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "dsh-workbench: Remote-WSL integration — runs native Linux DSH Hosts inside WSL distros, adds WSL workspaces directly from New Workspace, styles WSL workspace icons distinctly, and embeds WSL Host workbenches.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ushen-pyj/dsh-workbench.git",
+    "directory": "plugins/wsl-bridge"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

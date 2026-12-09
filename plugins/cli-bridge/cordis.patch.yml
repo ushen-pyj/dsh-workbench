@@ -5,17 +5,23 @@
 #     - id: dsh-workbench-cli-bridge
 #       name: '@dsh-workbench/cli-bridge'
 #       config:
-#         timeoutMs: 600000          # per-request CLI timeout
+#         timeoutMs: 1800000         # per-request CLI timeout (30 min; a CLI agent can run long)
 #         maxPromptChars: 120000     # transcript characters sent to the CLI
 #         contextWindow: 200000      # advertised context window
 #         maxOutputTokens: 32000     # advertised output cap
 #         includeSystemPrompt: true  # forward the Harness system prompt
-#         estimateUsage: true        # report character-based token estimates
+#         estimateUsage: true        # character-based token estimates (real CLI counters win)
+#         thoughts: true             # read the CLI's on-disk thought summary (~/.gemini/antigravity-cli/brain)
+#         thoughtDir: null           # override that directory
 #         providers:
-#           codex:
-#             bin: ['codex']
-#             extraArgs: []
-#             models: [{ id: default, name: 'Codex (CLI default)' }]
+#           antigravity:
+#             acp: true              # drive `agy acp` (streaming text, tool calls, cache-hit usage)
+#             streamJson: true       # fallback: --output-format stream-json step events
+#             images: true           # advertise image input
+#             promptOnStdin: true    # write the prompt to stdin (argv has a Windows length limit)
+#             printTimeout: true     # let the CLI end its own turn under timeoutMs
+#             quotaArgs: ['usage']   # command that prints the account quota
+#             models: [{ id: default, name: 'Antigravity (CLI default)' }]
 - insert:
     - id: dsh-workbench-cli-bridge
       name: '@dsh-workbench/cli-bridge'

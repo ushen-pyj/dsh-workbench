@@ -1,0 +1,18 @@
+# dsh-workbench · WSL bridge: Remote-WSL Linux DSH Host manager, WSL workspace picker, and distinct workspace icon coloring.
+#
+# Every key below is optional; the values shown are the built-in defaults.
+# - insert:
+#     - id: dsh-workbench-wsl-bridge
+#       name: '@dsh-workbench/wsl-bridge'
+#       config:
+#         dshVersion: 'latest'              # @deepseek-ai/dsh version to install inside WSL (or '0.2.2-rc.5')
+#         nodeVersion: '22.14.0'            # portable Node.js LTS version downloaded if WSL lacks Linux Node >= 20
+#         portBase: 17820                   # starting loopback port for WSL Linux DSH Hosts
+#         hiddenDistros:                    # system distros hidden by default in the picker
+#           - docker-desktop
+#           - docker-desktop-data
+#         syncCliBridge: true               # auto-install @dsh-workbench/cli-bridge into each WSL DSH Host
+#         syncCredentials: true             # copy Windows ~/.dsh/.credentials.yaml if WSL has none
+- insert:
+    - id: dsh-workbench-wsl-bridge
+      name: '@dsh-workbench/wsl-bridge'
