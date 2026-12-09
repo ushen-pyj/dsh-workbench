@@ -1,0 +1,21 @@
+# CLI Bridge: borrow the vendor CLIs already signed in on this machine.
+#
+# Every key below is optional; the values shown are the built-in defaults.
+# - insert:
+#     - id: cli-bridge
+#       name: '@local/dsh-cli-bridge'
+#       config:
+#         timeoutMs: 600000          # per-request CLI timeout
+#         maxPromptChars: 120000     # transcript characters sent to the CLI
+#         contextWindow: 200000      # advertised context window
+#         maxOutputTokens: 32000     # advertised output cap
+#         includeSystemPrompt: true  # forward the Harness system prompt
+#         estimateUsage: true        # report character-based token estimates
+#         providers:
+#           codex:
+#             bin: ['codex']
+#             extraArgs: []
+#             models: [{ id: default, name: 'Codex (CLI default)' }]
+- insert:
+    - id: cli-bridge
+      name: '@local/dsh-cli-bridge'

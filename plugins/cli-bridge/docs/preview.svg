@@ -1,0 +1,57 @@
+<svg width="640" height="300" viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A settings list of signed-in AI CLIs connected to a model picker">
+  <rect x="0" y="0" width="640" height="300" fill="none"/>
+
+  <!-- Settings section -->
+  <rect x="32" y="38" width="252" height="224" rx="14" fill="#ffffff" stroke="#b7bdc7" stroke-width="2"/>
+  <rect x="52" y="60" width="96" height="9" rx="4.5" fill="#6b7280"/>
+  <rect x="52" y="76" width="150" height="7" rx="3.5" fill="#c3c9d2"/>
+
+  <!-- row 1: connected -->
+  <circle cx="60" cy="110" r="4.5" fill="#2f9e6b"/>
+  <rect x="74" y="104" width="84" height="8" rx="4" fill="#9aa1ab"/>
+  <rect x="236" y="101" width="30" height="16" rx="8" fill="#2f5f9e"/>
+  <circle cx="258" cy="109" r="5.5" fill="#ffffff"/>
+
+  <!-- row 2: installed, not signed in -->
+  <circle cx="60" cy="148" r="4.5" fill="#c98a1e"/>
+  <rect x="74" y="142" width="70" height="8" rx="4" fill="#9aa1ab"/>
+  <rect x="236" y="139" width="30" height="16" rx="8" fill="#dfe3e8"/>
+  <circle cx="244" cy="147" r="5.5" fill="#ffffff"/>
+
+  <!-- row 3: connected -->
+  <circle cx="60" cy="186" r="4.5" fill="#2f9e6b"/>
+  <rect x="74" y="180" width="78" height="8" rx="4" fill="#9aa1ab"/>
+  <rect x="236" y="177" width="30" height="16" rx="8" fill="#2f5f9e"/>
+  <circle cx="258" cy="185" r="5.5" fill="#ffffff"/>
+
+  <!-- row 4: not installed -->
+  <circle cx="60" cy="224" r="4.5" fill="#b7bdc7"/>
+  <rect x="74" y="218" width="64" height="8" rx="4" fill="#c3c9d2"/>
+  <rect x="236" y="215" width="30" height="16" rx="8" fill="#eef0f3" stroke="#d7dbe1" stroke-width="1.5"/>
+  <circle cx="244" cy="223" r="5.5" fill="#ffffff" stroke="#d7dbe1" stroke-width="1.5"/>
+
+  <!-- connector -->
+  <path d="M292 150 H338" fill="none" stroke="#7c8593" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M330 143 L340 150 L330 157" fill="none" stroke="#7c8593" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Model picker -->
+  <rect x="352" y="38" width="256" height="224" rx="14" fill="#ffffff" stroke="#b7bdc7" stroke-width="2"/>
+  <rect x="372" y="60" width="82" height="9" rx="4.5" fill="#6b7280"/>
+
+  <rect x="368" y="82" width="224" height="34" rx="9" fill="#eef3fb" stroke="#93b3dd" stroke-width="1.5"/>
+  <rect x="380" y="91" width="66" height="7" rx="3.5" fill="#5b6470"/>
+  <rect x="380" y="102" width="104" height="6" rx="3" fill="#9aa1ab"/>
+  <circle cx="576" cy="99" r="6" fill="none" stroke="#2f5f9e" stroke-width="2"/>
+  <path d="M573 99 L575.5 101.5 L579.5 96.5" fill="none" stroke="#2f5f9e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <rect x="368" y="122" width="224" height="30" rx="9" fill="#f6f7f9"/>
+  <rect x="380" y="132" width="92" height="7" rx="3.5" fill="#9aa1ab"/>
+
+  <rect x="368" y="158" width="224" height="30" rx="9" fill="#f6f7f9"/>
+  <rect x="380" y="168" width="76" height="7" rx="3.5" fill="#9aa1ab"/>
+
+  <rect x="368" y="194" width="224" height="30" rx="9" fill="#f6f7f9"/>
+  <rect x="380" y="204" width="86" height="7" rx="3.5" fill="#9aa1ab"/>
+
+  <rect x="368" y="234" width="120" height="6" rx="3" fill="#d7dbe1"/>
+</svg>

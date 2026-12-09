@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output
+lib/
+dist/
+*.tsbuildinfo
+
+# Logs and local state
+*.log
+logs/
+.DS_Store
+Thumbs.db
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+
+# Never commit credentials or runtime state
+.env
+.env.*
+*.pem
+*.key
+credentials.json
