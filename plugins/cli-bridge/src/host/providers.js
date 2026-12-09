@@ -170,10 +170,13 @@ export const BUILTIN = [
     /** Let the CLI end its own turn just before the Host's hard timeout. */
     printTimeout: true,
     /**
-     * No `--effort` here: `agy` bakes the reasoning effort into the model id
-     * (`gemini-4-neon-high`), and passing both is rejected as a conflict. The
-     * effort is therefore chosen by picking the model.
+     * `agy` bakes the reasoning effort into its concrete model ids
+     * (`gemini-4-neon-high`, `gemini-4-neon-xhigh`, …) and rejects passing both
+     * `--model` and `--effort`. Collapsing those variants lets DSH present a
+     * two-level Model + Effort picker while resolving back to the concrete
+     * variant id for ACP `session/set_model` and `--model`.
      */
+    collapseEffortVariants: true,
     reasoningEfforts: [],
     /** Its `--mode` / `--sandbox` flags mirror the Session's DSH permission preset. */
     permissionAware: true,
@@ -301,6 +304,9 @@ export function buildProviders(config) {
       promptOnStdin: typeof extra.promptOnStdin === 'boolean' ? extra.promptOnStdin : base.promptOnStdin === true,
       printTimeout: typeof extra.printTimeout === 'boolean' ? extra.printTimeout : base.printTimeout === true,
       quotaArgs: Array.isArray(extra.quotaArgs) ? extra.quotaArgs.filter((arg) => typeof arg === 'string') : base.quotaArgs,
+      collapseEffortVariants: typeof extra.collapseEffortVariants === 'boolean'
+        ? extra.collapseEffortVariants
+        : base.collapseEffortVariants === true,
       reasoningEfforts: Array.isArray(extra.reasoningEfforts)
         ? extra.reasoningEfforts.filter((id) => typeof id === 'string' && id !== '')
         : (base.reasoningEfforts ?? []),

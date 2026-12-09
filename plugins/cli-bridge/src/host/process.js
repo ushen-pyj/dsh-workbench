@@ -196,11 +196,18 @@ export function sameArgs(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
 }
 
-export function displayLoginCommand(provider, distro = null) {
+export function displayLoginCommand(provider, distro = null, binPath = null) {
   const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : []
+  const trimmedBin = typeof binPath === 'string' ? binPath.trim() : ''
+  const useExplicitBin = distro !== null
+    && trimmedBin !== ''
+    && !/^\/usr\/(?:local\/)?bin\/[^/]+$/.test(trimmedBin)
+  const exe = useExplicitBin
+    ? (/\s/.test(trimmedBin) ? shSingleQuote(trimmedBin) : trimmedBin)
+    : provider.bin[0]
   const localCmd = loginArgs.length > 0
-    ? `${provider.bin[0]} ${loginArgs.join(' ')}`
-    : (provider.loginHint || provider.bin[0])
+    ? `${exe} ${loginArgs.join(' ')}`
+    : (useExplicitBin ? exe : (provider.loginHint || provider.bin[0]))
   return distro !== null ? `wsl -d ${distro} -- ${localCmd}` : localCmd
 }
 

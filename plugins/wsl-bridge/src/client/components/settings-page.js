@@ -8,6 +8,7 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
   const data = store.data
   const [refreshing, setRefreshing] = React.useState(false)
   const [busyDistro, setBusyDistro] = React.useState(null)
+  const [openDistros, setOpenDistros] = React.useState({})
   const [openLogs, setOpenLogs] = React.useState({})
   const [hiddenInput, setHiddenInput] = React.useState('')
   const [actionError, setActionError] = React.useState(null)
@@ -142,8 +143,22 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
           const host = item.host ?? { status: 'stopped', url: null, logs: [] }
           const probe = item.probe ?? null
           const accent = colorForDistro(data, item.name)
+          const hasDetails = probe !== null
+          const isExpanded = openDistros[item.name] === true
+          const detailsId = `wslb-details-${item.name}`
           const logsVisible = openLogs[item.name] === true
           const isBusy = busyDistro?.startsWith(`${item.name}:`) || host.status === 'deploying' || host.status === 'starting'
+
+          const toggleDistro = () => {
+            if (!hasDetails) return
+            setOpenDistros((prev) => ({ ...prev, [item.name]: !prev[item.name] }))
+          }
+          const onHeaderClick = (event) => {
+            if (!hasDetails) return
+            if (event.target?.closest?.('button, input, a, label')) return
+            if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+            toggleDistro()
+          }
 
           const hostLabel = {
             running: t('hostRunning'),
@@ -159,84 +174,121 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
             key: item.name,
             className: 'wslb-card',
             'data-running': String(host.status === 'running'),
+            'data-expanded': String(hasDetails && isExpanded),
             style: item.hidden ? { opacity: 0.6 } : undefined,
           }, [
-            h('div', { className: 'wslb-row', key: 'top' }, [
-              h('div', { className: 'wslb-row-left', key: 'l' }, [
-                h('input', {
-                  key: 'col', type: 'color', className: 'wslb-color-input',
-                  title: item.name,
-                  value: accent,
-                  onChange: (e) => void patchSettings({ distroColors: { [item.name]: e.target.value } }),
-                }),
-                h('span', { key: 'nm', className: 'wslb-distro-name' }, item.name),
-                item.isDefault ? h('span', { key: 'def', className: 'wslb-pill' }, t('defaultBadge')) : null,
-                h('span', { key: 'ver', className: 'wslb-pill' }, `WSL${item.version}`),
-                h('span', { key: 'wst', className: 'wslb-pill', 'data-tone': item.running ? 'ok' : undefined }, item.running ? t('statusRunning') : t('statusStopped')),
-                h('span', { key: 'hst', className: 'wslb-pill', 'data-tone': hostTone }, hostLabel),
+            h('div', {
+              className: 'wslb-card-head',
+              key: 'head',
+              'data-expandable': hasDetails ? 'true' : 'false',
+              onClick: onHeaderClick,
+            }, [
+              h('div', { className: 'wslb-row', key: 'top' }, [
+                h('div', { className: 'wslb-row-left', key: 'l' }, [
+                  h('input', {
+                    key: 'col', type: 'color', className: 'wslb-color-input',
+                    title: item.name,
+                    value: accent,
+                    onChange: (e) => void patchSettings({ distroColors: { [item.name]: e.target.value } }),
+                  }),
+                  h('span', { key: 'nm', className: 'wslb-distro-name' }, item.name),
+                  item.isDefault ? h('span', { key: 'def', className: 'wslb-pill' }, t('defaultBadge')) : null,
+                  h('span', { key: 'ver', className: 'wslb-pill' }, `WSL${item.version}`),
+                  h('span', { key: 'wst', className: 'wslb-pill', 'data-tone': item.running ? 'ok' : undefined }, item.running ? t('statusRunning') : t('statusStopped')),
+                  h('span', { key: 'hst', className: 'wslb-pill', 'data-tone': hostTone }, hostLabel),
+                ]),
+                h('div', { className: 'wslb-row-right', key: 'r' }, [
+                  host.status === 'running'
+                    ? [
+                      h('button', {
+                        key: 'open', type: 'button', className: 'wslb-btn', 'data-primary': 'true',
+                        onClick: () => openWorkbenchFor(item.name, { autoStart: false }),
+                      }, t('btnOpenEmbedded')),
+                      h('button', {
+                        key: 'tab', type: 'button', className: 'wslb-btn',
+                        onClick: () => window.open(host.url, '_blank', 'noopener'),
+                      }, t('btnOpenTab')),
+                      h('button', {
+                        key: 'restart', type: 'button', className: 'wslb-btn', disabled: isBusy,
+                        onClick: () => void runDistroAction(item.name, 'restart-host'),
+                      }, t('btnRestart')),
+                      h('button', {
+                        key: 'stop', type: 'button', className: 'wslb-btn', 'data-danger': 'true', disabled: isBusy,
+                        onClick: () => void runDistroAction(item.name, 'stop-host'),
+                      }, t('btnStop')),
+                    ]
+                    : [
+                      h('button', {
+                        key: 'start', type: 'button', className: 'wslb-btn', 'data-primary': 'true', disabled: isBusy,
+                        onClick: () => void runDistroAction(item.name, 'start-host'),
+                      }, probe?.dshReady ? t('btnStart') : t('wbDeployAndStart')),
+                      probe?.dshReady
+                        ? h('button', {
+                          key: 'redep', type: 'button', className: 'wslb-btn', disabled: isBusy,
+                          onClick: () => void runDistroAction(item.name, 'setup-host'),
+                        }, t('btnRedeploy'))
+                        : null,
+                    ],
+                  h('button', {
+                    key: 'insp', type: 'button', className: 'wslb-btn', disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, 'inspect'),
+                  }, t('btnInspect')),
+                  host.logs?.length > 0
+                    ? h('button', {
+                      key: 'log', type: 'button', className: 'wslb-btn',
+                      onClick: () => setOpenLogs((prev) => ({ ...prev, [item.name]: !prev[item.name] })),
+                    }, logsVisible ? t('btnHideLogs') : t('btnLogs'))
+                    : null,
+                ]),
               ]),
-              h('div', { className: 'wslb-row-right', key: 'r' }, [
-                host.status === 'running'
-                  ? [
-                    h('button', {
-                      key: 'open', type: 'button', className: 'wslb-btn', 'data-primary': 'true',
-                      onClick: () => openWorkbenchFor(item.name, { autoStart: false }),
-                    }, t('btnOpenEmbedded')),
-                    h('button', {
-                      key: 'tab', type: 'button', className: 'wslb-btn',
-                      onClick: () => window.open(host.url, '_blank', 'noopener'),
-                    }, t('btnOpenTab')),
-                    h('button', {
-                      key: 'restart', type: 'button', className: 'wslb-btn', disabled: isBusy,
-                      onClick: () => void runDistroAction(item.name, 'restart-host'),
-                    }, t('btnRestart')),
-                    h('button', {
-                      key: 'stop', type: 'button', className: 'wslb-btn', 'data-danger': 'true', disabled: isBusy,
-                      onClick: () => void runDistroAction(item.name, 'stop-host'),
-                    }, t('btnStop')),
-                  ]
-                  : [
-                    h('button', {
-                      key: 'start', type: 'button', className: 'wslb-btn', 'data-primary': 'true', disabled: isBusy,
-                      onClick: () => void runDistroAction(item.name, 'start-host'),
-                    }, probe?.dshReady ? t('btnStart') : t('wbDeployAndStart')),
-                    probe?.dshReady
-                      ? h('button', {
-                        key: 'redep', type: 'button', className: 'wslb-btn', disabled: isBusy,
-                        onClick: () => void runDistroAction(item.name, 'setup-host'),
-                      }, t('btnRedeploy'))
-                      : null,
-                  ],
-                h('button', {
-                  key: 'insp', type: 'button', className: 'wslb-btn', disabled: isBusy,
-                  onClick: () => void runDistroAction(item.name, 'inspect'),
-                }, t('btnInspect')),
-                host.logs?.length > 0
-                  ? h('button', {
-                    key: 'log', type: 'button', className: 'wslb-btn',
-                    onClick: () => setOpenLogs((prev) => ({ ...prev, [item.name]: !prev[item.name] })),
-                  }, logsVisible ? t('btnHideLogs') : t('btnLogs'))
-                  : null,
-              ]),
+              hasDetails
+                ? h('button', {
+                  key: 'expand',
+                  type: 'button',
+                  className: 'wslb-expand-btn',
+                  'aria-expanded': isExpanded ? 'true' : 'false',
+                  'aria-controls': detailsId,
+                  'aria-label': isExpanded ? t('collapseDetails') : t('expandDetails'),
+                  title: isExpanded ? t('collapseDetails') : t('expandDetails'),
+                  onClick: (event) => {
+                    event.stopPropagation()
+                    toggleDistro()
+                  },
+                }, h('svg', {
+                  className: 'wslb-expand-caret',
+                  viewBox: '0 0 12 12',
+                  'aria-hidden': true,
+                  style: { transform: isExpanded ? 'rotate(180deg)' : 'none' },
+                }, h('path', {
+                  d: 'M2.5 4.5L6 8l3.5-3.5',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  strokeWidth: 1.5,
+                  strokeLinecap: 'round',
+                  strokeLinejoin: 'round',
+                })))
+                : null,
             ]),
 
-            probe
-              ? h('div', { className: 'wslb-meta-grid', key: 'meta' }, [
-                h('div', { key: 'n', className: 'wslb-meta-item' }, [
-                  h('span', { key: 'k', className: 'wslb-meta-k' }, t('envNode')),
-                  h('span', { key: 'v', className: 'wslb-meta-v' }, probe.nodeVersion || t('envMissing')),
-                ]),
-                h('div', { key: 'd', className: 'wslb-meta-item' }, [
-                  h('span', { key: 'k', className: 'wslb-meta-k' }, t('envDsh')),
-                  h('span', { key: 'v', className: 'wslb-meta-v' }, probe.dshReady ? (probe.dshVersion || t('envInstalled')) : t('envMissing')),
-                ]),
-                h('div', { key: 'c', className: 'wslb-meta-item' }, [
-                  h('span', { key: 'k', className: 'wslb-meta-k' }, t('envCliBridge')),
-                  h('span', { key: 'v', className: 'wslb-meta-v' }, probe.hasCliBridge ? t('envInstalled') : t('envMissing')),
-                ]),
-                h('div', { key: 'cl', className: 'wslb-meta-item' }, [
-                  h('span', { key: 'k', className: 'wslb-meta-k' }, t('envClis')),
-                  h('span', { key: 'v', className: 'wslb-meta-v' }, probe.clis?.length ? probe.clis.map((c) => c.id).join(', ') : t('envNone')),
+            hasDetails && isExpanded
+              ? h('div', { className: 'wslb-card-body', id: detailsId, key: 'body' }, [
+                h('div', { className: 'wslb-meta-grid', key: 'meta' }, [
+                  h('div', { key: 'n', className: 'wslb-meta-item' }, [
+                    h('span', { key: 'k', className: 'wslb-meta-k' }, t('envNode')),
+                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.nodeVersion || t('envMissing')),
+                  ]),
+                  h('div', { key: 'd', className: 'wslb-meta-item' }, [
+                    h('span', { key: 'k', className: 'wslb-meta-k' }, t('envDsh')),
+                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.dshReady ? (probe.dshVersion || t('envInstalled')) : t('envMissing')),
+                  ]),
+                  h('div', { key: 'c', className: 'wslb-meta-item' }, [
+                    h('span', { key: 'k', className: 'wslb-meta-k' }, t('envCliBridge')),
+                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.hasCliBridge ? t('envInstalled') : t('envMissing')),
+                  ]),
+                  h('div', { key: 'cl', className: 'wslb-meta-item' }, [
+                    h('span', { key: 'k', className: 'wslb-meta-k' }, t('envClis')),
+                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.clis?.length ? probe.clis.map((c) => c.id).join(', ') : t('envNone')),
+                  ]),
                 ]),
               ])
               : null,

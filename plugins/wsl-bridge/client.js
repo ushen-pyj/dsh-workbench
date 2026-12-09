@@ -294,7 +294,7 @@ function installWorkspaceIconStyler(context) {
 }
 
 // plugins/wsl-bridge/src/client/styles/wsl-bridge.css
-var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-bar {\n  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n  padding: 8px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.wslb-wb-body {\n  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; position: relative;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n.wslb-wb-drawer {\n  flex: none; border-top: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1); padding: 8px 14px;\n}\n';
+var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.wslb-card-head[data-expandable="true"] { cursor: pointer; }\n.wslb-card-head .wslb-row { flex: 1; min-width: 0; }\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-card-head[data-expandable="true"]:hover .wslb-expand-btn,\n  .wslb-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.wslb-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.wslb-card-body {\n  display: flex; flex-direction: column; gap: 8px;\n  padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-bar {\n  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n  padding: 8px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.wslb-wb-body {\n  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; position: relative;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n.wslb-wb-drawer {\n  flex: none; border-top: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1); padding: 8px 14px;\n}\n';
 
 // plugins/wsl-bridge/src/client/components/icons.js
 function WslIcon({ size }) {
@@ -772,6 +772,7 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   const data = store.data;
   const [refreshing, setRefreshing] = React.useState(false);
   const [busyDistro, setBusyDistro] = React.useState(null);
+  const [openDistros, setOpenDistros] = React.useState({});
   const [openLogs, setOpenLogs] = React.useState({});
   const [hiddenInput, setHiddenInput] = React.useState("");
   const [actionError, setActionError] = React.useState(null);
@@ -901,8 +902,21 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
         const host = item.host ?? { status: "stopped", url: null, logs: [] };
         const probe = item.probe ?? null;
         const accent = colorForDistro(data, item.name);
+        const hasDetails = probe !== null;
+        const isExpanded = openDistros[item.name] === true;
+        const detailsId = `wslb-details-${item.name}`;
         const logsVisible = openLogs[item.name] === true;
         const isBusy = busyDistro?.startsWith(`${item.name}:`) || host.status === "deploying" || host.status === "starting";
+        const toggleDistro = () => {
+          if (!hasDetails) return;
+          setOpenDistros((prev) => ({ ...prev, [item.name]: !prev[item.name] }));
+        };
+        const onHeaderClick = (event) => {
+          if (!hasDetails) return;
+          if (event.target?.closest?.("button, input, a, label")) return;
+          if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+          toggleDistro();
+        };
         const hostLabel = {
           running: t("hostRunning"),
           starting: t("hostStarting"),
@@ -915,102 +929,137 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
           key: item.name,
           className: "wslb-card",
           "data-running": String(host.status === "running"),
+          "data-expanded": String(hasDetails && isExpanded),
           style: item.hidden ? { opacity: 0.6 } : void 0
         }, [
-          h("div", { className: "wslb-row", key: "top" }, [
-            h("div", { className: "wslb-row-left", key: "l" }, [
-              h("input", {
-                key: "col",
-                type: "color",
-                className: "wslb-color-input",
-                title: item.name,
-                value: accent,
-                onChange: (e) => void patchSettings({ distroColors: { [item.name]: e.target.value } })
-              }),
-              h("span", { key: "nm", className: "wslb-distro-name" }, item.name),
-              item.isDefault ? h("span", { key: "def", className: "wslb-pill" }, t("defaultBadge")) : null,
-              h("span", { key: "ver", className: "wslb-pill" }, `WSL${item.version}`),
-              h("span", { key: "wst", className: "wslb-pill", "data-tone": item.running ? "ok" : void 0 }, item.running ? t("statusRunning") : t("statusStopped")),
-              h("span", { key: "hst", className: "wslb-pill", "data-tone": hostTone }, hostLabel)
+          h("div", {
+            className: "wslb-card-head",
+            key: "head",
+            "data-expandable": hasDetails ? "true" : "false",
+            onClick: onHeaderClick
+          }, [
+            h("div", { className: "wslb-row", key: "top" }, [
+              h("div", { className: "wslb-row-left", key: "l" }, [
+                h("input", {
+                  key: "col",
+                  type: "color",
+                  className: "wslb-color-input",
+                  title: item.name,
+                  value: accent,
+                  onChange: (e) => void patchSettings({ distroColors: { [item.name]: e.target.value } })
+                }),
+                h("span", { key: "nm", className: "wslb-distro-name" }, item.name),
+                item.isDefault ? h("span", { key: "def", className: "wslb-pill" }, t("defaultBadge")) : null,
+                h("span", { key: "ver", className: "wslb-pill" }, `WSL${item.version}`),
+                h("span", { key: "wst", className: "wslb-pill", "data-tone": item.running ? "ok" : void 0 }, item.running ? t("statusRunning") : t("statusStopped")),
+                h("span", { key: "hst", className: "wslb-pill", "data-tone": hostTone }, hostLabel)
+              ]),
+              h("div", { className: "wslb-row-right", key: "r" }, [
+                host.status === "running" ? [
+                  h("button", {
+                    key: "open",
+                    type: "button",
+                    className: "wslb-btn",
+                    "data-primary": "true",
+                    onClick: () => openWorkbenchFor(item.name, { autoStart: false })
+                  }, t("btnOpenEmbedded")),
+                  h("button", {
+                    key: "tab",
+                    type: "button",
+                    className: "wslb-btn",
+                    onClick: () => window.open(host.url, "_blank", "noopener")
+                  }, t("btnOpenTab")),
+                  h("button", {
+                    key: "restart",
+                    type: "button",
+                    className: "wslb-btn",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "restart-host")
+                  }, t("btnRestart")),
+                  h("button", {
+                    key: "stop",
+                    type: "button",
+                    className: "wslb-btn",
+                    "data-danger": "true",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "stop-host")
+                  }, t("btnStop"))
+                ] : [
+                  h("button", {
+                    key: "start",
+                    type: "button",
+                    className: "wslb-btn",
+                    "data-primary": "true",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "start-host")
+                  }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart")),
+                  probe?.dshReady ? h("button", {
+                    key: "redep",
+                    type: "button",
+                    className: "wslb-btn",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "setup-host")
+                  }, t("btnRedeploy")) : null
+                ],
+                h("button", {
+                  key: "insp",
+                  type: "button",
+                  className: "wslb-btn",
+                  disabled: isBusy,
+                  onClick: () => void runDistroAction(item.name, "inspect")
+                }, t("btnInspect")),
+                host.logs?.length > 0 ? h("button", {
+                  key: "log",
+                  type: "button",
+                  className: "wslb-btn",
+                  onClick: () => setOpenLogs((prev) => ({ ...prev, [item.name]: !prev[item.name] }))
+                }, logsVisible ? t("btnHideLogs") : t("btnLogs")) : null
+              ])
             ]),
-            h("div", { className: "wslb-row-right", key: "r" }, [
-              host.status === "running" ? [
-                h("button", {
-                  key: "open",
-                  type: "button",
-                  className: "wslb-btn",
-                  "data-primary": "true",
-                  onClick: () => openWorkbenchFor(item.name, { autoStart: false })
-                }, t("btnOpenEmbedded")),
-                h("button", {
-                  key: "tab",
-                  type: "button",
-                  className: "wslb-btn",
-                  onClick: () => window.open(host.url, "_blank", "noopener")
-                }, t("btnOpenTab")),
-                h("button", {
-                  key: "restart",
-                  type: "button",
-                  className: "wslb-btn",
-                  disabled: isBusy,
-                  onClick: () => void runDistroAction(item.name, "restart-host")
-                }, t("btnRestart")),
-                h("button", {
-                  key: "stop",
-                  type: "button",
-                  className: "wslb-btn",
-                  "data-danger": "true",
-                  disabled: isBusy,
-                  onClick: () => void runDistroAction(item.name, "stop-host")
-                }, t("btnStop"))
-              ] : [
-                h("button", {
-                  key: "start",
-                  type: "button",
-                  className: "wslb-btn",
-                  "data-primary": "true",
-                  disabled: isBusy,
-                  onClick: () => void runDistroAction(item.name, "start-host")
-                }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart")),
-                probe?.dshReady ? h("button", {
-                  key: "redep",
-                  type: "button",
-                  className: "wslb-btn",
-                  disabled: isBusy,
-                  onClick: () => void runDistroAction(item.name, "setup-host")
-                }, t("btnRedeploy")) : null
-              ],
-              h("button", {
-                key: "insp",
-                type: "button",
-                className: "wslb-btn",
-                disabled: isBusy,
-                onClick: () => void runDistroAction(item.name, "inspect")
-              }, t("btnInspect")),
-              host.logs?.length > 0 ? h("button", {
-                key: "log",
-                type: "button",
-                className: "wslb-btn",
-                onClick: () => setOpenLogs((prev) => ({ ...prev, [item.name]: !prev[item.name] }))
-              }, logsVisible ? t("btnHideLogs") : t("btnLogs")) : null
-            ])
+            hasDetails ? h("button", {
+              key: "expand",
+              type: "button",
+              className: "wslb-expand-btn",
+              "aria-expanded": isExpanded ? "true" : "false",
+              "aria-controls": detailsId,
+              "aria-label": isExpanded ? t("collapseDetails") : t("expandDetails"),
+              title: isExpanded ? t("collapseDetails") : t("expandDetails"),
+              onClick: (event) => {
+                event.stopPropagation();
+                toggleDistro();
+              }
+            }, h("svg", {
+              className: "wslb-expand-caret",
+              viewBox: "0 0 12 12",
+              "aria-hidden": true,
+              style: { transform: isExpanded ? "rotate(180deg)" : "none" }
+            }, h("path", {
+              d: "M2.5 4.5L6 8l3.5-3.5",
+              fill: "none",
+              stroke: "currentColor",
+              strokeWidth: 1.5,
+              strokeLinecap: "round",
+              strokeLinejoin: "round"
+            }))) : null
           ]),
-          probe ? h("div", { className: "wslb-meta-grid", key: "meta" }, [
-            h("div", { key: "n", className: "wslb-meta-item" }, [
-              h("span", { key: "k", className: "wslb-meta-k" }, t("envNode")),
-              h("span", { key: "v", className: "wslb-meta-v" }, probe.nodeVersion || t("envMissing"))
-            ]),
-            h("div", { key: "d", className: "wslb-meta-item" }, [
-              h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
-              h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? probe.dshVersion || t("envInstalled") : t("envMissing"))
-            ]),
-            h("div", { key: "c", className: "wslb-meta-item" }, [
-              h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
-              h("span", { key: "v", className: "wslb-meta-v" }, probe.hasCliBridge ? t("envInstalled") : t("envMissing"))
-            ]),
-            h("div", { key: "cl", className: "wslb-meta-item" }, [
-              h("span", { key: "k", className: "wslb-meta-k" }, t("envClis")),
-              h("span", { key: "v", className: "wslb-meta-v" }, probe.clis?.length ? probe.clis.map((c) => c.id).join(", ") : t("envNone"))
+          hasDetails && isExpanded ? h("div", { className: "wslb-card-body", id: detailsId, key: "body" }, [
+            h("div", { className: "wslb-meta-grid", key: "meta" }, [
+              h("div", { key: "n", className: "wslb-meta-item" }, [
+                h("span", { key: "k", className: "wslb-meta-k" }, t("envNode")),
+                h("span", { key: "v", className: "wslb-meta-v" }, probe.nodeVersion || t("envMissing"))
+              ]),
+              h("div", { key: "d", className: "wslb-meta-item" }, [
+                h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
+                h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? probe.dshVersion || t("envInstalled") : t("envMissing"))
+              ]),
+              h("div", { key: "c", className: "wslb-meta-item" }, [
+                h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
+                h("span", { key: "v", className: "wslb-meta-v" }, probe.hasCliBridge ? t("envInstalled") : t("envMissing"))
+              ]),
+              h("div", { key: "cl", className: "wslb-meta-item" }, [
+                h("span", { key: "k", className: "wslb-meta-k" }, t("envClis")),
+                h("span", { key: "v", className: "wslb-meta-v" }, probe.clis?.length ? probe.clis.map((c) => c.id).join(", ") : t("envNone"))
+              ])
             ])
           ]) : null,
           host.lastError ? h("div", { className: "wslb-error", key: "herr" }, host.lastError) : null,
@@ -1412,6 +1461,8 @@ var EN = {
   btnLogs: "Logs",
   btnHideLogs: "Hide Logs",
   btnInspect: "Inspect",
+  expandDetails: "Expand environment details",
+  collapseDetails: "Collapse environment details",
   envNode: "Linux Node",
   envDsh: "Linux DSH",
   envCliBridge: "CLI Bridge",
@@ -1517,6 +1568,8 @@ var ZH = {
   btnLogs: "\u65E5\u5FD7",
   btnHideLogs: "\u6536\u8D77\u65E5\u5FD7",
   btnInspect: "\u68C0\u6D4B\u73AF\u5883",
+  expandDetails: "\u5C55\u5F00\u73AF\u5883\u8BE6\u60C5",
+  collapseDetails: "\u6536\u8D77\u73AF\u5883\u8BE6\u60C5",
   envNode: "Linux Node",
   envDsh: "Linux DSH",
   envCliBridge: "CLI \u8FDE\u63A5\u63D2\u4EF6",

@@ -2,7 +2,7 @@
 
 // plugins/cli-bridge/src/host/acp.js
 import { spawn as spawn2 } from "node:child_process";
-import { readFileSync as readFileSync3 } from "node:fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { join as join3 } from "node:path";
 
@@ -153,6 +153,7 @@ var LINUX_CLEAN_PATH_SH = buildCleanWslPathSh([
 var CURRENT_WSL_DISTRO = detectCurrentWslDistro();
 var ROUTE_PREFIX = "dsh-workbench-";
 var STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "dsh-workbench", "cli-bridge.json");
+var MODELS_CACHE_FILE = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "dsh-workbench", "cli-bridge-models-cache.json");
 var ROUTE_PATH = "/plugin/dsh-workbench/cli-bridge";
 var DEFAULT_TIMEOUT_MS = 30 * 6e4;
 var INSTALL_TIMEOUT_MS = 5 * 6e4;
@@ -172,8 +173,779 @@ function effectiveSandboxMode(mode) {
   return SANDBOX_MODES.has(mode) ? mode : "danger-full-access";
 }
 
-// plugins/cli-bridge/src/host/parsers.js
-import { readFileSync as readFileSync2 } from "node:fs";
+// plugins/cli-bridge/src/host/tool-summary.js
+function shortValue(value, maxLen = 160) {
+  if (value === void 0 || value === null) return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  if (typeof text !== "string") return "";
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen)}\u2026` : collapsed;
+}
+function describeToolOutput(output) {
+  if (typeof output !== "string" || output.trim() === "") return "";
+  const text = output.replace(/\r/g, "").replace(/\s+/g, " ").trim();
+  if (text === "") return "";
+  return text.length > 240 ? `${text.slice(0, 240)}\u2026` : text;
+}
+function inlineCode(text) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (clean === "") return "";
+  const ticks = clean.includes("`") ? "``" : "`";
+  const padded = clean.startsWith("`") || clean.endsWith("`") ? ` ${clean} ` : clean;
+  return `${ticks}${padded}${ticks}`;
+}
+function unquote(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (trimmed.length >= 2) {
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+function shortPath(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const cleaned = unquote(rawPath).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+  if (cleaned === "" || cleaned === ".") return ".";
+  if (/^[a-zA-Z]:$/.test(cleaned)) return `${cleaned}/`;
+  const parts = cleaned.split("/").filter((part) => part !== "" && part !== ".");
+  if (parts.length === 0) return cleaned;
+  if (parts.length <= 2) return parts.join("/");
+  return parts.slice(-2).join("/");
+}
+function uniqueList(items, limit = 3) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const raw of items) {
+    const item = typeof raw === "string" ? raw.trim() : "";
+    if (item === "" || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+function formatList(items, totalCount = items.length) {
+  if (items.length === 0) return "";
+  const extra = totalCount > items.length ? ` \u7B49 ${totalCount} \u9879` : "";
+  return `${items.join("\u3001")}${extra}`;
+}
+function truncateText(text, maxLen = 88) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}\u2026`;
+}
+function formatToolBlock(summary, detail = "", prefix = "") {
+  const head = `\u25B8 ${prefix}${summary.replace(/^▸\s*/, "").trim()}`;
+  const cleanDetail = shortValue(detail, 420);
+  if (cleanDetail === "" || cleanDetail === summary.trim()) {
+    return `${head}
+`;
+  }
+  return `${head}  
+${inlineCode(cleanDetail)}
+`;
+}
+function unwrapShellWrapper(command) {
+  if (typeof command !== "string") return "";
+  let current = command.replace(/\r\n/g, "\n").trim();
+  for (let depth = 0; depth < 3; depth += 1) {
+    const posix = /^(?:\/\S*\/)?(?:ba|z|da|a)?sh(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+([\s\S]+)$/.exec(current);
+    if (posix !== null) {
+      const inner = posix[1].trim();
+      const unwrapped = unquoteShellArg(inner);
+      if (unwrapped !== "" && unwrapped !== current) {
+        current = unwrapped;
+        continue;
+      }
+    }
+    const pwsh = /^(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[A-Za-z]+(?:\s+(?!-Command\b|-c\b)\S+)?\s+)*(?:-Command|-c)\s+([\s\S]+)$/i.exec(current);
+    if (pwsh !== null) {
+      const inner = pwsh[1].trim();
+      const unwrapped = unquoteShellArg(inner);
+      if (unwrapped !== "" && unwrapped !== current) {
+        current = unwrapped;
+        continue;
+      }
+    }
+    const cmd = /^cmd(?:\.exe)?\s+\/[a-zA-Z]*c\s+([\s\S]+)$/i.exec(current);
+    if (cmd !== null) {
+      const inner = cmd[1].trim();
+      const unwrapped = unquoteShellArg(inner);
+      if (unwrapped !== "" && unwrapped !== current) {
+        current = unwrapped;
+        continue;
+      }
+    }
+    break;
+  }
+  return current.trim();
+}
+function unquoteShellArg(raw) {
+  if (raw.length < 2) return raw;
+  const first = raw[0];
+  const last = raw[raw.length - 1];
+  if (first === "'" && last === "'") {
+    return raw.slice(1, -1).replace(/'\\''/g, "'");
+  }
+  if (first === '"' && last === '"') {
+    return raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+  }
+  return raw;
+}
+function tokenizeShell(text) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        current += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current !== "") {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      current += text[i + 1];
+      i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (current !== "") tokens.push(current);
+  return tokens;
+}
+function splitShellSegments(command) {
+  const heredocIdx = command.search(/<<-?\s*['"]?[A-Za-z_]\w*['"]?/);
+  if (heredocIdx < 0) return splitSimpleSegments(command);
+  let splitAt = -1;
+  let quote = null;
+  for (let i = 0; i < heredocIdx; i += 1) {
+    const ch = command[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < heredocIdx) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") splitAt = i + 1;
+    else if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") {
+      splitAt = i + 2;
+      i += 1;
+    }
+  }
+  if (splitAt > 0) {
+    const prefix = splitSimpleSegments(command.slice(0, splitAt));
+    const tail = command.slice(splitAt).trim();
+    return tail !== "" ? [...prefix, tail] : prefix;
+  }
+  return [command.trim()];
+}
+function splitSimpleSegments(command) {
+  const segments = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        cur += ch + command[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (cur.trim() !== "") segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") {
+      if (cur.trim() !== "") segments.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() !== "") segments.push(cur.trim());
+  return segments;
+}
+function isBoilerplateSegment(segment) {
+  return /^(?:pwd|true|echo\s+['"]?[-=]+['"]?|cd\s+\S+|set\s+-[a-zA-Z]+|export\s+\w+=.*|command\s+-v\s+\S+|which\s+\S+|\$[A-Za-z_]\w*\s*=.*)$/i.test(segment.trim());
+}
+function extractScriptPaths(script) {
+  const paths = [];
+  const patterns = [
+    /(?:Path|open)\(\s*[rRuUbBfF]?['"]([^'"\n]{1,180})['"]/g,
+    /['"]((?:[A-Za-z]:[/\\])?(?:[\w.\u4e00-\u9fff -]+\/)+[\w.\u4e00-\u9fff -]+(?:\.[A-Za-z0-9]+)?)['"]/g,
+    /['"]([\w.\u4e00-\u9fff -]+\.(?:lua|ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|toml|py|cs|cpp|h|proto|xml|txt|csv|sh|ps1|css|html))['"]/gi
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(script)) !== null) {
+      const candidate = match[1].trim();
+      if (candidate === "" || candidate.startsWith("http://") || candidate.startsWith("https://")) continue;
+      if (/^[\w]+$/.test(candidate) || /[=;{}()]/.test(candidate)) continue;
+      paths.push(shortPath(candidate));
+    }
+  }
+  return uniqueList(paths, 4);
+}
+function extractScriptKeywords(script) {
+  const out = [];
+  const listMatch = /\b(?:keys|patterns|terms|words|targets|needles|keywords)\s*=\s*\[([^\]]{1,240})\]/i.exec(script);
+  if (listMatch !== null) {
+    const strRe = /['"]([^'"\n]{1,80})['"]/g;
+    let m2;
+    while ((m2 = strRe.exec(listMatch[1])) !== null) out.push(m2[1]);
+  }
+  const reMatch = /re\.(?:search|findall|compile|finditer)\(\s*[rR]?['"]([^'"\n]{1,80})['"]/g;
+  let m;
+  while ((m = reMatch.exec(script)) !== null) out.push(m[1]);
+  return uniqueList(out, 3);
+}
+function classifyInlineScript(segment) {
+  const isPython = /^(?:python3?|py)(?:\.exe)?\b/i.test(segment);
+  const isNode = /^node(?:\.exe)?\b/i.test(segment);
+  if (!isPython && !isNode) return null;
+  const isInline = /\s-(?:c|e)\s|<<-?\s*['"]?\w+['"]?|\s-\s*<</.test(segment);
+  if (!isInline) return null;
+  const paths = extractScriptPaths(segment);
+  const keywords = extractScriptKeywords(segment);
+  const writesFile = /\b(?:write_text|write_bytes|writeFileSync|writeFile|unlink|rmtree|rename)\b|open\([^)]*['"][wax+]/i.test(segment);
+  const walksDir = /\b(?:os\.walk|rglob|glob|listdir|scandir|readdirSync)\b/i.test(segment);
+  const readsFile = /\b(?:read_text|read_bytes|readlines|readline|readFileSync|readFile|open\()\b/i.test(segment);
+  const searches = keywords.length > 0 || /\b(?:re\.search|re\.findall|re\.finditer|re\.compile)\b/i.test(segment);
+  if (writesFile) {
+    return {
+      kind: "edit",
+      summary: paths.length > 0 ? `\u4FEE\u6539 ${formatList(paths.slice(0, 3), paths.length)}` : "\u8FD0\u884C\u811A\u672C\u4FEE\u6539\u6587\u4EF6"
+    };
+  }
+  if (searches && keywords.length > 0) {
+    const target = paths.length > 0 ? `\uFF08${formatList(paths.slice(0, 2), paths.length)}\uFF09` : "";
+    return {
+      kind: "search",
+      summary: `\u641C\u7D22 ${keywords.map((k) => `"${truncateText(k, 32)}"`).join(" / ")}${target}`
+    };
+  }
+  if (walksDir && !readsFile) {
+    return {
+      kind: "list",
+      summary: paths.length > 0 ? `\u6D4F\u89C8\u76EE\u5F55 ${formatList(paths.slice(0, 3), paths.length)}` : "\u6D4F\u89C8\u5DE5\u4F5C\u533A\u76EE\u5F55"
+    };
+  }
+  if (readsFile || paths.length > 0) {
+    if (walksDir) {
+      return {
+        kind: "search",
+        summary: paths.length > 0 ? `\u68C0\u7D22 ${formatList(paths.slice(0, 3), paths.length)}` : "\u68C0\u7D22\u5DE5\u4F5C\u533A\u6587\u4EF6"
+      };
+    }
+    return {
+      kind: "read",
+      summary: paths.length > 0 ? `\u8BFB\u53D6 ${formatList(paths.slice(0, 3), paths.length)}` : "\u8BFB\u53D6\u6587\u4EF6\u5185\u5BB9"
+    };
+  }
+  return null;
+}
+function classifyPowerShell(segment) {
+  if (/^\s*Get-ChildItem\b/i.test(segment) || /^\s*(?:gci|dir)\s+-/i.test(segment)) {
+    const pathMatch = /-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(segment);
+    const rawTarget = pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3];
+    const filterMatch = /-Filter\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(segment);
+    const filter = filterMatch?.[1] ?? filterMatch?.[2] ?? filterMatch?.[3];
+    const target = rawTarget ? shortPath(rawTarget) : "";
+    if (filter) return { kind: "find", summary: target ? `\u5728 ${target} \u67E5\u627E ${filter}` : `\u67E5\u627E\u6587\u4EF6 ${filter}` };
+    return { kind: "list", summary: target ? `\u5217\u51FA ${target}` : "\u5217\u51FA\u76EE\u5F55" };
+  }
+  if (/^\s*(?:Get-Content|gc|type)\b/i.test(segment)) {
+    const pathMatch = /-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(segment);
+    const tokens = tokenizeShell(segment);
+    const fallback = tokens.slice(1).find((t) => !t.startsWith("-"));
+    const target = shortPath(pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3] ?? fallback ?? "");
+    return { kind: "read", summary: target ? `\u8BFB\u53D6 ${target}` : "\u8BFB\u53D6\u6587\u4EF6" };
+  }
+  if (/^\s*(?:Select-String|sls)\b/i.test(segment)) {
+    const patMatch = /-Pattern\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(segment);
+    const pathMatch = /-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(segment);
+    const pat = truncateText(patMatch?.[1] ?? patMatch?.[2] ?? patMatch?.[3] ?? "", 48);
+    const target = pathMatch ? shortPath(pathMatch[1] ?? pathMatch[2] ?? pathMatch[3]) : "";
+    if (pat && target) return { kind: "search", summary: `\u5728 ${target} \u4E2D\u641C\u7D22 "${pat}"` };
+    if (pat) return { kind: "search", summary: `\u641C\u7D22 "${pat}"` };
+    return { kind: "search", summary: "\u641C\u7D22\u6587\u672C" };
+  }
+  return null;
+}
+function stripAfterPipeOrRedirect(segment) {
+  let quote = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && segment[i + 1] !== "|") {
+      return segment.slice(0, i).trim();
+    }
+    if (ch === ">") {
+      const cut = i > 0 && /[0-9]/.test(segment[i - 1]) && (i === 1 || /\s/.test(segment[i - 2])) ? i - 1 : i;
+      return segment.slice(0, cut).trim();
+    }
+  }
+  return segment.trim();
+}
+function classifySingleSegment(rawSegment) {
+  const segment = rawSegment.trim();
+  if (segment === "") return null;
+  const inlineScript = classifyInlineScript(segment);
+  if (inlineScript !== null) return inlineScript;
+  const pwsh = classifyPowerShell(segment);
+  if (pwsh !== null) return pwsh;
+  const beforePipe = stripAfterPipeOrRedirect(segment);
+  const tokens = tokenizeShell(beforePipe);
+  if (tokens.length === 0) return null;
+  let idx = 0;
+  while (idx < tokens.length && (/^[A-Za-z_]\w*=/.test(tokens[idx]) || tokens[idx] === "env")) {
+    idx += 1;
+  }
+  const cmd = (tokens[idx] ?? "").replace(/^.*\//, "").replace(/\.exe$/i, "").toLowerCase();
+  const args = tokens.slice(idx + 1);
+  if (cmd === "") return null;
+  if (cmd === "rg") {
+    let filesOnly = false;
+    const globs = [];
+    const positional = [];
+    const valueFlags = /* @__PURE__ */ new Set(["-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-m", "--max-count", "-A", "-B", "-C", "--context", "-f", "--file", "-e", "--regexp", "--max-depth"]);
+    const patterns = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "--files") {
+        filesOnly = true;
+        continue;
+      }
+      if (arg === "--") {
+        positional.push(...args.slice(i + 1));
+        break;
+      }
+      if (arg === "-g" || arg === "--glob" || arg === "--iglob") {
+        const val = args[++i];
+        const cleaned = val ? unquote(val).replace(/^["']+|["']+$/g, "") : "";
+        if (cleaned && !cleaned.startsWith("!")) globs.push(cleaned);
+        continue;
+      }
+      if (arg === "-e" || arg === "--regexp") {
+        const val = args[++i];
+        if (val) patterns.push(val);
+        continue;
+      }
+      if (valueFlags.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      positional.push(arg);
+    }
+    if (filesOnly) {
+      const target2 = positional.length > 0 ? shortPath(positional[0]) : "";
+      const globText = formatList(uniqueList(globs, 3), globs.length);
+      if (globText && target2) return { kind: "find", summary: `\u5728 ${target2} \u67E5\u627E\u6587\u4EF6 ${globText}` };
+      if (globText) return { kind: "find", summary: `\u67E5\u627E\u6587\u4EF6 ${globText}` };
+      if (target2) return { kind: "list", summary: `\u5217\u51FA ${target2} \u7684\u6587\u4EF6` };
+      return { kind: "list", summary: "\u5217\u51FA\u5DE5\u4F5C\u533A\u6587\u4EF6" };
+    }
+    const query = truncateText(patterns[0] ?? positional[0] ?? "", 48);
+    const searchPaths = patterns.length > 0 ? positional : positional.slice(1);
+    const target = searchPaths.length > 0 ? formatList(uniqueList(searchPaths.map(shortPath), 2), searchPaths.length) : "";
+    if (query && target) return { kind: "search", summary: `\u5728 ${target} \u4E2D\u641C\u7D22 "${query}"` };
+    if (query) return { kind: "search", summary: `\u641C\u7D22 "${query}"` };
+    return { kind: "search", summary: "\u641C\u7D22\u6587\u4EF6\u5185\u5BB9" };
+  }
+  if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
+    const patterns = [];
+    const positional = [];
+    const valueFlags = /* @__PURE__ */ new Set(["-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude", "--exclude-dir"]);
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "-e") {
+        const val = args[++i];
+        if (val) patterns.push(val);
+        continue;
+      }
+      if (valueFlags.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      positional.push(arg);
+    }
+    const query = truncateText(patterns[0] ?? positional[0] ?? "", 48);
+    const searchPaths = patterns.length > 0 ? positional : positional.slice(1);
+    const target = searchPaths.length > 0 ? formatList(uniqueList(searchPaths.map(shortPath), 2), searchPaths.length) : "";
+    if (query && target) return { kind: "search", summary: `\u5728 ${target} \u4E2D\u641C\u7D22 "${query}"` };
+    if (query) return { kind: "search", summary: `\u641C\u7D22 "${query}"` };
+    return { kind: "search", summary: "\u641C\u7D22\u6587\u4EF6\u5185\u5BB9" };
+  }
+  if (cmd === "cat" || cmd === "head" || cmd === "tail" || cmd === "nl" || cmd === "bat") {
+    const valueFlags = /* @__PURE__ */ new Set(["-n", "-c", "-b", "-w", "-s", "--lines", "--bytes"]);
+    const files = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (valueFlags.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      files.push(shortPath(arg));
+    }
+    const unique = uniqueList(files, 3);
+    if (unique.length > 0) return { kind: "read", summary: `\u8BFB\u53D6 ${formatList(unique, files.length)}` };
+    return { kind: "read", summary: "\u8BFB\u53D6\u6587\u4EF6" };
+  }
+  if (cmd === "sed") {
+    const hasInPlace = args.some((a) => a === "-i" || a.startsWith("-i"));
+    if (!hasInPlace) {
+      let range = "";
+      const files = [];
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (arg === "-e" || arg === "-f") {
+          const expr = args[++i] ?? "";
+          const m2 = /^(\d+),(\d+)p$/.exec(expr.trim());
+          if (m2) range = `:${m2[1]}-${m2[2]}`;
+          continue;
+        }
+        if (arg.startsWith("-")) continue;
+        const m = /^(\d+),(\d+)p$/.exec(arg.trim());
+        if (m && range === "" && files.length === 0) {
+          range = `:${m[1]}-${m[2]}`;
+          continue;
+        }
+        if (range === "" && files.length === 0 && /[psdg/!]$/.test(arg) && !arg.includes(".")) {
+          continue;
+        }
+        files.push(shortPath(arg));
+      }
+      const unique = uniqueList(files, 2);
+      if (unique.length > 0) return { kind: "read", summary: `\u8BFB\u53D6 ${unique[0]}${range}${unique.length > 1 ? ` \u7B49 ${files.length} \u4E2A\u6587\u4EF6` : ""}` };
+    }
+  }
+  if (cmd === "ls" || cmd === "dir" || cmd === "tree") {
+    const targets = args.filter((a) => !a.startsWith("-")).map(shortPath);
+    const unique = uniqueList(targets, 3);
+    if (unique.length > 0) return { kind: "list", summary: `\u5217\u51FA ${formatList(unique, targets.length)}` };
+    return { kind: "list", summary: "\u5217\u51FA\u5F53\u524D\u76EE\u5F55" };
+  }
+  if (cmd === "find" || cmd === "fd") {
+    const dirs = [];
+    const names = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "-name" || arg === "-iname" || arg === "-path") {
+        const val = args[++i];
+        if (val) names.push(val);
+        continue;
+      }
+      if (arg.startsWith("-") || arg === "(" || arg === ")" || arg === "!") continue;
+      if (dirs.length < 2 && names.length === 0) dirs.push(shortPath(arg));
+    }
+    const dirText = formatList(uniqueList(dirs, 2), dirs.length);
+    const nameText = formatList(uniqueList(names, 2), names.length);
+    if (nameText && dirText && dirText !== ".") return { kind: "find", summary: `\u5728 ${dirText} \u67E5\u627E ${nameText}` };
+    if (nameText) return { kind: "find", summary: `\u67E5\u627E\u6587\u4EF6 ${nameText}` };
+    if (dirText) return { kind: "find", summary: `\u67E5\u627E ${dirText} \u4E2D\u7684\u6587\u4EF6` };
+    return { kind: "find", summary: "\u67E5\u627E\u6587\u4EF6" };
+  }
+  if (cmd === "git" || cmd === "svn") {
+    const vcsValueFlags = /* @__PURE__ */ new Set(["-C", "-r", "-c", "-m", "-n", "--show-item", "--format", "--pretty", "--limit", "-l"]);
+    const positional = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (vcsValueFlags.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      positional.push(arg);
+    }
+    const sub = positional[0] ?? "";
+    const rest = positional.slice(1, 3).map(shortPath);
+    const suffix = rest.length > 0 ? ` ${rest.join(" ")}` : "";
+    return { kind: "run", summary: `\u8FD0\u884C ${cmd}${sub ? ` ${sub}` : ""}${suffix}` };
+  }
+  if (cmd === "pnpm" || cmd === "npm" || cmd === "yarn" || cmd === "pytest" || cmd === "cargo" || cmd === "go" || cmd === "mvn" || cmd === "gradle") {
+    const compact = [cmd, ...args.slice(0, 3)].join(" ");
+    return { kind: "run", summary: `\u8FD0\u884C ${truncateText(compact, 72)}` };
+  }
+  return { kind: "run", summary: `\u8FD0\u884C ${truncateText(beforePipe, 84)}` };
+}
+function describeShellCommand(rawCommand, hint = "") {
+  const cleanRaw = typeof rawCommand === "string" ? rawCommand.replace(/\s+/g, " ").trim() : "";
+  const cleanHint = typeof hint === "string" ? hint.replace(/\s+/g, " ").trim() : "";
+  if (cleanRaw === "") {
+    return { summary: cleanHint !== "" ? cleanHint : "\u8FD0\u884C\u547D\u4EE4", detail: "" };
+  }
+  const unwrapped = unwrapShellWrapper(rawCommand);
+  const allSegments = splitShellSegments(unwrapped);
+  const meaningful = allSegments.filter((seg) => !isBoilerplateSegment(seg));
+  const activeSegments = meaningful.length > 0 ? meaningful : allSegments;
+  const classified = activeSegments.map((seg) => classifySingleSegment(seg)).filter((entry) => entry !== null);
+  let summary = "";
+  if (classified.length === 1) {
+    summary = classified[0].summary;
+  } else if (classified.length > 1) {
+    const uniqueSummaries = uniqueList(classified.map((c) => c.summary), 3);
+    if (classified.every((c) => c.kind === "list")) {
+      const merged = uniqueList(
+        classified.map((c) => c.summary.replace(/^列出\s*/, "")).filter((s) => s !== "\u5F53\u524D\u76EE\u5F55"),
+        3
+      );
+      summary = merged.length > 0 ? `\u5217\u51FA ${formatList(merged, merged.length)}` : "\u5217\u51FA\u76EE\u5F55";
+    } else if (classified.every((c) => c.kind === "read")) {
+      const merged = uniqueList(classified.map((c) => c.summary.replace(/^读取\s*/, "")), 3);
+      summary = `\u8BFB\u53D6 ${formatList(merged, merged.length)}`;
+    } else if (uniqueSummaries.length <= 2) {
+      summary = uniqueSummaries.join("\uFF1B");
+    } else {
+      summary = `${uniqueSummaries.slice(0, 2).join("\uFF1B")} \u7B49 ${classified.length} \u6B65`;
+    }
+  } else if (cleanHint !== "") {
+    summary = truncateText(cleanHint, 88);
+  } else {
+    summary = `\u8FD0\u884C ${truncateText(unwrapped || cleanRaw, 84)}`;
+  }
+  if (cleanHint !== "" && classified.length > 0 && classified.every((c) => c.kind === "run")) {
+    summary = `\u8FD0\u884C \xB7 ${truncateText(cleanHint, 80)}`;
+  }
+  const unwrappedCompact = unwrapped.replace(/\s+/g, " ").trim();
+  const redundant = summary === `\u8FD0\u884C ${unwrappedCompact}` || summary === unwrappedCompact;
+  return {
+    summary,
+    detail: redundant ? "" : unwrappedCompact || cleanRaw
+  };
+}
+function pickParam(params, keys) {
+  if (params === null || typeof params !== "object") return "";
+  for (const key of keys) {
+    const val = params[key];
+    if (typeof val === "string" && val.trim() !== "") return val.trim();
+  }
+  return "";
+}
+function pickNumber(params, keys) {
+  if (params === null || typeof params !== "object") return null;
+  for (const key of keys) {
+    const num = Number(params[key]);
+    if (Number.isFinite(num) && num > 0) return Math.floor(num);
+  }
+  return null;
+}
+function formatLineRange(params) {
+  const start = pickNumber(params, ["StartLine", "start_line", "startLine", "offset", "line"]);
+  const end = pickNumber(params, ["EndLine", "end_line", "endLine"]);
+  const limit = pickNumber(params, ["limit"]);
+  if (start !== null && end !== null && end >= start) return `:${start}-${end}`;
+  if (start !== null && limit !== null) return `:${start}-${start + limit - 1}`;
+  if (start !== null) return `:${start}`;
+  return "";
+}
+function normalizeParams(raw) {
+  if (raw === null || raw === void 0) return null;
+  if (typeof raw === "object") return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object") return parsed;
+      } catch {
+      }
+    }
+  }
+  return null;
+}
+function describeToolStep(name, parameters, prefix = "") {
+  const rawName = String(name ?? "tool").trim();
+  const lower = rawName.toLowerCase();
+  const params = normalizeParams(parameters);
+  if (/^(?:run_command|bash|shell|execute_command|exec_command|terminal|powershell|pwsh|command_execution)$/.test(lower)) {
+    const cmd = pickParam(params, ["CommandLine", "command", "cmd", "script", "input"]);
+    const hint = pickParam(params, ["toolSummary", "description", "summary", "title"]);
+    const { summary, detail: detail2 } = describeShellCommand(cmd, hint);
+    return formatToolBlock(summary, detail2, prefix);
+  }
+  if (/^(?:read_file|read|view_file|view_file_outline|view_code_item|file_read|get_file_contents)$/.test(lower)) {
+    const target = shortPath(pickParam(params, ["Path", "path", "file_path", "AbsolutePath", "File", "target_file", "filename"]));
+    const range = formatLineRange(params);
+    const summary = target ? `\u8BFB\u53D6 ${target}${range}` : `\u8BFB\u53D6\u6587\u4EF6`;
+    const fullPath = pickParam(params, ["Path", "path", "file_path", "AbsolutePath", "File", "target_file", "filename"]);
+    const detail2 = fullPath && fullPath !== target ? fullPath : "";
+    return formatToolBlock(summary, detail2, prefix);
+  }
+  if (/^(?:edit_file|edit|multiedit|multi_edit|replace_file_content|multi_replace_file_content|str_replace_editor|apply_patch|patch_file|notebookedit)$/.test(lower)) {
+    const target = shortPath(pickParam(params, ["Path", "path", "file_path", "TargetFile", "target_file", "notebook_path"]));
+    const summary = target ? `\u7F16\u8F91 ${target}` : "\u7F16\u8F91\u6587\u4EF6";
+    const fullPath = pickParam(params, ["Path", "path", "file_path", "TargetFile", "target_file", "notebook_path"]);
+    return formatToolBlock(summary, fullPath && fullPath !== target ? fullPath : "", prefix);
+  }
+  if (/^(?:write_file|write|write_to_file|create_file)$/.test(lower)) {
+    const target = shortPath(pickParam(params, ["Path", "path", "file_path", "TargetFile", "target_file"]));
+    const summary = target ? `\u5199\u5165 ${target}` : "\u5199\u5165\u6587\u4EF6";
+    const fullPath = pickParam(params, ["Path", "path", "file_path", "TargetFile", "target_file"]);
+    return formatToolBlock(summary, fullPath && fullPath !== target ? fullPath : "", prefix);
+  }
+  if (/^(?:delete_file|remove_file|rm_file)$/.test(lower)) {
+    const target = shortPath(pickParam(params, ["Path", "path", "file_path", "target_file"]));
+    return formatToolBlock(target ? `\u5220\u9664 ${target}` : "\u5220\u9664\u6587\u4EF6", "", prefix);
+  }
+  if (/^(?:grep_search|grep|search_files|ripgrep|codebase_search|search_content)$/.test(lower)) {
+    const query = truncateText(pickParam(params, ["Query", "query", "pattern", "Pattern", "regex", "text"]), 48);
+    const dir = shortPath(pickParam(params, ["SearchPath", "path", "directory", "dir", "root"]));
+    let summary = "\u641C\u7D22\u6587\u4EF6";
+    if (query && dir && dir !== ".") summary = `\u5728 ${dir} \u4E2D\u641C\u7D22 "${query}"`;
+    else if (query) summary = `\u641C\u7D22 "${query}"`;
+    else if (dir) summary = `\u641C\u7D22 ${dir}`;
+    return formatToolBlock(summary, "", prefix);
+  }
+  if (/^(?:find_by_name|glob|find_files|file_search)$/.test(lower)) {
+    const pattern = truncateText(pickParam(params, ["Pattern", "pattern", "glob", "name", "query"]), 48);
+    const dir = shortPath(pickParam(params, ["SearchDirectory", "path", "directory", "dir", "root"]));
+    let summary = "\u67E5\u627E\u6587\u4EF6";
+    if (pattern && dir && dir !== ".") summary = `\u5728 ${dir} \u67E5\u627E ${pattern}`;
+    else if (pattern) summary = `\u67E5\u627E\u6587\u4EF6 ${pattern}`;
+    else if (dir) summary = `\u67E5\u627E ${dir} \u4E2D\u7684\u6587\u4EF6`;
+    return formatToolBlock(summary, "", prefix);
+  }
+  if (/^(?:list_dir|ls|list_files|read_dir|list_directory)$/.test(lower)) {
+    const dir = shortPath(pickParam(params, ["DirectoryPath", "Path", "path", "directory", "dir"]));
+    return formatToolBlock(dir ? `\u5217\u51FA\u76EE\u5F55 ${dir}` : "\u5217\u51FA\u76EE\u5F55", "", prefix);
+  }
+  if (/^(?:search_web|web_search|websearch)$/.test(lower)) {
+    const query = truncateText(pickParam(params, ["query", "Query", "q"]), 60);
+    return formatToolBlock(query ? `\u8054\u7F51\u641C\u7D22 "${query}"` : "\u8054\u7F51\u641C\u7D22", "", prefix);
+  }
+  if (/^(?:web_fetch|webfetch|read_url_content|fetch_url)$/.test(lower)) {
+    const url = truncateText(pickParam(params, ["url", "Url", "uri"]), 72);
+    return formatToolBlock(url ? `\u8BFB\u53D6\u7F51\u9875 ${url}` : "\u8BFB\u53D6\u7F51\u9875", "", prefix);
+  }
+  if (/^(?:invoke_subagent|agent|task|subagent|subagent_fork)$/.test(lower)) {
+    const label = truncateText(pickParam(params, ["Role", "role", "description", "title", "Prompt", "prompt"]), 64);
+    return formatToolBlock(label ? `\u5B50\u4EFB\u52A1 \xB7 ${label}` : "\u59D4\u6D3E\u5B50\u4EFB\u52A1", "", prefix);
+  }
+  if (/^(?:update_steps|todowrite|todo_write|todo)$/.test(lower)) {
+    return formatToolBlock("\u66F4\u65B0\u4EFB\u52A1\u6E05\u5355", "", prefix);
+  }
+  if (/^(?:skill|load_skill)$/.test(lower)) {
+    const skillName = pickParam(params, ["name", "skill", "skill_name"]);
+    return formatToolBlock(skillName ? `\u52A0\u8F7D\u6280\u80FD ${skillName}` : "\u52A0\u8F7D\u6280\u80FD", "", prefix);
+  }
+  const args = params !== null ? Object.values(params).map((value) => shortValue(value, 80)).filter((value) => value !== "") : [];
+  const detail = args.length === 0 ? "" : ` ${args.slice(0, 2).join(" \xB7 ")}`;
+  return formatToolBlock(`${rawName}${detail}`, "", prefix);
+}
+function describeFileChanges(changes) {
+  if (!Array.isArray(changes) || changes.length === 0) return "";
+  const kindLabel = (kind) => {
+    const k = String(kind ?? "").toLowerCase();
+    if (k === "add" || k === "create" || k === "new") return "\u65B0\u589E";
+    if (k === "delete" || k === "remove") return "\u5220\u9664";
+    return "\u7F16\u8F91";
+  };
+  const formatted = changes.map((c) => {
+    const p = shortPath(c?.path ?? "");
+    return p ? `${kindLabel(c?.kind)} ${p}` : "";
+  }).filter(Boolean);
+  return formatList(uniqueList(formatted, 4), formatted.length);
+}
+function describeAcpToolCall(update) {
+  if (update === null || typeof update !== "object") return formatToolBlock("\u6267\u884C\u5DE5\u5177");
+  const name = typeof update.name === "string" && update.name.trim() !== "" ? update.name.trim() : "";
+  const params = normalizeParams(update.rawInput) ?? normalizeParams(update.args);
+  const title = typeof update.title === "string" ? update.title.trim() : "";
+  const kind = typeof update.kind === "string" ? update.kind.trim().toLowerCase() : "";
+  const firstLoc = Array.isArray(update.locations) && update.locations.length > 0 ? update.locations[0] : null;
+  const locPath = typeof firstLoc?.path === "string" && firstLoc.path.trim() !== "" ? shortPath(firstLoc.path) : "";
+  const locLine = Number.isFinite(firstLoc?.line) && firstLoc.line > 0 ? `:${Math.floor(firstLoc.line)}` : "";
+  if (name !== "" && params !== null) {
+    return describeToolStep(name, params);
+  }
+  const rawCmd = pickParam(params, ["CommandLine", "command", "cmd"]);
+  if (kind === "execute" || /^(?:\/\S*\/)?(?:ba|z|da|a)?sh(?:\.exe)?\s+-[a-zA-Z]*c\b|^(?:powershell|pwsh|cmd)(?:\.exe)?\s+/i.test(title)) {
+    const cmdSource = rawCmd || title;
+    const hint = rawCmd && title && title !== rawCmd ? title : "";
+    const { summary, detail } = describeShellCommand(cmdSource, hint);
+    return formatToolBlock(summary, detail);
+  }
+  if (kind === "read" && locPath) {
+    return formatToolBlock(`\u8BFB\u53D6 ${locPath}${locLine}`, firstLoc.path !== locPath ? firstLoc.path : "");
+  }
+  if (kind === "edit" && locPath) {
+    return formatToolBlock(`\u7F16\u8F91 ${locPath}${locLine}`, firstLoc.path !== locPath ? firstLoc.path : "");
+  }
+  if (kind === "delete" && locPath) {
+    return formatToolBlock(`\u5220\u9664 ${locPath}`, firstLoc.path !== locPath ? firstLoc.path : "");
+  }
+  if (kind === "search") {
+    const query = truncateText(pickParam(params, ["Query", "query", "pattern"]), 48);
+    if (query) return formatToolBlock(locPath ? `\u5728 ${locPath} \u4E2D\u641C\u7D22 "${query}"` : `\u641C\u7D22 "${query}"`);
+  }
+  if (kind === "fetch") {
+    const url = truncateText(pickParam(params, ["url", "Url", "uri"]), 72);
+    if (url) return formatToolBlock(`\u8BFB\u53D6\u7F51\u9875 ${url}`);
+  }
+  if (title !== "") {
+    return formatToolBlock(truncateText(title, 120), rawCmd && rawCmd !== title ? rawCmd : "");
+  }
+  if (name !== "") {
+    return describeToolStep(name, params);
+  }
+  return formatToolBlock("\u6267\u884C\u5DE5\u5177");
+}
 
 // plugins/cli-bridge/src/host/process.js
 import { spawn } from "node:child_process";
@@ -335,9 +1107,12 @@ function posixDirname(rawPath) {
 function sameArgs(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 }
-function displayLoginCommand(provider, distro = null) {
+function displayLoginCommand(provider, distro = null, binPath = null) {
   const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : [];
-  const localCmd = loginArgs.length > 0 ? `${provider.bin[0]} ${loginArgs.join(" ")}` : provider.loginHint || provider.bin[0];
+  const trimmedBin = typeof binPath === "string" ? binPath.trim() : "";
+  const useExplicitBin = distro !== null && trimmedBin !== "" && !/^\/usr\/(?:local\/)?bin\/[^/]+$/.test(trimmedBin);
+  const exe = useExplicitBin ? /\s/.test(trimmedBin) ? shSingleQuote(trimmedBin) : trimmedBin : provider.bin[0];
+  const localCmd = loginArgs.length > 0 ? `${exe} ${loginArgs.join(" ")}` : useExplicitBin ? exe : provider.loginHint || provider.bin[0];
   return distro !== null ? `wsl -d ${distro} -- ${localCmd}` : localCmd;
 }
 function spawnDescriptor(binPath, argv) {
@@ -563,396 +1338,6 @@ function classifyUpdateOutcome({ beforeVersion, afterVersion, output }) {
   return "up-to-date";
 }
 
-// plugins/cli-bridge/src/host/parsers.js
-function parseCodexServiceTierValue(value) {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "priority" || normalized === "fast") return true;
-  if (normalized === "default" || normalized === "standard" || normalized === "flex") return false;
-  return null;
-}
-function readCodexConfigFastMode(configPath) {
-  try {
-    const raw = readFileSync2(configPath, "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed === "" || trimmed.startsWith("#")) continue;
-      if (trimmed.startsWith("[")) break;
-      const match = /^service_tier\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))/.exec(trimmed);
-      if (match !== null) {
-        return parseCodexServiceTierValue(match[1] ?? match[2] ?? match[3] ?? "");
-      }
-    }
-  } catch {
-  }
-  return null;
-}
-function parseCodexFastTier(item) {
-  if (item === null || typeof item !== "object") return void 0;
-  if (item.fastTier === null) return null;
-  if (item.fastTier !== void 0 && typeof item.fastTier === "object" && typeof item.fastTier.id === "string" && item.fastTier.id.trim() !== "") {
-    return {
-      id: item.fastTier.id.trim(),
-      name: typeof item.fastTier.name === "string" && item.fastTier.name.trim() !== "" ? item.fastTier.name.trim() : "Fast",
-      description: typeof item.fastTier.description === "string" && item.fastTier.description.trim() !== "" ? item.fastTier.description.trim() : null
-    };
-  }
-  const hasTierFields = Array.isArray(item.service_tiers) || Array.isArray(item.additional_speed_tiers);
-  if (!hasTierFields) return void 0;
-  const serviceTiers = Array.isArray(item.service_tiers) ? item.service_tiers : [];
-  const picked = serviceTiers.find((tier) => {
-    if (tier === null || typeof tier !== "object") return false;
-    const id = typeof tier.id === "string" ? tier.id.trim().toLowerCase() : "";
-    const name = typeof tier.name === "string" ? tier.name.trim().toLowerCase() : "";
-    return id === "priority" || id === "fast" || name === "fast";
-  }) ?? serviceTiers.find((tier) => tier !== null && typeof tier === "object" && typeof tier.id === "string" && tier.id.trim() !== "");
-  if (picked !== void 0) {
-    return {
-      id: String(picked.id).trim(),
-      name: typeof picked.name === "string" && picked.name.trim() !== "" ? picked.name.trim() : "Fast",
-      description: typeof picked.description === "string" && picked.description.trim() !== "" ? picked.description.trim() : null
-    };
-  }
-  const speedTiers = Array.isArray(item.additional_speed_tiers) ? item.additional_speed_tiers : [];
-  if (speedTiers.some((tier) => typeof tier === "string" && tier.trim().toLowerCase() === "fast")) {
-    return { id: "fast", name: "Fast", description: null };
-  }
-  return null;
-}
-function parseCodexModelsCache(raw) {
-  let parsed = raw;
-  if (typeof raw === "string") {
-    try {
-      parsed = JSON.parse(raw.charCodeAt(0) === 65279 ? raw.slice(1) : raw);
-    } catch {
-      return [];
-    }
-  }
-  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : [];
-  const out = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const item of list) {
-    if (item === null || typeof item !== "object") continue;
-    if (item.visibility === "hide") continue;
-    const id = typeof item.slug === "string" && item.slug.trim() !== "" ? item.slug.trim() : typeof item.id === "string" && item.id.trim() !== "" ? item.id.trim() : null;
-    if (id === null || seen.has(id)) continue;
-    seen.add(id);
-    const name = typeof item.display_name === "string" && item.display_name.trim() !== "" ? item.display_name.trim() : typeof item.name === "string" && item.name.trim() !== "" ? item.name.trim() : id;
-    const efforts = Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts.filter((e) => typeof e === "string" && e !== "") : Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels.map((lvl) => typeof lvl === "string" ? lvl : lvl?.effort).filter((e) => typeof e === "string" && e !== "") : [];
-    const cw = Number(item.contextWindow ?? item.context_window);
-    const fastTier = parseCodexFastTier(item);
-    const entry = { id, name };
-    if (efforts.length > 0) entry.reasoningEfforts = efforts;
-    if (Number.isFinite(cw) && cw > 0) entry.contextWindow = cw;
-    if (fastTier !== void 0) entry.fastTier = fastTier;
-    out.push(entry);
-  }
-  return out;
-}
-function parseModelList(text) {
-  const cleaned = cleanOutput(text).trim();
-  if (cleaned === "") return [];
-  if (cleaned.startsWith("[") || cleaned.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(cleaned);
-      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : [];
-      const out = [];
-      const seen2 = /* @__PURE__ */ new Set();
-      for (const item of list) {
-        if (typeof item === "string" && item.trim() !== "") {
-          const id = item.trim();
-          if (!seen2.has(id)) {
-            seen2.add(id);
-            out.push({ id, name: id });
-          }
-        } else if (item !== null && typeof item === "object") {
-          const id = String(item.id ?? item.model ?? item.slug ?? "").trim();
-          if (id === "" || seen2.has(id)) continue;
-          seen2.add(id);
-          const name = String(item.name ?? item.display_name ?? item.label ?? id).trim() || id;
-          out.push({ id, name });
-        }
-      }
-      if (out.length > 0) return out;
-    } catch {
-    }
-  }
-  const models = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const line of cleaned.split("\n")) {
-    const trimmed = line.replace(/^[\s*•\-]+/, "").trim();
-    if (trimmed === "" || /^[-─═|+]+$/.test(trimmed)) continue;
-    if (/^(usage|error|fetching|loading|available models?|models?|model\s+id|id\s+name|default\s+model|sign ?in|not (?:logged|signed) in)/i.test(trimmed)) continue;
-    const match = /^(\S+)(?:\s{2,}(.*))?$/.exec(trimmed) ?? /^(\S+)\s+(.*)$/.exec(trimmed);
-    if (match === null) continue;
-    const id = match[1].replace(/,$/, "");
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id)) continue;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const label = (match[2] ?? "").replace(/^\(default\)\s*/i, "").trim();
-    models.push({ id, name: label || id });
-  }
-  return models;
-}
-var SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-function normalizeSkillName(raw) {
-  const normalized = String(raw ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return SKILL_NAME_RE.test(normalized) ? normalized : null;
-}
-function parseYamlBool(value) {
-  const lower = String(value ?? "").trim().toLowerCase();
-  if (lower === "true" || lower === "yes" || lower === "on" || lower === "1") return true;
-  if (lower === "false" || lower === "no" || lower === "off" || lower === "0") return false;
-  return null;
-}
-function unquoteYamlScalar(raw) {
-  const value = String(raw ?? "").trim();
-  if (value.length >= 2) {
-    if (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'")) {
-      return value.slice(1, -1);
-    }
-  }
-  return value;
-}
-function parseSkillDocument(text) {
-  const cleaned = String(text ?? "").replace(/^\uFEFF/, "");
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(cleaned);
-  const block = match?.[1] ?? "";
-  const body = match !== null ? cleaned.slice(match[0].length).replace(/^\s*\r?\n/, "") : cleaned;
-  const fields = {};
-  const lines = block.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const entry = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-    if (entry === null) continue;
-    const key = entry[1];
-    const rawVal = entry[2].trim();
-    if (/^[>|][+-]?\d*$/.test(rawVal)) {
-      const folded = rawVal.startsWith(">");
-      const collected = [];
-      let baseIndent = null;
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        if (nextLine.trim() === "") {
-          collected.push("");
-          i += 1;
-          continue;
-        }
-        const indentMatch = /^(\s+)/.exec(nextLine);
-        if (indentMatch === null) break;
-        const indent = indentMatch[1].length;
-        if (baseIndent === null) baseIndent = indent;
-        if (indent < baseIndent) break;
-        collected.push(nextLine.slice(baseIndent));
-        i += 1;
-      }
-      while (collected.length > 0 && collected[collected.length - 1] === "") collected.pop();
-      let joined;
-      if (folded) {
-        const parts = [];
-        let para = [];
-        for (const l of collected) {
-          if (l === "") {
-            if (para.length > 0) {
-              parts.push(para.join(" "));
-              para = [];
-            }
-          } else {
-            para.push(l.trim());
-          }
-        }
-        if (para.length > 0) parts.push(para.join(" "));
-        joined = parts.join("\n");
-      } else {
-        joined = collected.join("\n");
-      }
-      fields[key] = joined.trim() === "" ? null : joined.trim();
-      continue;
-    }
-    const unquoted = unquoteYamlScalar(rawVal);
-    fields[key] = unquoted === "" ? null : unquoted;
-  }
-  const name = typeof fields.name === "string" && fields.name.trim() !== "" ? fields.name.trim() : null;
-  const rawDesc = fields.description ?? fields.description_zh ?? fields.description_en ?? null;
-  let description = typeof rawDesc === "string" && rawDesc.trim() !== "" ? rawDesc.trim() : null;
-  if (description === null) {
-    for (const line of body.split(/\r?\n/)) {
-      const trimmed = line.replace(/^#+\s*/, "").trim();
-      if (trimmed !== "") {
-        description = trimmed.slice(0, 200);
-        break;
-      }
-    }
-  }
-  const rawWhenToUse = fields["when-to-use"] ?? fields.whenToUse ?? null;
-  const whenToUse = typeof rawWhenToUse === "string" && rawWhenToUse.trim() !== "" ? rawWhenToUse.trim() : void 0;
-  const disableModel = parseYamlBool(fields["disable-model-invocation"]);
-  const modelInv = parseYamlBool(fields["model-invocable"]);
-  const userInv = parseYamlBool(fields["user-invocable"]);
-  const invocation = {
-    modelInvocable: disableModel === true ? false : modelInv !== null ? modelInv : true,
-    userInvocable: userInv !== null ? userInv : true
-  };
-  return { name, description, whenToUse, invocation, content: body };
-}
-function parseSkillFrontmatter(text) {
-  const doc = parseSkillDocument(text);
-  return { name: doc.name, description: doc.description };
-}
-function parsePluginInventory(text) {
-  let parsed;
-  try {
-    parsed = JSON.parse(String(text ?? "").trim());
-  } catch {
-    return [];
-  }
-  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.plugins) ? parsed.plugins : [];
-  const rows = [];
-  for (const item of list) {
-    if (typeof item === "string") {
-      if (item.trim() !== "") rows.push({ name: item.trim(), version: null, enabled: null, source: null });
-      continue;
-    }
-    if (item === null || typeof item !== "object") continue;
-    const name = item.name ?? item.id ?? item.plugin ?? item.slug;
-    if (typeof name !== "string" || name.trim() === "") continue;
-    rows.push({
-      name: name.trim(),
-      version: typeof item.version === "string" ? item.version : null,
-      enabled: typeof item.enabled === "boolean" ? item.enabled : null,
-      source: typeof item.marketplace === "string" ? item.marketplace : typeof item.source === "string" ? item.source : null
-    });
-  }
-  return rows;
-}
-function parseMcpInventory(text) {
-  const cleaned = cleanOutput(text ?? "").trim();
-  if (cleaned === "") return [];
-  if (cleaned.startsWith("[") || cleaned.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(cleaned);
-      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.servers) ? parsed.servers : Array.isArray(parsed?.mcpServers) ? parsed.mcpServers : [];
-      const rows2 = [];
-      for (const item of list) {
-        if (typeof item === "string" && item.trim() !== "") {
-          rows2.push({ name: item.trim(), enabled: null, transport: null });
-        } else if (item !== null && typeof item === "object") {
-          const name = item.name ?? item.id ?? item.server;
-          if (typeof name !== "string" || name.trim() === "") continue;
-          const transportType = typeof item.transport === "string" ? item.transport : typeof item.transport?.type === "string" ? item.transport.type : null;
-          rows2.push({
-            name: name.trim(),
-            enabled: typeof item.enabled === "boolean" ? item.enabled : null,
-            transport: transportType
-          });
-        }
-      }
-      if (rows2.length > 0) return rows2;
-    } catch {
-    }
-  }
-  const rows = [];
-  for (const rawLine of cleaned.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "" || /^no mcp servers/i.test(line)) continue;
-    rows.push({ name: line, enabled: null, transport: null });
-  }
-  return rows;
-}
-function parseQuota(text) {
-  const quota = [];
-  for (const line of cleanOutput(text).split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-    const fields = trimmed.split("	").map((field) => field.trim());
-    if (fields.length < 3) continue;
-    const percentMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(fields[2]);
-    if (percentMatch === null) continue;
-    quota.push({
-      scope: fields[0],
-      label: fields[1],
-      percent: Math.max(0, Math.min(100, Number(percentMatch[1]))),
-      resetAt: fields[3] !== void 0 && fields[3] !== "" ? fields[3] : null
-    });
-  }
-  return quota;
-}
-function formatCodexWindowLabel(windowDurationMins, fallbackLabel) {
-  const mins = Number(windowDurationMins);
-  if (!Number.isFinite(mins) || mins <= 0) return fallbackLabel;
-  if (mins === 300) return "5-hour limit";
-  if (mins === 10080) return "Weekly limit";
-  if (mins >= 40320 && mins <= 44640) return "Monthly limit";
-  if (mins % 1440 === 0) {
-    const days = mins / 1440;
-    return days === 1 ? "Daily limit" : `${days}-day limit`;
-  }
-  if (mins % 60 === 0) return `${mins / 60}-hour limit`;
-  return `${Math.round(mins)}-minute limit`;
-}
-function parseCodexRateLimits(result) {
-  if (result === null || typeof result !== "object") return [];
-  const snapshots = [];
-  const byId = result.rateLimitsByLimitId;
-  if (byId !== null && typeof byId === "object") {
-    const entries = Object.entries(byId).filter(([, snap]) => snap !== null && typeof snap === "object");
-    entries.sort(([a], [b]) => a === "codex" ? -1 : b === "codex" ? 1 : a.localeCompare(b));
-    for (const [key, snap] of entries) {
-      snapshots.push({ key, snap });
-    }
-  }
-  if (snapshots.length === 0 && result.rateLimits !== null && typeof result.rateLimits === "object") {
-    snapshots.push({ key: result.rateLimits.limitId ?? "codex", snap: result.rateLimits });
-  }
-  const quota = [];
-  for (const { key, snap } of snapshots) {
-    const scope = typeof snap.limitName === "string" && snap.limitName.trim() !== "" ? snap.limitName.trim() : typeof snap.normalModelSlug === "string" && snap.normalModelSlug.trim() !== "" ? snap.normalModelSlug.trim() : snap.limitId === "codex" || key === "codex" ? "Codex" : String(snap.limitId || key || "Codex");
-    const seenLabels = /* @__PURE__ */ new Set();
-    const windows = [
-      { win: snap.primary, fallback: "Primary limit" },
-      { win: snap.secondary, fallback: "Secondary limit" }
-    ];
-    for (const { win, fallback } of windows) {
-      if (win === null || typeof win !== "object") continue;
-      const used = Number(win.usedPercent);
-      if (!Number.isFinite(used)) continue;
-      const percent = Math.max(0, Math.min(100, 100 - used));
-      let label = formatCodexWindowLabel(win.windowDurationMins, fallback);
-      if (seenLabels.has(label)) label = `${label} (${fallback === "Primary limit" ? "1" : "2"})`;
-      seenLabels.add(label);
-      let resetAt = null;
-      if (typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0) {
-        const ms = win.resetsAt > 1e12 ? win.resetsAt : win.resetsAt * 1e3;
-        try {
-          const iso = new Date(ms).toISOString();
-          if (typeof iso === "string" && iso !== "") resetAt = iso;
-        } catch {
-          resetAt = null;
-        }
-      }
-      quota.push({ scope, label, percent, resetAt });
-    }
-  }
-  return quota;
-}
-function shortValue(value) {
-  if (value === void 0 || value === null) return "";
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  if (typeof text !== "string") return "";
-  return text.replace(/\s+/g, " ").trim().slice(0, 160);
-}
-function describeToolStep(name, parameters, prefix = "") {
-  const args = parameters !== null && typeof parameters === "object" ? Object.values(parameters).map(shortValue).filter((value) => value !== "") : [];
-  const detail = args.length === 0 ? "" : ` ${args.slice(0, 2).join(" \xB7 ")}`;
-  return `\u25B8 ${prefix}${String(name ?? "tool")}${detail}`;
-}
-function describeToolOutput(output) {
-  if (typeof output !== "string" || output.trim() === "") return "";
-  const text = output.replace(/\r/g, "").replace(/\s+/g, " ").trim();
-  if (text === "") return "";
-  return text.length > 240 ? `${text.slice(0, 240)}\u2026` : text;
-}
-
 // plugins/cli-bridge/src/host/acp.js
 var DEFAULT_THOUGHT_ROOT = join3(
   process.env.ANTIGRAVITY_GEMINI_DIR ?? join3(homedir3(), ".gemini"),
@@ -969,7 +1354,7 @@ function createThoughtTailer(conversationId, root) {
     read() {
       let text;
       try {
-        text = readFileSync3(file, "utf8");
+        text = readFileSync2(file, "utf8");
       } catch {
         misses += 1;
         return misses > 90 ? null : [];
@@ -1038,11 +1423,7 @@ function messageUsageFor(cumulative, promptTokens) {
   return usage;
 }
 function acpToolLine(update) {
-  if (typeof update.title === "string" && update.title !== "") return `\u25B8 ${update.title}`;
-  const name = typeof update.name === "string" && update.name !== "" ? update.name : "tool";
-  const params = update.args !== null && typeof update.args === "object" ? Object.values(update.args).map(shortValue).filter((value) => value !== "") : [];
-  const detail = params.length === 0 ? "" : ` ${params.slice(0, 2).join(" \xB7 ")}`;
-  return `\u25B8 ${name}${detail}`;
+  return describeAcpToolCall(update);
 }
 function acpToolOutput(rawOutput) {
   if (rawOutput === void 0 || rawOutput === null) return "";
@@ -1383,7 +1764,9 @@ function createAcpSession({
                   out.push({ kind: "acp-tool-end", id: update.toolCallId, text: detail === "" ? "\n\u2713" : `
 \u2713 \xB7 ${detail}` });
                 } else if (update.status === "failed") {
-                  out.push({ kind: "acp-tool-end", id: update.toolCallId, text: "\n\u2717" });
+                  const detail = acpToolOutput(update.rawOutput);
+                  out.push({ kind: "acp-tool-end", id: update.toolCallId, text: detail === "" ? "\n\u2717" : `
+\u2717 \xB7 ${detail}` });
                 }
                 continue;
               }
@@ -1769,10 +2152,13 @@ var BUILTIN = [
     /** Let the CLI end its own turn just before the Host's hard timeout. */
     printTimeout: true,
     /**
-     * No `--effort` here: `agy` bakes the reasoning effort into the model id
-     * (`gemini-4-neon-high`), and passing both is rejected as a conflict. The
-     * effort is therefore chosen by picking the model.
+     * `agy` bakes the reasoning effort into its concrete model ids
+     * (`gemini-4-neon-high`, `gemini-4-neon-xhigh`, …) and rejects passing both
+     * `--model` and `--effort`. Collapsing those variants lets DSH present a
+     * two-level Model + Effort picker while resolving back to the concrete
+     * variant id for ACP `session/set_model` and `--model`.
      */
+    collapseEffortVariants: true,
     reasoningEfforts: [],
     /** Its `--mode` / `--sandbox` flags mirror the Session's DSH permission preset. */
     permissionAware: true,
@@ -1889,6 +2275,7 @@ function buildProviders(config) {
       promptOnStdin: typeof extra.promptOnStdin === "boolean" ? extra.promptOnStdin : base.promptOnStdin === true,
       printTimeout: typeof extra.printTimeout === "boolean" ? extra.printTimeout : base.printTimeout === true,
       quotaArgs: Array.isArray(extra.quotaArgs) ? extra.quotaArgs.filter((arg) => typeof arg === "string") : base.quotaArgs,
+      collapseEffortVariants: typeof extra.collapseEffortVariants === "boolean" ? extra.collapseEffortVariants : base.collapseEffortVariants === true,
       reasoningEfforts: Array.isArray(extra.reasoningEfforts) ? extra.reasoningEfforts.filter((id) => typeof id === "string" && id !== "") : base.reasoningEfforts ?? [],
       route: ROUTE_PREFIX + base.id
     };
@@ -1924,8 +2311,8 @@ ${probe.err}`);
 }
 
 // plugins/cli-bridge/src/host/state.js
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join as join5 } from "node:path";
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join as join5 } from "node:path";
 function readState() {
   const knownIds = new Set(BUILTIN.map((provider) => provider.id));
   const knownRoutes = new Set(BUILTIN.map((provider) => `${ROUTE_PREFIX}${provider.id}`));
@@ -1974,11 +2361,117 @@ function writeState(state) {
     return false;
   }
 }
+function sanitizeCachedModels(models) {
+  if (!Array.isArray(models)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const model of models) {
+    if (model === null || typeof model !== "object") continue;
+    const id = typeof model.id === "string" ? model.id.trim() : "";
+    if (id === "" || isDefaultModel(id) || seen.has(id)) continue;
+    seen.add(id);
+    const entry = {
+      id,
+      name: typeof model.name === "string" && model.name.trim() !== "" ? model.name.trim() : id
+    };
+    if (Array.isArray(model.reasoningEfforts)) {
+      const efforts = model.reasoningEfforts.filter((e) => typeof e === "string" && e.trim() !== "");
+      if (efforts.length > 0) entry.reasoningEfforts = efforts;
+    }
+    if (typeof model.defaultReasoningEffort === "string" && model.defaultReasoningEffort.trim() !== "") {
+      entry.defaultReasoningEffort = model.defaultReasoningEffort.trim();
+    }
+    if (model.effortModelIds !== null && typeof model.effortModelIds === "object") {
+      const cleanVariants = {};
+      for (const [effort, variantId] of Object.entries(model.effortModelIds)) {
+        if (typeof effort === "string" && effort !== "" && typeof variantId === "string" && variantId.trim() !== "") {
+          cleanVariants[effort] = variantId.trim();
+        }
+      }
+      if (Object.keys(cleanVariants).length > 0) entry.effortModelIds = cleanVariants;
+    }
+    if (Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
+      entry.contextWindow = Math.round(model.contextWindow);
+    }
+    if (model.fastTier === null) {
+      entry.fastTier = null;
+    } else if (model.fastTier !== void 0 && typeof model.fastTier === "object" && typeof model.fastTier.id === "string" && model.fastTier.id.trim() !== "") {
+      entry.fastTier = {
+        id: model.fastTier.id.trim(),
+        name: typeof model.fastTier.name === "string" && model.fastTier.name.trim() !== "" ? model.fastTier.name.trim() : "Fast",
+        description: typeof model.fastTier.description === "string" && model.fastTier.description.trim() !== "" ? model.fastTier.description.trim() : null
+      };
+    }
+    out.push(entry);
+  }
+  return out;
+}
+function sameCachedModels(a, b) {
+  return JSON.stringify(sanitizeCachedModels(a)) === JSON.stringify(sanitizeCachedModels(b));
+}
+function readModelCache(filePath = MODELS_CACHE_FILE) {
+  const knownIds = new Set(BUILTIN.map((provider) => provider.id));
+  const empty = { version: 1, local: {}, wsl: {} };
+  const raw = readJson(filePath);
+  if (raw === void 0 || raw === null || typeof raw !== "object") return empty;
+  if (raw.local !== null && typeof raw.local === "object") {
+    for (const [providerId, entry] of Object.entries(raw.local)) {
+      if (!knownIds.has(providerId) || entry === null || typeof entry !== "object") continue;
+      const models = sanitizeCachedModels(entry.models);
+      if (models.length === 0) continue;
+      empty.local[providerId] = {
+        updatedAt: Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0,
+        models
+      };
+    }
+  }
+  if (raw.wsl !== null && typeof raw.wsl === "object") {
+    for (const [distro, providersMap] of Object.entries(raw.wsl)) {
+      if (typeof distro !== "string" || distro.trim() === "" || providersMap === null || typeof providersMap !== "object") continue;
+      const cleanDistro = {};
+      for (const [providerId, entry] of Object.entries(providersMap)) {
+        if (!knownIds.has(providerId) || entry === null || typeof entry !== "object") continue;
+        const models = sanitizeCachedModels(entry.models);
+        if (models.length === 0) continue;
+        cleanDistro[providerId] = {
+          updatedAt: Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0,
+          models
+        };
+      }
+      if (Object.keys(cleanDistro).length > 0) empty.wsl[distro] = cleanDistro;
+    }
+  }
+  return empty;
+}
+function writeModelCache(cache, filePath = MODELS_CACHE_FILE) {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const payload = JSON.stringify({
+      version: 1,
+      local: cache?.local ?? {},
+      wsl: cache?.wsl ?? {}
+    }, null, 2);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(tmpPath, payload, "utf8");
+      renameSync(tmpPath, filePath);
+    } catch {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+      }
+      writeFileSync(filePath, payload, "utf8");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // plugins/cli-bridge/src/host/controller.js
 function createStateController(rt) {
   const {
-    ctx: ctx2,
+    ctx,
     providers,
     byRoute,
     state,
@@ -2018,7 +2511,7 @@ function createStateController(rt) {
         blurbEn: provider.blurbEn,
         install: provider.installUnix ?? provider.install,
         busyAction: inFlightActions.get(`wsl:${distro}:${provider.id}`) ?? null,
-        loginHint: displayLoginCommand(provider, distro),
+        loginHint: displayLoginCommand(provider, distro, binPath),
         probeCommand: provider.probeArgs === void 0 ? null : `${provider.bin[0]} ${provider.probeArgs.join(" ")}`,
         docs: provider.docs,
         binPath,
@@ -2039,7 +2532,7 @@ function createStateController(rt) {
         acp: provider.acp === true,
         permissionAware: provider.permissionAware === true,
         extensions: provider.extensions === true,
-        probed: info !== null,
+        probed: info !== null && info.partial !== true,
         status
       };
     });
@@ -2081,7 +2574,7 @@ function createStateController(rt) {
         acp: provider.acp === true,
         permissionAware: provider.permissionAware === true,
         extensions: provider.extensions === true,
-        probed: cached !== void 0,
+        probed: cached !== void 0 && cached.partial !== true,
         status
       };
     });
@@ -2099,7 +2592,7 @@ function createStateController(rt) {
       providers: snapshot(),
       wslDistros: rt.getCachedWslDistros().map((d) => ({
         ...d,
-        probed: wslProbeCache.has(d.name)
+        probed: wslProbeCache.has(d.name) && wslProbeCache.get(d.name)?.partial !== true
       })),
       wslProviders
     };
@@ -2107,13 +2600,13 @@ function createStateController(rt) {
   function announceModels() {
     for (const provider of providers) {
       try {
-        ctx2.emit("llm/models-updated", provider.route);
+        ctx.emit("llm/models-updated", provider.route);
       } catch {
       }
     }
     for (const route of wslRouteMap.keys()) {
       try {
-        ctx2.emit("llm/models-updated", route);
+        ctx.emit("llm/models-updated", route);
       } catch {
       }
     }
@@ -2195,8 +2688,538 @@ function createStateController(rt) {
 import { spawn as spawn3 } from "node:child_process";
 import { homedir as homedir5 } from "node:os";
 import { join as join6 } from "node:path";
-function createDetectionService(rt) {
+
+// plugins/cli-bridge/src/host/parsers.js
+import { readFileSync as readFileSync3 } from "node:fs";
+function parseCodexServiceTierValue(value) {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "priority" || normalized === "fast") return true;
+  if (normalized === "default" || normalized === "standard" || normalized === "flex") return false;
+  return null;
+}
+function readCodexConfigFastMode(configPath) {
+  try {
+    const raw = readFileSync3(configPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break;
+      const match = /^service_tier\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))/.exec(trimmed);
+      if (match !== null) {
+        return parseCodexServiceTierValue(match[1] ?? match[2] ?? match[3] ?? "");
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+function parseCodexFastTier(item) {
+  if (item === null || typeof item !== "object") return void 0;
+  if (item.fastTier === null) return null;
+  if (item.fastTier !== void 0 && typeof item.fastTier === "object" && typeof item.fastTier.id === "string" && item.fastTier.id.trim() !== "") {
+    return {
+      id: item.fastTier.id.trim(),
+      name: typeof item.fastTier.name === "string" && item.fastTier.name.trim() !== "" ? item.fastTier.name.trim() : "Fast",
+      description: typeof item.fastTier.description === "string" && item.fastTier.description.trim() !== "" ? item.fastTier.description.trim() : null
+    };
+  }
+  const hasTierFields = Array.isArray(item.service_tiers) || Array.isArray(item.additional_speed_tiers);
+  if (!hasTierFields) return void 0;
+  const serviceTiers = Array.isArray(item.service_tiers) ? item.service_tiers : [];
+  const picked = serviceTiers.find((tier) => {
+    if (tier === null || typeof tier !== "object") return false;
+    const id = typeof tier.id === "string" ? tier.id.trim().toLowerCase() : "";
+    const name = typeof tier.name === "string" ? tier.name.trim().toLowerCase() : "";
+    return id === "priority" || id === "fast" || name === "fast";
+  }) ?? serviceTiers.find((tier) => tier !== null && typeof tier === "object" && typeof tier.id === "string" && tier.id.trim() !== "");
+  if (picked !== void 0) {
+    return {
+      id: String(picked.id).trim(),
+      name: typeof picked.name === "string" && picked.name.trim() !== "" ? picked.name.trim() : "Fast",
+      description: typeof picked.description === "string" && picked.description.trim() !== "" ? picked.description.trim() : null
+    };
+  }
+  const speedTiers = Array.isArray(item.additional_speed_tiers) ? item.additional_speed_tiers : [];
+  if (speedTiers.some((tier) => typeof tier === "string" && tier.trim().toLowerCase() === "fast")) {
+    return { id: "fast", name: "Fast", description: null };
+  }
+  return null;
+}
+function parseCodexModelsCache(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw.charCodeAt(0) === 65279 ? raw.slice(1) : raw);
+    } catch {
+      return [];
+    }
+  }
+  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of list) {
+    if (item === null || typeof item !== "object") continue;
+    if (item.visibility === "hide") continue;
+    const id = typeof item.slug === "string" && item.slug.trim() !== "" ? item.slug.trim() : typeof item.id === "string" && item.id.trim() !== "" ? item.id.trim() : null;
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item.display_name === "string" && item.display_name.trim() !== "" ? item.display_name.trim() : typeof item.name === "string" && item.name.trim() !== "" ? item.name.trim() : id;
+    const efforts = Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts.filter((e) => typeof e === "string" && e !== "") : Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels.map((lvl) => typeof lvl === "string" ? lvl : lvl?.effort).filter((e) => typeof e === "string" && e !== "") : [];
+    const cw = Number(item.contextWindow ?? item.context_window);
+    const fastTier = parseCodexFastTier(item);
+    const entry = { id, name };
+    if (efforts.length > 0) entry.reasoningEfforts = efforts;
+    if (Number.isFinite(cw) && cw > 0) entry.contextWindow = cw;
+    if (fastTier !== void 0) entry.fastTier = fastTier;
+    out.push(entry);
+  }
+  return out;
+}
+function parseModelList(text) {
+  const cleaned = cleanOutput(text).trim();
+  if (cleaned === "") return [];
+  if (cleaned.startsWith("[") || cleaned.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : [];
+      const out = [];
+      const seen2 = /* @__PURE__ */ new Set();
+      for (const item of list) {
+        if (typeof item === "string" && item.trim() !== "") {
+          const id = item.trim();
+          if (!seen2.has(id)) {
+            seen2.add(id);
+            out.push({ id, name: id });
+          }
+        } else if (item !== null && typeof item === "object") {
+          const id = String(item.id ?? item.model ?? item.slug ?? "").trim();
+          if (id === "" || seen2.has(id)) continue;
+          seen2.add(id);
+          const name = String(item.name ?? item.display_name ?? item.label ?? id).trim() || id;
+          out.push({ id, name });
+        }
+      }
+      if (out.length > 0) return out;
+    } catch {
+    }
+  }
+  const models = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const line of cleaned.split("\n")) {
+    const trimmed = line.replace(/^[\s*•\-]+/, "").trim();
+    if (trimmed === "" || /^[-─═|+]+$/.test(trimmed)) continue;
+    if (/^(usage|error|fetching|loading|available models?|models?|model\s+id|id\s+name|default\s+model|sign ?in|not (?:logged|signed) in)/i.test(trimmed)) continue;
+    const match = /^(\S+)(?:\s{2,}(.*))?$/.exec(trimmed) ?? /^(\S+)\s+(.*)$/.exec(trimmed);
+    if (match === null) continue;
+    const id = match[1].replace(/,$/, "");
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const label = (match[2] ?? "").replace(/^\(default\)\s*/i, "").trim();
+    models.push({ id, name: label || id });
+  }
+  return models;
+}
+var REASONING_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+var REASONING_EFFORT_LABELS = {
+  off: "Off",
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max"
+};
+var EFFORT_ID_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+var EFFORT_NAME_ALIASES = {
+  none: ["none", "off"],
+  minimal: ["minimal", "min"],
+  low: ["low"],
+  medium: ["medium", "med"],
+  high: ["high"],
+  xhigh: ["xhigh", "extra", "extra high", "extra-high", "very high"],
+  max: ["max", "maximum"]
+};
+function formatReasoningEffortName(effortId) {
+  if (typeof effortId !== "string") return "";
+  const key = effortId.trim().toLowerCase();
+  if (key === "") return "";
+  if (key in REASONING_EFFORT_LABELS) return REASONING_EFFORT_LABELS[key];
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+function parseEffortVariantId(modelId) {
+  if (typeof modelId !== "string") return null;
+  const match = EFFORT_ID_RE.exec(modelId.trim());
+  if (match === null) return null;
+  const baseId = match[1].trim();
+  const effort = match[2].toLowerCase();
+  if (baseId === "") return null;
+  return { baseId, effort };
+}
+function stripEffortDisplaySuffix(name, effort) {
+  if (typeof name !== "string") return null;
+  const match = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(name.trim());
+  if (match === null) return null;
+  const paren = match[2].trim().toLowerCase();
+  const aliases = EFFORT_NAME_ALIASES[effort] ?? [effort];
+  if (!aliases.includes(paren)) return null;
+  const base = match[1].trim();
+  return base !== "" ? base : null;
+}
+function pickClosestEffortVariant(variants, requestedEffort, defaultEffort = null) {
+  if (variants === null || typeof variants !== "object") return null;
+  const req = typeof requestedEffort === "string" ? requestedEffort.trim().toLowerCase() : "";
+  if (req !== "" && typeof variants[req] === "string" && variants[req] !== "") return variants[req];
+  const reqIdx = REASONING_EFFORT_ORDER.indexOf(req);
+  if (reqIdx >= 0) {
+    for (let dist = 1; dist < REASONING_EFFORT_ORDER.length; dist += 1) {
+      const lower = REASONING_EFFORT_ORDER[reqIdx - dist];
+      if (lower !== void 0 && typeof variants[lower] === "string" && variants[lower] !== "") return variants[lower];
+      const higher = REASONING_EFFORT_ORDER[reqIdx + dist];
+      if (higher !== void 0 && typeof variants[higher] === "string" && variants[higher] !== "") return variants[higher];
+    }
+  }
+  if (typeof defaultEffort === "string" && typeof variants[defaultEffort] === "string" && variants[defaultEffort] !== "") {
+    return variants[defaultEffort];
+  }
+  return Object.values(variants).find((v) => typeof v === "string" && v !== "") ?? null;
+}
+function collapseEffortVariantModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return [];
+  const groups = /* @__PURE__ */ new Map();
+  const standaloneById = /* @__PURE__ */ new Map();
+  const order = [];
+  for (const model of models) {
+    if (model === null || typeof model !== "object" || typeof model.id !== "string" || model.id.trim() === "") continue;
+    const id = model.id.trim();
+    const hasExplicitEfforts = Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0;
+    const parsed = hasExplicitEfforts ? null : parseEffortVariantId(id);
+    if (parsed === null) {
+      if (!standaloneById.has(id)) {
+        const entry = { ...model, id };
+        standaloneById.set(id, entry);
+        order.push({ kind: "standalone", id, model: entry });
+      }
+      continue;
+    }
+    let group = groups.get(parsed.baseId);
+    if (group === void 0) {
+      group = { baseId: parsed.baseId, variants: [], effortOrder: [], effortModelIds: {} };
+      groups.set(parsed.baseId, group);
+      order.push({ kind: "group", baseId: parsed.baseId });
+    }
+    if (!(parsed.effort in group.effortModelIds)) {
+      group.effortOrder.push(parsed.effort);
+      group.effortModelIds[parsed.effort] = id;
+      group.variants.push({
+        model: { ...model, id },
+        effort: parsed.effort,
+        strippedName: stripEffortDisplaySuffix(model.name, parsed.effort)
+      });
+    }
+  }
+  const out = [];
+  const emitted = /* @__PURE__ */ new Set();
+  const buildCollapsed = (group, baseOverride = null) => {
+    const sortedEfforts = [...group.effortOrder].sort(
+      (a, b) => REASONING_EFFORT_ORDER.indexOf(a) - REASONING_EFFORT_ORDER.indexOf(b)
+    );
+    const firstEffort = group.effortOrder[0];
+    const defaultReasoningEffort = firstEffort !== "none" && firstEffort !== "minimal" && firstEffort !== "low" ? firstEffort : sortedEfforts.includes("high") ? "high" : sortedEfforts.includes("medium") ? "medium" : firstEffort;
+    const baseName = typeof baseOverride?.name === "string" && baseOverride.name.trim() !== "" && baseOverride.name !== group.baseId ? baseOverride.name.trim() : group.variants.find((v) => v.strippedName !== null)?.strippedName ?? group.baseId;
+    const effortModelIds = {};
+    for (const effort of sortedEfforts) {
+      effortModelIds[effort] = group.effortModelIds[effort];
+    }
+    const item = {
+      id: group.baseId,
+      name: baseName,
+      reasoningEfforts: sortedEfforts,
+      defaultReasoningEffort,
+      effortModelIds
+    };
+    const cw = baseOverride?.contextWindow ?? group.variants.find((v) => Number.isFinite(v.model.contextWindow) && v.model.contextWindow > 0)?.model.contextWindow;
+    if (Number.isFinite(cw) && cw > 0) item.contextWindow = cw;
+    const fastTier = baseOverride?.fastTier !== void 0 ? baseOverride.fastTier : group.variants.find((v) => v.model.fastTier !== void 0)?.model.fastTier;
+    if (fastTier !== void 0) item.fastTier = fastTier;
+    return item;
+  };
+  for (const token of order) {
+    if (token.kind === "standalone") {
+      if (emitted.has(token.id)) continue;
+      const matchingGroup = groups.get(token.id);
+      if (matchingGroup !== void 0 && matchingGroup.variants.length >= 2) {
+        emitted.add(token.id);
+        out.push(buildCollapsed(matchingGroup, token.model));
+      } else {
+        emitted.add(token.id);
+        out.push(token.model);
+      }
+      continue;
+    }
+    const group = groups.get(token.baseId);
+    if (group === void 0 || emitted.has(token.baseId)) continue;
+    if (group.variants.length < 2) {
+      for (const variant of group.variants) {
+        if (emitted.has(variant.model.id)) continue;
+        emitted.add(variant.model.id);
+        out.push(variant.model);
+      }
+      continue;
+    }
+    emitted.add(token.baseId);
+    out.push(buildCollapsed(group, standaloneById.get(token.baseId) ?? null));
+  }
+  return out;
+}
+var SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+function normalizeSkillName(raw) {
+  const normalized = String(raw ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return SKILL_NAME_RE.test(normalized) ? normalized : null;
+}
+function parseYamlBool(value) {
+  const lower = String(value ?? "").trim().toLowerCase();
+  if (lower === "true" || lower === "yes" || lower === "on" || lower === "1") return true;
+  if (lower === "false" || lower === "no" || lower === "off" || lower === "0") return false;
+  return null;
+}
+function unquoteYamlScalar(raw) {
+  const value = String(raw ?? "").trim();
+  if (value.length >= 2) {
+    if (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'")) {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
+}
+function parseSkillDocument(text) {
+  const cleaned = String(text ?? "").replace(/^\uFEFF/, "");
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(cleaned);
+  const block = match?.[1] ?? "";
+  const body = match !== null ? cleaned.slice(match[0].length).replace(/^\s*\r?\n/, "") : cleaned;
+  const fields = {};
+  const lines = block.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const entry = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+    if (entry === null) continue;
+    const key = entry[1];
+    const rawVal = entry[2].trim();
+    if (/^[>|][+-]?\d*$/.test(rawVal)) {
+      const folded = rawVal.startsWith(">");
+      const collected = [];
+      let baseIndent = null;
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1];
+        if (nextLine.trim() === "") {
+          collected.push("");
+          i += 1;
+          continue;
+        }
+        const indentMatch = /^(\s+)/.exec(nextLine);
+        if (indentMatch === null) break;
+        const indent = indentMatch[1].length;
+        if (baseIndent === null) baseIndent = indent;
+        if (indent < baseIndent) break;
+        collected.push(nextLine.slice(baseIndent));
+        i += 1;
+      }
+      while (collected.length > 0 && collected[collected.length - 1] === "") collected.pop();
+      let joined;
+      if (folded) {
+        const parts = [];
+        let para = [];
+        for (const l of collected) {
+          if (l === "") {
+            if (para.length > 0) {
+              parts.push(para.join(" "));
+              para = [];
+            }
+          } else {
+            para.push(l.trim());
+          }
+        }
+        if (para.length > 0) parts.push(para.join(" "));
+        joined = parts.join("\n");
+      } else {
+        joined = collected.join("\n");
+      }
+      fields[key] = joined.trim() === "" ? null : joined.trim();
+      continue;
+    }
+    const unquoted = unquoteYamlScalar(rawVal);
+    fields[key] = unquoted === "" ? null : unquoted;
+  }
+  const name = typeof fields.name === "string" && fields.name.trim() !== "" ? fields.name.trim() : null;
+  const rawDesc = fields.description ?? fields.description_zh ?? fields.description_en ?? null;
+  let description = typeof rawDesc === "string" && rawDesc.trim() !== "" ? rawDesc.trim() : null;
+  if (description === null) {
+    for (const line of body.split(/\r?\n/)) {
+      const trimmed = line.replace(/^#+\s*/, "").trim();
+      if (trimmed !== "") {
+        description = trimmed.slice(0, 200);
+        break;
+      }
+    }
+  }
+  const rawWhenToUse = fields["when-to-use"] ?? fields.whenToUse ?? null;
+  const whenToUse = typeof rawWhenToUse === "string" && rawWhenToUse.trim() !== "" ? rawWhenToUse.trim() : void 0;
+  const disableModel = parseYamlBool(fields["disable-model-invocation"]);
+  const modelInv = parseYamlBool(fields["model-invocable"]);
+  const userInv = parseYamlBool(fields["user-invocable"]);
+  const invocation = {
+    modelInvocable: disableModel === true ? false : modelInv !== null ? modelInv : true,
+    userInvocable: userInv !== null ? userInv : true
+  };
+  return { name, description, whenToUse, invocation, content: body };
+}
+function parseSkillFrontmatter(text) {
+  const doc = parseSkillDocument(text);
+  return { name: doc.name, description: doc.description };
+}
+function parsePluginInventory(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? "").trim());
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.plugins) ? parsed.plugins : [];
+  const rows = [];
+  for (const item of list) {
+    if (typeof item === "string") {
+      if (item.trim() !== "") rows.push({ name: item.trim(), version: null, enabled: null, source: null });
+      continue;
+    }
+    if (item === null || typeof item !== "object") continue;
+    const name = item.name ?? item.id ?? item.plugin ?? item.slug;
+    if (typeof name !== "string" || name.trim() === "") continue;
+    rows.push({
+      name: name.trim(),
+      version: typeof item.version === "string" ? item.version : null,
+      enabled: typeof item.enabled === "boolean" ? item.enabled : null,
+      source: typeof item.marketplace === "string" ? item.marketplace : typeof item.source === "string" ? item.source : null
+    });
+  }
+  return rows;
+}
+function parseMcpInventory(text) {
+  const cleaned = cleanOutput(text ?? "").trim();
+  if (cleaned === "") return [];
+  if (cleaned.startsWith("[") || cleaned.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.servers) ? parsed.servers : Array.isArray(parsed?.mcpServers) ? parsed.mcpServers : [];
+      const rows2 = [];
+      for (const item of list) {
+        if (typeof item === "string" && item.trim() !== "") {
+          rows2.push({ name: item.trim(), enabled: null, transport: null });
+        } else if (item !== null && typeof item === "object") {
+          const name = item.name ?? item.id ?? item.server;
+          if (typeof name !== "string" || name.trim() === "") continue;
+          const transportType = typeof item.transport === "string" ? item.transport : typeof item.transport?.type === "string" ? item.transport.type : null;
+          rows2.push({
+            name: name.trim(),
+            enabled: typeof item.enabled === "boolean" ? item.enabled : null,
+            transport: transportType
+          });
+        }
+      }
+      if (rows2.length > 0) return rows2;
+    } catch {
+    }
+  }
+  const rows = [];
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || /^no mcp servers/i.test(line)) continue;
+    rows.push({ name: line, enabled: null, transport: null });
+  }
+  return rows;
+}
+function parseQuota(text) {
+  const quota = [];
+  for (const line of cleanOutput(text).split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    const fields = trimmed.split("	").map((field) => field.trim());
+    if (fields.length < 3) continue;
+    const percentMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(fields[2]);
+    if (percentMatch === null) continue;
+    quota.push({
+      scope: fields[0],
+      label: fields[1],
+      percent: Math.max(0, Math.min(100, Number(percentMatch[1]))),
+      resetAt: fields[3] !== void 0 && fields[3] !== "" ? fields[3] : null
+    });
+  }
+  return quota;
+}
+function formatCodexWindowLabel(windowDurationMins, fallbackLabel) {
+  const mins = Number(windowDurationMins);
+  if (!Number.isFinite(mins) || mins <= 0) return fallbackLabel;
+  if (mins === 300) return "5-hour limit";
+  if (mins === 10080) return "Weekly limit";
+  if (mins >= 40320 && mins <= 44640) return "Monthly limit";
+  if (mins % 1440 === 0) {
+    const days = mins / 1440;
+    return days === 1 ? "Daily limit" : `${days}-day limit`;
+  }
+  if (mins % 60 === 0) return `${mins / 60}-hour limit`;
+  return `${Math.round(mins)}-minute limit`;
+}
+function parseCodexRateLimits(result) {
+  if (result === null || typeof result !== "object") return [];
+  const snapshots = [];
+  const byId = result.rateLimitsByLimitId;
+  if (byId !== null && typeof byId === "object") {
+    const entries = Object.entries(byId).filter(([, snap]) => snap !== null && typeof snap === "object");
+    entries.sort(([a], [b]) => a === "codex" ? -1 : b === "codex" ? 1 : a.localeCompare(b));
+    for (const [key, snap] of entries) {
+      snapshots.push({ key, snap });
+    }
+  }
+  if (snapshots.length === 0 && result.rateLimits !== null && typeof result.rateLimits === "object") {
+    snapshots.push({ key: result.rateLimits.limitId ?? "codex", snap: result.rateLimits });
+  }
+  const quota = [];
+  for (const { key, snap } of snapshots) {
+    const scope = typeof snap.limitName === "string" && snap.limitName.trim() !== "" ? snap.limitName.trim() : typeof snap.normalModelSlug === "string" && snap.normalModelSlug.trim() !== "" ? snap.normalModelSlug.trim() : snap.limitId === "codex" || key === "codex" ? "Codex" : String(snap.limitId || key || "Codex");
+    const seenLabels = /* @__PURE__ */ new Set();
+    const windows = [
+      { win: snap.primary, fallback: "Primary limit" },
+      { win: snap.secondary, fallback: "Secondary limit" }
+    ];
+    for (const { win, fallback } of windows) {
+      if (win === null || typeof win !== "object") continue;
+      const used = Number(win.usedPercent);
+      if (!Number.isFinite(used)) continue;
+      const percent = Math.max(0, Math.min(100, 100 - used));
+      let label = formatCodexWindowLabel(win.windowDurationMins, fallback);
+      if (seenLabels.has(label)) label = `${label} (${fallback === "Primary limit" ? "1" : "2"})`;
+      seenLabels.add(label);
+      let resetAt = null;
+      if (typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0) {
+        const ms = win.resetsAt > 1e12 ? win.resetsAt : win.resetsAt * 1e3;
+        try {
+          const iso = new Date(ms).toISOString();
+          if (typeof iso === "string" && iso !== "") resetAt = iso;
+        } catch {
+          resetAt = null;
+        }
+      }
+      quota.push({ scope, label, percent, resetAt });
+    }
+  }
+  return quota;
+}
+
+// plugins/cli-bridge/src/host/detection.js
+function createDetectionService(rt, deps = {}) {
   const {
+    ctx,
     providers,
     byRoute,
     state,
@@ -2206,12 +3229,17 @@ function createDetectionService(rt) {
     wslProbeCache,
     services,
     forgetModels,
+    setCachedModels,
+    clearCachedModels,
     isConnected,
     spawnEnv,
     wslRouteFor,
     resolveRoute
   } = rt;
   function runCapture(binPath, argv, timeout, provider) {
+    if (typeof deps.runCapture === "function") {
+      return deps.runCapture(binPath, argv, timeout, provider);
+    }
     return new Promise((resolveWait) => {
       let out = "";
       let err = "";
@@ -2424,31 +3452,59 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
       }
     });
   }
+  function emitModelsUpdated(route) {
+    try {
+      ctx.emit("llm/models-updated", route);
+    } catch {
+    }
+  }
   async function refreshProvider(provider) {
     const detected = quickDetect(provider);
+    const prev = probeCache.get(provider.id);
     let version = null;
     let broken = false;
     let discovered = [];
     let signedIn = null;
     let quota = [];
+    let publishedEarly = false;
+    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join6(homedir5(), ".codex", "config.toml")) : null;
     if (detected.binPath !== null) {
       const verProbe = await probeVersion(detected.binPath, provider);
       version = verProbe.version;
       broken = verProbe.broken;
       if (!broken) {
-        let discoverRun = null;
-        if (provider.discoverArgs !== void 0) {
-          discoverRun = await runCapture(detected.binPath, provider.discoverArgs, 15e3, provider);
-          if (discoverRun.ok) discovered = parseModelList(discoverRun.out);
+        const discoverPromise = provider.discoverArgs !== void 0 ? runCapture(detected.binPath, provider.discoverArgs, 15e3, provider) : Promise.resolve(null);
+        const probePromise = provider.probeArgs !== void 0 ? runCapture(detected.binPath, provider.probeArgs, 2e4, provider) : Promise.resolve(null);
+        const discoverRun = await discoverPromise;
+        if (discoverRun !== null && discoverRun.ok) {
+          discovered = parseModelList(discoverRun.out);
         }
         if (discovered.length === 0 && typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
           const cacheFile = join6(homedir5(), provider.modelsCachePath);
           const rawCache = readJson(cacheFile);
           if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
         }
-        let probeRun = null;
-        if (provider.probeArgs !== void 0) {
-          probeRun = await runCapture(detected.binPath, provider.probeArgs, 2e4, provider);
+        if (discovered.length > 0) {
+          setCachedModels(provider.id, null, discovered);
+          const hasPendingProbe = provider.probeArgs !== void 0 || Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 || provider.quotaSource === "codex-app-server";
+          if (hasPendingProbe) {
+            probeCache.set(provider.id, {
+              discovered,
+              version,
+              broken: false,
+              missing: false,
+              signedIn: prev?.signedIn ?? null,
+              quota: Array.isArray(prev?.quota) ? prev.quota : [],
+              quotaUpdatedAt: typeof prev?.quotaUpdatedAt === "number" ? prev.quotaUpdatedAt : null,
+              configFastMode,
+              partial: true
+            });
+            emitModelsUpdated(provider.route);
+            publishedEarly = true;
+          }
+        }
+        const probeRun = await probePromise;
+        if (probeRun !== null) {
           signedIn = parseSignInProbe(probeRun);
         } else if (discoverRun !== null) {
           const discoverText = cleanOutput(`${discoverRun.out}
@@ -2467,22 +3523,27 @@ ${discoverRun.err}`);
         }
       }
     }
-    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join6(homedir5(), ".codex", "config.toml")) : null;
+    const missing = detected.binPath === null;
+    if (missing || broken || signedIn === false) {
+      clearCachedModels(provider.id, null);
+      forgetModels(provider.route);
+    } else if (discovered.length > 0) {
+      setCachedModels(provider.id, null, discovered);
+    }
     probeCache.set(provider.id, {
       discovered,
       version,
       broken,
+      missing,
       signedIn,
       quota,
       quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
       configFastMode
     });
-    if (signedIn === false) forgetModels(provider.route);
-    if (discovered.length > 0 || isConnected(provider.route)) {
-      try {
-        ctx.emit("llm/models-updated", provider.route);
-      } catch {
-      }
+    if (missing || broken || signedIn === false) {
+      emitModelsUpdated(provider.route);
+    } else if (!publishedEarly && (discovered.length > 0 || isConnected(provider.route))) {
+      emitModelsUpdated(provider.route);
     }
     return { provider, detected, version, broken, discovered, signedIn, quota };
   }
@@ -2558,10 +3619,12 @@ ${discoverRun.err}`);
               discovered: [],
               version: null,
               broken: false,
+              missing: false,
               signedIn: detected.credentialPath !== null ? true : null,
               quota: nextQuota,
               quotaUpdatedAt: Date.now(),
-              configFastMode: null
+              configFastMode: null,
+              partial: true
             });
           }
         }
@@ -2601,64 +3664,54 @@ ${discoverRun.err}`);
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` };
     }
+    let result;
     inFlightActions.set(provider.id, "install");
     try {
       const existing = quickDetect(provider);
       if (existing.binPath !== null) {
-        const refreshed2 = await refreshProvider(provider);
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: "install",
-            status: "already-installed",
-            afterVersion: refreshed2.version,
-            loginHint: provider.loginHint ?? null
-          },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      const installCmd = installCommandFor(provider);
-      if (installCmd === null || installCmd.trim() === "") {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "install", status: "failed", error: `No install command is configured for ${provider.name}.` },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      const run = await runShellCommand(installCmd, INSTALL_TIMEOUT_MS, provider);
-      const combined = cleanOutput(`${run.out}
-${run.err}`);
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: "install",
-            status: "failed",
-            error: conciseError(combined, `Failed to install ${provider.name}.`)
-          },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      await refreshSystemPath();
-      const refreshed = await refreshProvider(provider);
-      const status = refreshed.detected.binPath !== null ? "installed" : "installed-restart-needed";
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        const refreshed = await refreshProvider(provider);
+        result = {
           action: "install",
-          status,
+          status: "already-installed",
           afterVersion: refreshed.version,
           loginHint: provider.loginHint ?? null
-        },
-        state: { providers: services.controller.snapshot() }
-      };
+        };
+      } else {
+        const installCmd = installCommandFor(provider);
+        if (installCmd === null || installCmd.trim() === "") {
+          result = { action: "install", status: "failed", error: `No install command is configured for ${provider.name}.` };
+        } else {
+          const run = await runShellCommand(installCmd, INSTALL_TIMEOUT_MS, provider);
+          const combined = cleanOutput(`${run.out}
+${run.err}`);
+          if (!run.ok) {
+            result = {
+              action: "install",
+              status: "failed",
+              error: conciseError(combined, `Failed to install ${provider.name}.`)
+            };
+          } else {
+            await refreshSystemPath();
+            const refreshed = await refreshProvider(provider);
+            const status = refreshed.detected.binPath !== null ? "installed" : "installed-restart-needed";
+            result = {
+              action: "install",
+              status,
+              afterVersion: refreshed.version,
+              loginHint: provider.loginHint ?? null
+            };
+          }
+        }
+      }
     } finally {
       inFlightActions.delete(provider.id);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   async function updateProvider(route) {
     const provider = byRoute.get(route);
@@ -2666,142 +3719,123 @@ ${run.err}`);
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` };
     }
+    let result = null;
     inFlightActions.set(provider.id, "update");
     try {
       await refreshSystemPath();
       const detected = quickDetect(provider);
       if (detected.binPath === null) {
         await refreshProvider(provider);
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      const beforeVersion = (await probeVersion(detected.binPath, provider)).version;
-      const beforeSemver = extractSemver(beforeVersion);
-      const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0;
-      const updateCmd = updateCommandFor(provider);
-      if (!provider.customUpdate && provider.npmPackage !== void 0 && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
-        const npmBin = whichSync(["npm"], pathDirs());
-        if (npmBin !== void 0) {
-          let latestVersion = null;
-          const viewRun = await runCapture(npmBin, ["view", provider.npmPackage, "version"], 15e3, provider);
-          if (viewRun.ok) {
-            latestVersion = parseVersionLine(viewRun.out);
-            const latestSemver = extractSemver(latestVersion);
-            if (beforeSemver !== null && latestSemver !== null) {
-              const cmp = compareSemver(beforeSemver, latestSemver);
-              if (cmp !== null && cmp >= 0) {
-                const refreshed3 = await refreshProvider(provider);
-                return {
-                  httpStatus: 200,
-                  ok: true,
-                  result: {
+        result = { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null };
+      } else {
+        const beforeVersion = (await probeVersion(detected.binPath, provider)).version;
+        const beforeSemver = extractSemver(beforeVersion);
+        const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0;
+        const updateCmd = updateCommandFor(provider);
+        if (!provider.customUpdate && provider.npmPackage !== void 0 && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
+          const npmBin = whichSync(["npm"], pathDirs());
+          if (npmBin !== void 0) {
+            let latestVersion = null;
+            const viewRun = await runCapture(npmBin, ["view", provider.npmPackage, "version"], 15e3, provider);
+            if (viewRun.ok) {
+              latestVersion = parseVersionLine(viewRun.out);
+              const latestSemver = extractSemver(latestVersion);
+              if (beforeSemver !== null && latestSemver !== null) {
+                const cmp = compareSemver(beforeSemver, latestSemver);
+                if (cmp !== null && cmp >= 0) {
+                  const refreshed = await refreshProvider(provider);
+                  result = {
                     action: "update",
                     status: "up-to-date",
                     beforeVersion,
-                    afterVersion: refreshed3.version ?? beforeVersion,
+                    afterVersion: refreshed.version ?? beforeVersion,
                     latestVersion: latestSemver
-                  },
-                  state: { providers: services.controller.snapshot() }
+                  };
+                }
+              }
+            }
+            if (result === null) {
+              const upgradeRun = await runCapture(npmBin, ["install", "-g", `${provider.npmPackage}@latest`], INSTALL_TIMEOUT_MS, provider);
+              const combined = cleanOutput(`${upgradeRun.out}
+${upgradeRun.err}`);
+              if (!upgradeRun.ok) {
+                result = {
+                  action: "update",
+                  status: "failed",
+                  beforeVersion,
+                  error: conciseError(combined, `Failed to update ${provider.name}.`)
+                };
+              } else {
+                await refreshSystemPath();
+                const refreshed = await refreshProvider(provider);
+                const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined });
+                result = {
+                  action: "update",
+                  status,
+                  beforeVersion,
+                  afterVersion: refreshed.version,
+                  latestVersion
                 };
               }
             }
           }
-          const upgradeRun = await runCapture(npmBin, ["install", "-g", `${provider.npmPackage}@latest`], INSTALL_TIMEOUT_MS, provider);
-          const combined2 = cleanOutput(`${upgradeRun.out}
-${upgradeRun.err}`);
-          if (!upgradeRun.ok) {
-            return {
-              httpStatus: 200,
-              ok: true,
-              result: {
+        }
+        if (result === null) {
+          let run = null;
+          let combined = "";
+          if (!provider.customUpdate && hasUpdateArgs) {
+            run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider);
+            combined = cleanOutput(`${run.out}
+${run.err}`);
+            if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+              run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
+              combined = cleanOutput(`${run.out}
+${run.err}`);
+            }
+          } else if (updateCmd !== null) {
+            run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
+            combined = cleanOutput(`${run.out}
+${run.err}`);
+          } else {
+            result = {
+              action: "update",
+              status: "failed",
+              beforeVersion,
+              error: `No update command is configured for ${provider.name}.`
+            };
+          }
+          if (result === null && run !== null) {
+            if (!run.ok) {
+              result = {
                 action: "update",
                 status: "failed",
                 beforeVersion,
-                error: conciseError(combined2, `Failed to update ${provider.name}.`)
-              },
-              state: { providers: services.controller.snapshot() }
-            };
+                error: conciseError(combined, `Failed to update ${provider.name}.`)
+              };
+            } else {
+              await refreshSystemPath();
+              const refreshed = await refreshProvider(provider);
+              const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined });
+              result = {
+                action: "update",
+                status,
+                beforeVersion,
+                afterVersion: refreshed.version,
+                latestVersion: null
+              };
+            }
           }
-          await refreshSystemPath();
-          const refreshed2 = await refreshProvider(provider);
-          const status2 = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed2.version, output: combined2 });
-          return {
-            httpStatus: 200,
-            ok: true,
-            result: {
-              action: "update",
-              status: status2,
-              beforeVersion,
-              afterVersion: refreshed2.version,
-              latestVersion
-            },
-            state: { providers: services.controller.snapshot() }
-          };
         }
       }
-      let run;
-      let combined = "";
-      if (!provider.customUpdate && hasUpdateArgs) {
-        run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider);
-        combined = cleanOutput(`${run.out}
-${run.err}`);
-        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
-          run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
-          combined = cleanOutput(`${run.out}
-${run.err}`);
-        }
-      } else if (updateCmd !== null) {
-        run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
-        combined = cleanOutput(`${run.out}
-${run.err}`);
-      } else {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: "update",
-            status: "failed",
-            beforeVersion,
-            error: `No update command is configured for ${provider.name}.`
-          },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: "update",
-            status: "failed",
-            beforeVersion,
-            error: conciseError(combined, `Failed to update ${provider.name}.`)
-          },
-          state: { providers: services.controller.snapshot() }
-        };
-      }
-      await refreshSystemPath();
-      const refreshed = await refreshProvider(provider);
-      const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined });
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
-          action: "update",
-          status,
-          beforeVersion,
-          afterVersion: refreshed.version,
-          latestVersion: null
-        },
-        state: { providers: services.controller.snapshot() }
-      };
     } finally {
       inFlightActions.delete(provider.id);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   return {
     runCapture,
@@ -2846,7 +3880,7 @@ function readBody(req, maxBytes = 64e3) {
     req.on("error", reject);
   });
 }
-function createRequestAllowed({ ctx: ctx2, headerName, nonce, extraCheck = null }) {
+function createRequestAllowed({ ctx, headerName, nonce, extraCheck = null }) {
   return function requestAllowed(req) {
     if (req.method === "GET") return true;
     if (typeof extraCheck === "function" && extraCheck(req) === true) return true;
@@ -2855,7 +3889,7 @@ function createRequestAllowed({ ctx: ctx2, headerName, nonce, extraCheck = null 
     const origin = req.headers.origin;
     if (typeof origin !== "string") return false;
     try {
-      const webServer = ctx2.get("webServer");
+      const webServer = ctx.get("webServer");
       return webServer !== void 0 && origin === webServer.getOrigin();
     } catch {
       return false;
@@ -2865,17 +3899,17 @@ function createRequestAllowed({ ctx: ctx2, headerName, nonce, extraCheck = null 
 
 // plugins/cli-bridge/src/host/http.js
 function registerHttpRoute(rt) {
-  const { ctx: ctx2, cfg, services, currentFastModeMap } = rt;
+  const { ctx, cfg, services, currentFastModeMap } = rt;
   const nonce = randomBytes(16).toString("hex");
   const requestAllowed = createRequestAllowed({
-    ctx: ctx2,
+    ctx,
     headerName: "x-dsh-workbench-cli-bridge",
     nonce
   });
-  ctx2.effect(() => {
+  ctx.effect(() => {
     let detach = null;
     const attach = () => {
-      const webServer = ctx2.get("webServer");
+      const webServer = ctx.get("webServer");
       if (webServer === void 0) {
         if (detach !== null) {
           detach();
@@ -2947,13 +3981,11 @@ function registerHttpRoute(rt) {
             }
             if (payload?.action === "install") {
               const { httpStatus, ...body } = targetDistro !== null ? await services.wslEnv.installWslProvider(targetDistro, payload?.route) : await services.detection.installProvider(payload?.route);
-              if (targetDistro === null && body.state) body.state = services.controller.fullStateSnapshot();
               jsonResponse(res, httpStatus, { ...body, nonce });
               return;
             }
             if (payload?.action === "update") {
               const { httpStatus, ...body } = targetDistro !== null ? await services.wslEnv.updateWslProvider(targetDistro, payload?.route) : await services.detection.updateProvider(payload?.route);
-              if (targetDistro === null && body.state) body.state = services.controller.fullStateSnapshot();
               jsonResponse(res, httpStatus, { ...body, nonce });
               return;
             }
@@ -2973,7 +4005,7 @@ function registerHttpRoute(rt) {
           }
         }
       });
-      const disposeInject = ctx2.on("webserver/index-inject", (table) => {
+      const disposeInject = ctx.on("webserver/index-inject", (table) => {
         table.push({
           kind: "global",
           name: "__DSH_WORKBENCH_CLI_BRIDGE__",
@@ -3000,7 +4032,7 @@ function registerHttpRoute(rt) {
       if (name === "webServer") attach();
     };
     attach();
-    const off = ctx2.on("internal/service", onService);
+    const off = ctx.on("internal/service", onService);
     return () => {
       off();
       if (detach !== null) {
@@ -3691,11 +4723,45 @@ function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSI
 }
 
 // plugins/cli-bridge/src/host/runtime-context.js
-function createRuntimeContext(ctx2, config) {
+function createRuntimeContext(ctx, config) {
   const cfg = config !== null && typeof config === "object" ? config : {};
   const providers = buildProviders(cfg);
   const byRoute = new Map(providers.map((provider) => [provider.route, provider]));
   const state = readState();
+  const modelCacheFile = cfg.modelCacheFile === null ? null : typeof cfg.modelCacheFile === "string" && cfg.modelCacheFile.trim() !== "" ? cfg.modelCacheFile : MODELS_CACHE_FILE;
+  const modelCache = modelCacheFile !== null ? readModelCache(modelCacheFile) : { version: 1, local: {}, wsl: {} };
+  function getCachedModels(providerId, distro = null) {
+    const entry = distro !== null ? modelCache.wsl?.[distro]?.[providerId] : modelCache.local?.[providerId];
+    return Array.isArray(entry?.models) ? entry.models : [];
+  }
+  function setCachedModels(providerId, distro, models) {
+    const clean = sanitizeCachedModels(models);
+    if (clean.length === 0) return false;
+    const prev = getCachedModels(providerId, distro);
+    if (prev.length > 0 && sameCachedModels(prev, clean)) return false;
+    const nextEntry = { updatedAt: Date.now(), models: clean };
+    if (distro !== null) {
+      modelCache.wsl[distro] = modelCache.wsl[distro] ?? {};
+      modelCache.wsl[distro][providerId] = nextEntry;
+    } else {
+      modelCache.local[providerId] = nextEntry;
+    }
+    if (modelCacheFile !== null) writeModelCache(modelCache, modelCacheFile);
+    return true;
+  }
+  function clearCachedModels(providerId, distro = null) {
+    if (distro !== null) {
+      if (modelCache.wsl?.[distro]?.[providerId] === void 0) return false;
+      delete modelCache.wsl[distro][providerId];
+      if (Object.keys(modelCache.wsl[distro]).length === 0) delete modelCache.wsl[distro];
+      if (modelCacheFile !== null) writeModelCache(modelCache, modelCacheFile);
+      return true;
+    }
+    if (modelCache.local?.[providerId] === void 0) return false;
+    delete modelCache.local[providerId];
+    if (modelCacheFile !== null) writeModelCache(modelCache, modelCacheFile);
+    return true;
+  }
   const includeSystemPrompt = cfg.includeSystemPrompt !== false;
   const strictWorkspaceIsolation = cfg.strictWorkspaceIsolation !== false;
   const nativeSessionsEnabled = cfg.nativeSessions !== false;
@@ -3721,6 +4787,8 @@ function createRuntimeContext(ctx2, config) {
       remembered.set(model.id, {
         name: model.name || model.id,
         reasoningEfforts: Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0 ? model.reasoningEfforts : void 0,
+        defaultReasoningEffort: typeof model.defaultReasoningEffort === "string" && model.defaultReasoningEffort !== "" ? model.defaultReasoningEffort : void 0,
+        effortModelIds: model.effortModelIds !== null && typeof model.effortModelIds === "object" ? { ...model.effortModelIds } : void 0,
         contextWindow: Number.isFinite(model.contextWindow) && model.contextWindow > 0 ? model.contextWindow : void 0,
         fastTier: model.fastTier !== void 0 ? model.fastTier : void 0,
         seenAt: now
@@ -3733,6 +4801,8 @@ function createRuntimeContext(ctx2, config) {
     return [...remembered].map(([id, entry]) => {
       const item = { id, name: entry.name };
       if (entry.reasoningEfforts !== void 0) item.reasoningEfforts = entry.reasoningEfforts;
+      if (entry.defaultReasoningEffort !== void 0) item.defaultReasoningEffort = entry.defaultReasoningEffort;
+      if (entry.effortModelIds !== void 0) item.effortModelIds = entry.effortModelIds;
       if (entry.contextWindow !== void 0) item.contextWindow = entry.contextWindow;
       if (entry.fastTier !== void 0) item.fastTier = entry.fastTier;
       return item;
@@ -3756,14 +4826,14 @@ function createRuntimeContext(ctx2, config) {
   function sessionCwd(options) {
     if (typeof cfg.cwd === "string" && cfg.cwd.trim() !== "") return cfg.cwd;
     try {
-      const sessions = ctx2.get("sessions");
+      const sessions = ctx.get("sessions");
       const session = options?.sessionId !== void 0 && sessions !== void 0 ? sessions.get(options.sessionId) : void 0;
       const cwd = session?.header?.cwd;
       if (typeof cwd === "string" && cwd !== "") return cwd;
     } catch {
     }
     try {
-      const directory = ctx2.get("workingDirectory");
+      const directory = ctx.get("workingDirectory");
       if (typeof directory?.defaultDirectory === "string") return directory.defaultDirectory;
     } catch {
     }
@@ -3772,10 +4842,10 @@ function createRuntimeContext(ctx2, config) {
   function permissionModeOf(options) {
     if (cfg.respectPermissionPresets === false) return null;
     try {
-      const sessions = ctx2.get("sessions");
+      const sessions = ctx.get("sessions");
       const session = options?.sessionId !== void 0 && sessions !== void 0 ? sessions.get(options.sessionId) : void 0;
       if (session === void 0) return null;
-      const policy = ctx2.get("sandboxPolicy");
+      const policy = ctx.get("sandboxPolicy");
       const own = policy?.overrideOf?.(session);
       if (typeof own === "string" && own !== "") return own;
       const fallback = policy?.defaultMode;
@@ -3784,24 +4854,21 @@ function createRuntimeContext(ctx2, config) {
       return null;
     }
   }
-  function availableModelsOf(provider) {
-    const cached = probeCache.get(provider.id);
-    let discovered = cached?.discovered;
-    if (cached === void 0 && typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
-      if (quickDetect(provider).binPath !== null) {
-        const rawCache = readJson(join8(homedir6(), provider.modelsCachePath));
-        if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
-      }
-    }
-    const list = Array.isArray(discovered) && discovered.length > 0 ? discovered : provider.models;
+  function normalizeAvailableModels(provider, rawList) {
     const seen = /* @__PURE__ */ new Set();
     const out = [];
-    for (const model of list) {
+    for (const model of rawList) {
       if (isDefaultModel(model?.id) || seen.has(model.id)) continue;
       seen.add(model.id);
       const item = { id: model.id, name: model.name || model.id };
       if (Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0) {
         item.reasoningEfforts = model.reasoningEfforts;
+      }
+      if (typeof model.defaultReasoningEffort === "string" && model.defaultReasoningEffort !== "") {
+        item.defaultReasoningEffort = model.defaultReasoningEffort;
+      }
+      if (model.effortModelIds !== null && typeof model.effortModelIds === "object") {
+        item.effortModelIds = { ...model.effortModelIds };
       }
       if (Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
         item.contextWindow = model.contextWindow;
@@ -3811,7 +4878,26 @@ function createRuntimeContext(ctx2, config) {
       }
       out.push(item);
     }
-    return out;
+    return provider.collapseEffortVariants === true ? collapseEffortVariantModels(out) : out;
+  }
+  function availableModelsOf(provider) {
+    const cached = probeCache.get(provider.id);
+    let discovered = cached?.discovered;
+    const hasLiveDiscovered = Array.isArray(discovered) && discovered.length > 0;
+    if (!hasLiveDiscovered && cached?.broken !== true && cached?.signedIn !== false && cached?.missing !== true) {
+      if (quickDetect(provider).binPath !== null || isConnected(provider.route)) {
+        if (typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
+          const rawCache = readJson(join8(homedir6(), provider.modelsCachePath));
+          if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
+        }
+        if (!Array.isArray(discovered) || discovered.length === 0) {
+          const persisted = getCachedModels(provider.id, null);
+          if (persisted.length > 0) discovered = persisted;
+        }
+      }
+    }
+    const list = Array.isArray(discovered) && discovered.length > 0 ? discovered : provider.models;
+    return normalizeAvailableModels(provider, list);
   }
   function configFastModeFor(provider, distro = null) {
     if (provider.supportsFastMode !== true) return null;
@@ -3869,7 +4955,8 @@ function createRuntimeContext(ctx2, config) {
   }
   function modelsOf(provider) {
     if (!isConnected(provider.route)) return [];
-    if (probeCache.get(provider.id)?.signedIn === false) return [];
+    const cached = probeCache.get(provider.id);
+    if (cached?.signedIn === false || cached?.broken === true || cached?.missing === true) return [];
     return rememberModels(provider.route, availableModelsOf(provider)).map((model) => ({
       provider: provider.route,
       id: model.id,
@@ -3877,10 +4964,29 @@ function createRuntimeContext(ctx2, config) {
       inputModalities: modalitiesOf(provider)
     }));
   }
-  function modelInfo(provider, modelId) {
-    const match = rememberModels(provider.route, availableModelsOf(provider)).find((entry) => entry.id === modelId);
+  function buildModelInfo(route, provider, availableModels, modelId) {
+    const remembered = rememberModels(route, availableModels);
+    const match = remembered.find((entry) => entry.id === modelId);
+    if (match === void 0 && provider.collapseEffortVariants === true) {
+      for (const entry of remembered) {
+        const variants = entry.effortModelIds;
+        if (variants === void 0 || variants === null || typeof variants !== "object") continue;
+        const found = Object.entries(variants).find(([, variantId]) => variantId === modelId);
+        if (found !== void 0) {
+          const [effort] = found;
+          return {
+            provider: route,
+            id: modelId,
+            name: `${entry.name} (${formatReasoningEffortName(effort) || effort})`,
+            inputModalities: modalitiesOf(provider),
+            context: { contextWindow: entry.contextWindow ?? contextWindow },
+            defaultMaxTokens: maxTokens
+          };
+        }
+      }
+    }
     const info = {
-      provider: provider.route,
+      provider: route,
       id: modelId,
       name: match?.name ?? modelId,
       inputModalities: modalitiesOf(provider),
@@ -3889,15 +4995,51 @@ function createRuntimeContext(ctx2, config) {
     };
     const efforts = Array.isArray(match?.reasoningEfforts) && match.reasoningEfforts.length > 0 ? match.reasoningEfforts : Array.isArray(provider.reasoningEfforts) ? provider.reasoningEfforts : [];
     if (efforts.length > 0) {
+      const defaultEffort = typeof match?.defaultReasoningEffort === "string" && efforts.includes(match.defaultReasoningEffort) ? match.defaultReasoningEffort : void 0;
       info.reasoning = {
-        efforts: efforts.map((id) => ({ id, name: id }))
+        efforts: efforts.map((id) => ({ id, name: formatReasoningEffortName(id) || id })),
+        ...defaultEffort !== void 0 ? { defaultEffort } : {}
       };
     }
     return info;
   }
+  function resolveCliModelId(provider, modelId, reasoningEffort, distro = null) {
+    if (isDefaultModel(modelId)) return modelId;
+    if (provider?.collapseEffortVariants !== true) return modelId;
+    const route = distro !== null ? wslRouteFor(distro, provider.id) : provider.route;
+    const models = distro !== null ? wslAvailableModelsOf(distro, provider) : availableModelsOf(provider);
+    const list = rememberModels(route, models);
+    const normalizedEffort = typeof reasoningEffort === "string" && reasoningEffort.trim() !== "" ? reasoningEffort.trim().toLowerCase() : null;
+    const match = list.find((entry) => entry.id === modelId);
+    if (match !== void 0) {
+      const variants = match.effortModelIds;
+      if (variants !== void 0 && variants !== null && typeof variants === "object") {
+        const picked = pickClosestEffortVariant(variants, normalizedEffort, match.defaultReasoningEffort);
+        if (picked !== null) return picked;
+      }
+      return modelId;
+    }
+    for (const entry of list) {
+      const variants = entry.effortModelIds;
+      if (variants === void 0 || variants === null || typeof variants !== "object") continue;
+      if (Object.values(variants).includes(modelId)) {
+        if (normalizedEffort !== null && typeof variants[normalizedEffort] === "string") {
+          return variants[normalizedEffort];
+        }
+        return modelId;
+      }
+    }
+    if (normalizedEffort !== null && parseEffortVariantId(modelId) === null) {
+      return `${modelId}-${normalizedEffort}`;
+    }
+    return modelId;
+  }
+  function modelInfo(provider, modelId) {
+    return buildModelInfo(provider.route, provider, availableModelsOf(provider), modelId);
+  }
   function attachmentsService() {
     try {
-      return ctx2.get("attachments");
+      return ctx.get("attachments");
     } catch {
       return void 0;
     }
@@ -3940,30 +5082,20 @@ function createRuntimeContext(ctx2, config) {
     return state.wslConnected?.[distro]?.[providerId] === true;
   }
   function wslAvailableModelsOf(distro, provider) {
-    const discovered = wslProbeCache.get(distro)?.providers?.[provider.id]?.discovered;
-    const list = Array.isArray(discovered) && discovered.length > 0 ? discovered : provider.models;
-    const seen = /* @__PURE__ */ new Set();
-    const out = [];
-    for (const model of list) {
-      if (isDefaultModel(model?.id) || seen.has(model.id)) continue;
-      seen.add(model.id);
-      const item = { id: model.id, name: model.name || model.id };
-      if (Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0) {
-        item.reasoningEfforts = model.reasoningEfforts;
-      }
-      if (Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
-        item.contextWindow = model.contextWindow;
-      }
-      if (model.fastTier !== void 0) {
-        item.fastTier = model.fastTier;
-      }
-      out.push(item);
+    const info = wslProbeCache.get(distro)?.providers?.[provider.id];
+    let discovered = info?.discovered;
+    const hasLiveDiscovered = Array.isArray(discovered) && discovered.length > 0;
+    if (!hasLiveDiscovered && info?.broken !== true && info?.signedIn !== false && info?.binPath !== null) {
+      const persisted = getCachedModels(provider.id, distro);
+      if (persisted.length > 0) discovered = persisted;
     }
-    return out;
+    const list = Array.isArray(discovered) && discovered.length > 0 ? discovered : provider.models;
+    return normalizeAvailableModels(provider, list);
   }
   function wslModelsOf(distro, provider) {
     if (!isWslConnected(distro, provider.id)) return [];
-    if (wslProbeCache.get(distro)?.providers?.[provider.id]?.signedIn === false) return [];
+    const info = wslProbeCache.get(distro)?.providers?.[provider.id];
+    if (info?.signedIn === false || info?.broken === true || info?.binPath === null) return [];
     const route = wslRouteFor(distro, provider.id);
     return rememberModels(route, wslAvailableModelsOf(distro, provider)).map((model) => ({
       provider: route,
@@ -3974,22 +5106,7 @@ function createRuntimeContext(ctx2, config) {
   }
   function wslModelInfo(distro, provider, modelId) {
     const route = wslRouteFor(distro, provider.id);
-    const match = rememberModels(route, wslAvailableModelsOf(distro, provider)).find((entry) => entry.id === modelId);
-    const info = {
-      provider: route,
-      id: modelId,
-      name: match?.name ?? modelId,
-      inputModalities: modalitiesOf(provider),
-      context: { contextWindow: match?.contextWindow ?? contextWindow },
-      defaultMaxTokens: maxTokens
-    };
-    const efforts = Array.isArray(match?.reasoningEfforts) && match.reasoningEfforts.length > 0 ? match.reasoningEfforts : Array.isArray(provider.reasoningEfforts) ? provider.reasoningEfforts : [];
-    if (efforts.length > 0) {
-      info.reasoning = {
-        efforts: efforts.map((id) => ({ id, name: id }))
-      };
-    }
-    return info;
+    return buildModelInfo(route, provider, wslAvailableModelsOf(distro, provider), modelId);
   }
   function resolveRoute(route) {
     const local = byRoute.get(route);
@@ -4000,7 +5117,7 @@ function createRuntimeContext(ctx2, config) {
   }
   const services = {};
   return {
-    ctx: ctx2,
+    ctx,
     cfg,
     providers,
     byRoute,
@@ -4031,6 +5148,9 @@ function createRuntimeContext(ctx2, config) {
     },
     rememberModels,
     forgetModels,
+    getCachedModels,
+    setCachedModels,
+    clearCachedModels,
     isConnected,
     isWslConnected,
     wslRouteFor,
@@ -4046,6 +5166,7 @@ function createRuntimeContext(ctx2, config) {
     modalitiesOf,
     modelsOf,
     modelInfo,
+    resolveCliModelId,
     wslModelsOf,
     wslModelInfo,
     resolveRoute,
@@ -4058,10 +5179,10 @@ function createRuntimeContext(ctx2, config) {
 // plugins/cli-bridge/src/host/skills.js
 import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
 import { homedir as homedir7 } from "node:os";
-import { dirname, join as join9 } from "node:path";
+import { dirname as dirname2, join as join9 } from "node:path";
 function createSkillsService(rt) {
   const {
-    ctx: ctx2,
+    ctx,
     cfg,
     providers,
     wslProbeCache,
@@ -4277,7 +5398,7 @@ fi
       } catch {
         break;
       }
-      const parent = dirname(cur);
+      const parent = dirname2(cur);
       if (parent === cur) break;
       cur = parent;
     }
@@ -4492,11 +5613,11 @@ fi
   }
   let invalidateSkillCatalog = null;
   if (cfg.exposeSkills !== false) {
-    ctx2.effect(() => {
+    ctx.effect(() => {
       let detach = null;
       const attach = () => {
         if (detach !== null) return;
-        const skillsService = ctx2.get("skills");
+        const skillsService = ctx.get("skills");
         if (skillsService === void 0 || typeof skillsService.registerProvider !== "function") return;
         try {
           detach = skillsService.registerProvider((control) => {
@@ -4556,14 +5677,14 @@ fi
             };
           });
         } catch (error) {
-          ctx2.logger?.warn?.(`dsh-workbench-cli-bridge: skill provider registration failed: ${error instanceof Error ? error.message : String(error)}`);
+          ctx.logger?.warn?.(`dsh-workbench-cli-bridge: skill provider registration failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       };
       const onService = (name) => {
         if (name === "skills") attach();
       };
       attach();
-      const off = ctx2.on("internal/service", onService);
+      const off = ctx.on("internal/service", onService);
       return () => {
         off();
         invalidateSkillCatalog = null;
@@ -4590,7 +5711,7 @@ import { tmpdir } from "node:os";
 import { join as join10 } from "node:path";
 function createStreamService(rt) {
   const {
-    ctx: ctx2,
+    ctx,
     providers,
     state,
     includeSystemPrompt,
@@ -4612,6 +5733,7 @@ function createStreamService(rt) {
     resolveServiceTier,
     modelsOf,
     modelInfo,
+    resolveCliModelId,
     attachmentsService,
     mapUsage,
     removeTempDir,
@@ -4732,10 +5854,11 @@ function createStreamService(rt) {
     const vendorKey = sessionStore.vendorKeyOf(provider.id, wslDistro);
     const translatePath = wslDistro !== null ? (file) => toWslLinuxPath(wslDistro, file) : null;
     const activeThoughtRoot = provider.thoughtSummaries === true ? wslDistro !== null ? wslProbeCache.get(wslDistro)?.home ? toWslUncPath(wslDistro, `${wslProbeCache.get(wslDistro).home}/.gemini/antigravity-cli/brain`) : null : thoughtRoot : null;
+    const effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro);
     let plan = sessionStore.planTurn({
       dshSessionId,
       provider,
-      model: options.model,
+      model: effectiveModel,
       wslDistro,
       cwd,
       permissionMode,
@@ -4866,8 +5989,7 @@ function createStreamService(rt) {
           const stepKey = Number.isFinite(step.step_index) ? `step:${step.step_index}` : "step";
           if (step.step_type === "tool" && step.state === "ACTIVE" && toolName !== void 0) {
             const stepLabel = Number.isFinite(step.step_index) ? `[${step.step_index}] ` : "";
-            const lineText = `${describeToolStep(toolName, step.tool_info?.parameters, stepLabel)}
-`;
+            const lineText = describeToolStep(toolName, step.tool_info?.parameters, stepLabel);
             for (const event of beginTool(stepKey, lineText)) yield event;
             return;
           }
@@ -4907,8 +6029,7 @@ ${duration} \xB7 ${detail}`)) yield event;
               for (const event of emitProcess(`\u273B ${cleanOutput(block.thinking.trim())}`)) yield event;
             } else if (block?.type === "tool_use") {
               const toolId = typeof block.id === "string" && block.id !== "" ? block.id : `tool:${nextIndex}`;
-              const lineText = `${describeToolStep(block.name, block.input)}
-`;
+              const lineText = describeToolStep(block.name, block.input);
               for (const event of beginTool(toolId, lineText)) yield event;
             } else if (block?.type === "text" && typeof block.text === "string" && block.text !== "") {
               for (const event of emitText(cleanOutput(block.text))) yield event;
@@ -4966,19 +6087,17 @@ ${mark} \xB7 ${detail}`)) yield event;
           const item = payload.item;
           const itemId = typeof item.id === "string" && item.id !== "" ? item.id : `item:${nextIndex}`;
           if (item.type === "command_execution") {
-            const cmd = shortValue(item.command);
-            for (const event of beginTool(itemId, `\u25B8 ${cmd || "command"}
-`)) yield event;
+            const { summary, detail } = describeShellCommand(item.command);
+            for (const event of beginTool(itemId, formatToolBlock(summary, detail))) yield event;
           } else if (item.type === "mcp_tool_call") {
             const toolName = item.server ? `${item.server}/${item.tool ?? "tool"}` : item.tool ?? "mcp";
-            for (const event of beginTool(itemId, `${describeToolStep(toolName, item.arguments)}
-`)) yield event;
+            for (const event of beginTool(itemId, describeToolStep(toolName, item.arguments))) yield event;
           } else if (item.type === "file_change") {
-            for (const event of beginTool(itemId, "\u25B8 file_change\n")) yield event;
+            const changes = describeFileChanges(item.changes);
+            for (const event of beginTool(itemId, formatToolBlock(changes ? `\u4FEE\u6539\u6587\u4EF6 \xB7 ${changes}` : "\u4FEE\u6539\u6587\u4EF6"))) yield event;
           } else if (item.type === "web_search") {
-            const q = shortValue(item.query);
-            for (const event of beginTool(itemId, `\u25B8 web_search${q ? ` ${q}` : ""}
-`)) yield event;
+            const q = shortValue(item.query, 80);
+            for (const event of beginTool(itemId, formatToolBlock(q ? `\u8054\u7F51\u641C\u7D22 "${q}"` : "\u8054\u7F51\u641C\u7D22"))) yield event;
           }
           return;
         }
@@ -5018,7 +6137,7 @@ ${mark} \xB7 ${detail}`)) yield event;
             return;
           }
           if (item.type === "file_change") {
-            const changes = Array.isArray(item.changes) ? item.changes.map((c) => `${c?.kind ?? "edit"} ${c?.path ?? ""}`.trim()).filter(Boolean).slice(0, 4).join(", ") : "";
+            const changes = describeFileChanges(item.changes);
             const detail = describeToolOutput(changes);
             for (const event of endTool(itemId, detail === "" ? "\n\u2713" : `
 \u2713 \xB7 ${detail}`)) yield event;
@@ -5063,9 +6182,13 @@ ${mark} \xB7 ${detail}`)) yield event;
           const toolId = String(payload.id ?? payload.toolCallId ?? payload.tool_call_id ?? `tool:${nextIndex}`);
           const toolName = payload.name ?? payload.tool ?? payload.function?.name ?? "tool";
           const toolParams = payload.args ?? payload.input ?? payload.parameters ?? payload.function?.arguments;
-          const lineText = typeof payload.title === "string" && payload.title !== "" ? `\u25B8 ${payload.title}
-` : `${describeToolStep(toolName, toolParams)}
-`;
+          const lineText = describeAcpToolCall({
+            title: payload.title,
+            kind: payload.kind,
+            locations: payload.locations,
+            name: toolName,
+            args: toolParams
+          });
           for (const event of beginTool(toolId, lineText)) yield event;
           return;
         }
@@ -5136,7 +6259,7 @@ ${mark} \xB7 ${detail}`)) yield event;
         const useAcp = provider.acp === true && !resumeCliOnly;
         let acpProduced = false;
         if (useAcp) {
-          const acpArgv = typeof provider.acpArgs === "function" ? [...provider.extraArgs, ...provider.acpArgs({ permissionMode, model: options.model, effort: options.reasoningEffort })] : [...provider.extraArgs, "acp"];
+          const acpArgv = typeof provider.acpArgs === "function" ? [...provider.extraArgs, ...provider.acpArgs({ permissionMode, model: effectiveModel, effort: options.reasoningEffort })] : [...provider.extraArgs, "acp"];
           const reusedAcp = isDeltaAttempt && attemptPlan.resumeEntry?.transport === "acp" && attemptPlan.resumeEntry.acpSession?.isAlive() ? attemptPlan.resumeEntry.acpSession : null;
           activeAcpSession = reusedAcp ?? createAcpSession({
             binPath: resolvedBinPath,
@@ -5154,7 +6277,7 @@ ${mark} \xB7 ${detail}`)) yield event;
           usedTransport = "acp";
           for await (const event of activeAcpSession.runTurn({
             prompt,
-            model: options.model,
+            model: effectiveModel,
             timeoutMs,
             signal: options.signal,
             permissionMode,
@@ -5248,7 +6371,7 @@ ${stderrText.slice(-1500)}`}`,
           const persistSession = allowNative && resumeSessionId === void 0;
           const argv = [
             ...provider.extraArgs,
-            ...provider.args(options.model, prompt, {
+            ...provider.args(effectiveModel, prompt, {
               effort: options.reasoningEffort,
               serviceTier,
               printTimeout,
@@ -5354,7 +6477,7 @@ ${stderr.slice(-1500)}`}`,
           plan = sessionStore.planTurn({
             dshSessionId,
             provider,
-            model: options.model,
+            model: effectiveModel,
             wslDistro,
             cwd,
             permissionMode,
@@ -5407,7 +6530,7 @@ ${stderr.slice(-1500)}`}`,
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
-            model: options.model,
+            model: effectiveModel,
             wslDistro,
             cwd,
             permissionMode,
@@ -5503,7 +6626,7 @@ ${stderr.slice(-1500)}`}`,
     if (wslAdapterHandle === null) {
       if (routes.length === 0) return;
       try {
-        wslAdapterHandle = ctx2.llm.registerAdapter(routes, adapter);
+        wslAdapterHandle = ctx.llm.registerAdapter(routes, adapter);
       } catch {
         wslAdapterHandle = null;
       }
@@ -5519,15 +6642,15 @@ ${stderr.slice(-1500)}`}`,
       wslAdapterHandle = null;
       if (routes.length > 0) {
         try {
-          wslAdapterHandle = ctx2.llm.registerAdapter(routes, adapter);
+          wslAdapterHandle = ctx.llm.registerAdapter(routes, adapter);
         } catch {
           wslAdapterHandle = null;
         }
       }
     }
   }
-  ctx2.effect(() => {
-    const disposeLocal = ctx2.llm.registerAdapter(providers.map((provider) => provider.route), adapter);
+  ctx.effect(() => {
+    const disposeLocal = ctx.llm.registerAdapter(providers.map((provider) => provider.route), adapter);
     registerWslRoutes();
     return () => {
       if (wslAdapterHandle !== null) {
@@ -5555,9 +6678,21 @@ import { spawn as spawn4 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname2, join as join11 } from "node:path";
-function createWslEnvService(rt) {
+import { dirname as dirname3, join as join11 } from "node:path";
+function buildLinuxLoginShellCommand(binPath, loginArgs) {
+  const binDir = posixDirname(binPath);
+  const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(" ");
+  return [
+    "cd 2>/dev/null || true",
+    "unset CI",
+    `PATH=${shSingleQuote(binDir)}:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.pnpm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.grok/bin:$HOME/.gemini/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/bin:$PATH`,
+    "export PATH",
+    `exec ${cmdParts}`
+  ].join("; ");
+}
+function createWslEnvService(rt, deps = {}) {
   const {
+    ctx,
     providers,
     byRoute,
     state,
@@ -5567,11 +6702,16 @@ function createWslEnvService(rt) {
     wslProbeCache,
     services,
     forgetModels,
+    setCachedModels,
+    clearCachedModels,
     wslRouteFor,
     isWslConnected,
     resolveRoute
   } = rt;
   function runWslCapture(args, timeoutMs2 = 15e3, stdinText) {
+    if (typeof deps.runWslCapture === "function") {
+      return deps.runWslCapture(args, timeoutMs2, stdinText);
+    }
     const cleanArgs = args.map((arg) => typeof arg === "string" ? arg.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : arg);
     return new Promise((resolveWait) => {
       const outChunks = [];
@@ -5756,15 +6896,27 @@ function createWslEnvService(rt) {
         }
       }
     }
-    const resultMap = {};
+    const prevEntry = wslProbeCache.get(distro);
+    const resultMap = { ...prevEntry?.providers ?? {} };
+    const entry = { probedAt: prevEntry?.probedAt ?? 0, home: wslHome, providers: resultMap, partial: true };
+    wslProbeCache.set(distro, entry);
+    const emitWslRoute = (route) => {
+      try {
+        ctx.emit("llm/models-updated", route);
+      } catch {
+      }
+    };
     await Promise.all(providers.map(async (provider) => {
       const base = foundById.get(provider.id) ?? { binPath: null, credentialPath: null };
+      const prevInfo = prevEntry?.providers?.[provider.id] ?? null;
+      const route = wslRouteFor(distro, provider.id);
       let binPath = base.binPath;
       let version = null;
       let broken = false;
       let discovered = [];
       let signedIn = null;
       let quota = [];
+      let publishedEarly = false;
       if (binPath !== null) {
         const verRun = await runWslCapture(["-d", distro, "--", binPath, "--version"], 8e3);
         const verCombined = cleanOutput(`${verRun.out}
@@ -5774,17 +6926,37 @@ ${verRun.err}`);
           binPath = null;
         } else {
           version = parseVersionLine(verRun.out || verRun.err);
-          let discoverRun = null;
-          if (provider.discoverArgs !== void 0) {
-            discoverRun = await runWslCapture(["-d", distro, "--", binPath, ...provider.discoverArgs], 15e3);
-            if (discoverRun.ok) discovered = parseModelList(discoverRun.out);
+          const discoverPromise = provider.discoverArgs !== void 0 ? runWslCapture(["-d", distro, "--", binPath, ...provider.discoverArgs], 15e3) : Promise.resolve(null);
+          const probePromise = provider.probeArgs !== void 0 ? runWslCapture(["-d", distro, "--", binPath, ...provider.probeArgs], 2e4) : Promise.resolve(null);
+          const discoverRun = await discoverPromise;
+          if (discoverRun !== null && discoverRun.ok) {
+            discovered = parseModelList(discoverRun.out);
           }
           if (discovered.length === 0 && provider.id === "codex" && wslCodexModels.length > 0) {
             discovered = wslCodexModels;
           }
-          let probeRun = null;
-          if (provider.probeArgs !== void 0) {
-            probeRun = await runWslCapture(["-d", distro, "--", binPath, ...provider.probeArgs], 2e4);
+          if (discovered.length > 0) {
+            setCachedModels(provider.id, distro, discovered);
+            const hasPendingProbe = provider.probeArgs !== void 0 || Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 || provider.quotaSource === "codex-app-server";
+            if (hasPendingProbe) {
+              resultMap[provider.id] = {
+                binPath,
+                credentialPath: base.credentialPath,
+                version,
+                broken: false,
+                discovered,
+                signedIn: prevInfo?.signedIn ?? null,
+                quota: Array.isArray(prevInfo?.quota) ? prevInfo.quota : [],
+                quotaUpdatedAt: typeof prevInfo?.quotaUpdatedAt === "number" ? prevInfo.quotaUpdatedAt : null,
+                configFastMode: provider.id === "codex" ? wslCodexConfigFastMode : null,
+                partial: true
+              };
+              emitWslRoute(route);
+              publishedEarly = true;
+            }
+          }
+          const probeRun = await probePromise;
+          if (probeRun !== null) {
             signedIn = parseSignInProbe(probeRun);
           } else if (discoverRun !== null) {
             const discoverText = cleanOutput(`${discoverRun.out}
@@ -5814,19 +6986,19 @@ ${discoverRun.err}`);
         quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
         configFastMode: provider.id === "codex" ? wslCodexConfigFastMode : null
       };
-      if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id));
-    }));
-    const entry = { probedAt: Date.now(), home: wslHome, providers: resultMap };
-    wslProbeCache.set(distro, entry);
-    for (const provider of providers) {
-      const info = resultMap[provider.id];
-      if ((info?.discovered?.length ?? 0) > 0 || isWslConnected(distro, provider.id)) {
-        try {
-          ctx.emit("llm/models-updated", wslRouteFor(distro, provider.id));
-        } catch {
+      if (binPath === null || broken || signedIn === false) {
+        clearCachedModels(provider.id, distro);
+        forgetModels(route);
+        emitWslRoute(route);
+      } else {
+        if (discovered.length > 0) setCachedModels(provider.id, distro, discovered);
+        if (!publishedEarly && (discovered.length > 0 || isWslConnected(distro, provider.id))) {
+          emitWslRoute(route);
         }
       }
-    }
+    }));
+    entry.probedAt = Date.now();
+    delete entry.partial;
     return entry;
   }
   async function refreshWslProvider(distro, provider) {
@@ -5945,6 +7117,11 @@ ${discoverRun.err}`);
     };
     existingEntry.providers = { ...existingEntry.providers ?? {}, [provider.id]: updated };
     existingEntry.probedAt = Date.now();
+    if (binPath === null || broken || signedIn === false) {
+      clearCachedModels(provider.id, distro);
+    } else if (discovered.length > 0) {
+      setCachedModels(provider.id, distro, discovered);
+    }
     if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id));
     if (discovered.length > 0 || signedIn === true || isWslConnected(distro, provider.id)) {
       try {
@@ -5975,16 +7152,10 @@ ${discoverRun.err}`);
     } catch {
     }
   }
-  function buildLinuxLoginShellCommand(binPath, loginArgs) {
-    const binDir = posixDirname(binPath);
-    const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(" ");
-    return [
-      "unset CI",
-      `export PATH=${shSingleQuote(binDir)}:"$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.pnpm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.grok/bin:$HOME/.gemini/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/bin:$PATH"`,
-      `exec ${cmdParts}`
-    ].join("; ");
-  }
   async function launchLoginTerminal({ provider, binPath, distro, displayCommand }) {
+    if (typeof deps.launchLoginTerminal === "function") {
+      return deps.launchLoginTerminal({ provider, binPath, distro, displayCommand });
+    }
     const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : [];
     const label = distro !== null ? `${provider.name} (WSL: ${distro})` : provider.name;
     const loginDir = join11(tmpdir2(), "dsh-cli-bridge", "login");
@@ -5997,7 +7168,7 @@ ${discoverRun.err}`);
       const invokeLines = distro !== null ? [
         `$env:WSL_UTF8 = '1'`,
         `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, loginArgs))}`,
-        `& wsl.exe -d ${psSingleQuote(distro)} -- sh -c $linuxCmd`
+        `& wsl.exe -d ${psSingleQuote(distro)} -e sh -c $linuxCmd`
       ] : [
         `$bin = ${psSingleQuote(binPath)}`,
         `$argsList = @(${psArgs})`,
@@ -6081,7 +7252,7 @@ ${discoverRun.err}`);
           "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
           `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in \xB7 ${label}`)}`,
           `$env:WSL_UTF8 = '1'`,
-          `& wsl.exe -d ${psSingleQuote(exactDistro)} -- sh -c ${psSingleQuote(linuxCmd)}`,
+          `& wsl.exe -d ${psSingleQuote(exactDistro)} -e sh -c ${psSingleQuote(linuxCmd)}`,
           'if ($LASTEXITCODE -ne 0) { Read-Host "Press Enter to close" | Out-Null }'
         ].join("; ");
         const encoded = Buffer.from(psInner, "utf16le").toString("base64");
@@ -6092,7 +7263,7 @@ ${discoverRun.err}`);
     }
     const scriptPath = join11(loginDir, `login-${stamp}.sh`);
     const shCmd = [shSingleQuote(binPath), ...loginArgs.map(shSingleQuote)].join(" ");
-    const binDir = dirname2(binPath);
+    const binDir = dirname3(binPath);
     const shScript = [
       "#!/usr/bin/env sh",
       `trap 'rm -f "$0"' EXIT`,
@@ -6164,6 +7335,7 @@ ${discoverRun.err}`);
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` };
     }
+    let result;
     inFlightActions.set(provider.id, "login");
     try {
       let detected = quickDetect(provider);
@@ -6173,34 +7345,31 @@ ${discoverRun.err}`);
       }
       const command = displayLoginCommand(provider, null);
       if (detected.binPath === null) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "login", status: "not-installed", command },
-          state: services.controller.fullStateSnapshot()
-        };
-      }
-      const launch = await launchLoginTerminal({
-        provider,
-        binPath: detected.binPath,
-        distro: null,
-        displayCommand: command
-      });
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        result = { action: "login", status: "not-installed", command };
+      } else {
+        const launch = await launchLoginTerminal({
+          provider,
+          binPath: detected.binPath,
+          distro: null,
+          displayCommand: command
+        });
+        result = {
           action: "login",
           status: launch.status,
           command,
           terminal: launch.terminal ?? null,
           error: launch.error ?? null
-        },
-        state: services.controller.fullStateSnapshot()
-      };
+        };
+      }
     } finally {
       inFlightActions.delete(provider.id);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   async function loginWslProvider(distro, route) {
     const target = resolveRoute(route);
@@ -6211,41 +7380,39 @@ ${discoverRun.err}`);
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` };
     }
+    let result;
     inFlightActions.set(lockKey, "login");
     try {
       let cached = wslProbeCache.get(distro);
       if (cached === void 0) cached = await probeWslDistro(distro);
       const info = cached?.providers?.[provider.id];
-      const command = displayLoginCommand(provider, distro);
+      const command = displayLoginCommand(provider, distro, info?.binPath ?? null);
       if (!info?.binPath || info.broken) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "login", status: "not-installed", command },
-          state: services.controller.fullStateSnapshot()
-        };
-      }
-      const launch = await launchLoginTerminal({
-        provider,
-        binPath: info.binPath,
-        distro,
-        displayCommand: command
-      });
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        result = { action: "login", status: "not-installed", command };
+      } else {
+        const launch = await launchLoginTerminal({
+          provider,
+          binPath: info.binPath,
+          distro,
+          displayCommand: command
+        });
+        result = {
           action: "login",
           status: launch.status,
           command,
           terminal: launch.terminal ?? null,
           error: launch.error ?? null
-        },
-        state: services.controller.fullStateSnapshot()
-      };
+        };
+      }
     } finally {
       inFlightActions.delete(lockKey);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   async function checkLoginProvider(route, distro) {
     const target = resolveRoute(route);
@@ -6284,45 +7451,39 @@ ${discoverRun.err}`);
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` };
     }
+    let result;
     inFlightActions.set(lockKey, "install");
     try {
       const cmd = provider.installUnix ?? provider.install;
       if (!cmd) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "install", status: "failed", error: `No Linux install command configured for ${provider.name}.` },
-          state: services.controller.fullStateSnapshot()
-        };
-      }
-      const run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
+        result = { action: "install", status: "failed", error: `No Linux install command configured for ${provider.name}.` };
+      } else {
+        const run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
 ${cmd}`);
-      const combined = cleanOutput(`${run.out}
+        const combined = cleanOutput(`${run.out}
 ${run.err}`);
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "install", status: "failed", error: conciseError(combined, `Failed to install ${provider.name} in ${distro}.`) },
-          state: services.controller.fullStateSnapshot()
-        };
+        if (!run.ok) {
+          result = { action: "install", status: "failed", error: conciseError(combined, `Failed to install ${provider.name} in ${distro}.`) };
+        } else {
+          const refreshed = await probeWslDistro(distro);
+          const info = refreshed?.providers?.[provider.id];
+          result = {
+            action: "install",
+            status: info?.binPath ? "installed" : "installed-restart-needed",
+            afterVersion: info?.version ?? null,
+            loginHint: displayLoginCommand(provider, distro, info?.binPath ?? null)
+          };
+        }
       }
-      const refreshed = await probeWslDistro(distro);
-      const info = refreshed?.providers?.[provider.id];
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
-          action: "install",
-          status: info?.binPath ? "installed" : "installed-restart-needed",
-          afterVersion: info?.version ?? null,
-          loginHint: displayLoginCommand(provider, distro)
-        },
-        state: services.controller.fullStateSnapshot()
-      };
     } finally {
       inFlightActions.delete(lockKey);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   async function updateWslProvider(distro, route) {
     const target = resolveRoute(route);
@@ -6333,62 +7494,53 @@ ${run.err}`);
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` };
     }
+    let result;
     inFlightActions.set(lockKey, "update");
     try {
       const before = (await probeWslDistro(distro))?.providers?.[provider.id];
       if (!before?.binPath) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null },
-          state: services.controller.fullStateSnapshot()
-        };
-      }
-      const updateCmd = provider.updateUnix ?? provider.installUnix ?? null;
-      let run;
-      let combined = "";
-      if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
-        run = await runWslCapture(["-d", distro, "--", before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS);
-        combined = cleanOutput(`${run.out}
+        result = { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null };
+      } else {
+        const updateCmd = provider.updateUnix ?? provider.installUnix ?? null;
+        let run = null;
+        let combined = "";
+        if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
+          run = await runWslCapture(["-d", distro, "--", before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS);
+          combined = cleanOutput(`${run.out}
 ${run.err}`);
-        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+          if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+            run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
+${updateCmd}`);
+            combined = cleanOutput(`${run.out}
+${run.err}`);
+          }
+        } else if (updateCmd !== null) {
           run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
 ${updateCmd}`);
           combined = cleanOutput(`${run.out}
 ${run.err}`);
+        } else {
+          result = { action: "update", status: "failed", beforeVersion: before.version, error: `No update command configured for ${provider.name}.` };
         }
-      } else if (updateCmd !== null) {
-        run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
-${updateCmd}`);
-        combined = cleanOutput(`${run.out}
-${run.err}`);
-      } else {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "update", status: "failed", beforeVersion: before.version, error: `No update command configured for ${provider.name}.` },
-          state: services.controller.fullStateSnapshot()
-        };
+        if (result === void 0 && run !== null) {
+          if (!run.ok) {
+            result = { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) };
+          } else {
+            const after = (await probeWslDistro(distro))?.providers?.[provider.id];
+            const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined });
+            result = { action: "update", status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null };
+          }
+        }
       }
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) },
-          state: services.controller.fullStateSnapshot()
-        };
-      }
-      const after = (await probeWslDistro(distro))?.providers?.[provider.id];
-      const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined });
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: { action: "update", status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null },
-        state: services.controller.fullStateSnapshot()
-      };
     } finally {
       inFlightActions.delete(lockKey);
     }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot()
+    };
   }
   return {
     runWslCapture,
@@ -6407,8 +7559,8 @@ ${run.err}`);
 
 // plugins/cli-bridge/src/host/index.js
 var inject = ["llm"];
-function apply(ctx2, config) {
-  const rt = createRuntimeContext(ctx2, config);
+function apply(ctx, config) {
+  const rt = createRuntimeContext(ctx, config);
   const stream = createStreamService(rt);
   const detection = createDetectionService(rt);
   const wslEnv = createWslEnvService(rt);
@@ -6420,18 +7572,15 @@ function apply(ctx2, config) {
   rt.services.skills = skills;
   rt.services.controller = controller;
   registerHttpRoute(rt);
-  ctx2.effect(() => {
+  ctx.effect(() => {
     void detection.refreshVersions().catch(() => {
     });
     if (process.platform === "win32") {
       void (async () => {
         const distros = await wslEnv.refreshWslDistros();
-        for (const item of distros) {
-          if (item.running || rt.state.wslConnected?.[item.name] !== void 0) {
-            await wslEnv.probeWslDistro(item.name).catch(() => {
-            });
-          }
-        }
+        const targets = distros.filter((item) => item.running || rt.state.wslConnected?.[item.name] !== void 0);
+        await Promise.all(targets.map((item) => wslEnv.probeWslDistro(item.name).catch(() => {
+        })));
         controller.announceModels();
         skills.invalidateSkillCatalog();
       })().catch(() => {
@@ -6457,7 +7606,11 @@ var __internals = {
   buildDeltaPrompt,
   createAcpSession,
   createAcpSessionPool,
-  createSessionContinuityStore
+  createSessionContinuityStore,
+  describeShellCommand,
+  describeToolStep,
+  describeAcpToolCall,
+  describeFileChanges
 };
 export {
   __internals,

@@ -94,7 +94,6 @@ export function registerHttpRoute(rt) {
               const { httpStatus, ...body } = targetDistro !== null
                 ? await services.wslEnv.installWslProvider(targetDistro, payload?.route)
                 : await services.detection.installProvider(payload?.route)
-              if (targetDistro === null && body.state) body.state = services.controller.fullStateSnapshot()
               jsonResponse(res, httpStatus, { ...body, nonce })
               return
             }
@@ -102,7 +101,6 @@ export function registerHttpRoute(rt) {
               const { httpStatus, ...body } = targetDistro !== null
                 ? await services.wslEnv.updateWslProvider(targetDistro, payload?.route)
                 : await services.detection.updateProvider(payload?.route)
-              if (targetDistro === null && body.state) body.state = services.controller.fullStateSnapshot()
               jsonResponse(res, httpStatus, { ...body, nonce })
               return
             }

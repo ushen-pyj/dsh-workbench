@@ -20,6 +20,7 @@ import { createRuntimeContext } from './runtime-context.js'
 import { createSessionContinuityStore } from './session-continuity.js'
 import { createSkillsService } from './skills.js'
 import { createStreamService } from './stream.js'
+import { describeAcpToolCall, describeFileChanges, describeShellCommand, describeToolStep } from './tool-summary.js'
 import { createWslEnvService } from './wsl-env.js'
 
 export const inject = ['llm']
@@ -48,11 +49,8 @@ export function apply(ctx, config) {
     if (process.platform === 'win32') {
       void (async () => {
         const distros = await wslEnv.refreshWslDistros()
-        for (const item of distros) {
-          if (item.running || rt.state.wslConnected?.[item.name] !== undefined) {
-            await wslEnv.probeWslDistro(item.name).catch(() => {})
-          }
-        }
+        const targets = distros.filter((item) => item.running || rt.state.wslConnected?.[item.name] !== undefined)
+        await Promise.all(targets.map((item) => wslEnv.probeWslDistro(item.name).catch(() => {})))
         controller.announceModels()
         skills.invalidateSkillCatalog()
       })().catch(() => {})
@@ -79,4 +77,8 @@ export const __internals = {
   createAcpSession,
   createAcpSessionPool,
   createSessionContinuityStore,
+  describeShellCommand,
+  describeToolStep,
+  describeAcpToolCall,
+  describeFileChanges,
 }

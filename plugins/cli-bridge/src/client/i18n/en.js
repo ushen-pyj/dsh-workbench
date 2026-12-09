@@ -70,6 +70,8 @@ export const EN = {
   models: 'Models',
   modelsExpand: 'Models',
   modelsCollapse: 'Hide',
+  expandDetails: 'Expand details',
+  collapseDetails: 'Collapse details',
   noModels: 'This CLI reports no models yet.',
   modelsNotConnected: 'Connect this CLI to use these models.',
   quotaUnlimited: 'Unused — no reset scheduled.',

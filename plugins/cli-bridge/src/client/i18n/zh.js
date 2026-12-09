@@ -68,6 +68,8 @@ export const ZH = {
   models: '模型',
   modelsExpand: '模型',
   modelsCollapse: '收起',
+  expandDetails: '展开详情',
+  collapseDetails: '收起详情',
   noModels: '这个 CLI 还没有回报任何模型。',
   modelsNotConnected: '连接这个 CLI 后即可使用这些模型。',
   quotaUnlimited: '额度未使用，暂无刷新时间。',

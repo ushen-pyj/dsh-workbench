@@ -136,7 +136,7 @@ test('cli-bridge host bundle exports contract and mounts cleanly', async () => {
   }
 
   const host = createStubHostCtx()
-  mod.apply(host.ctx, {})
+  mod.apply(host.ctx, { modelCacheFile: null })
   assert.ok(host.registeredAdapters.length >= 1, 'adapter should be registered')
   assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/cli-bridge'))
   assert.equal(host.registeredSkillProviders.length, 1)
@@ -152,7 +152,7 @@ test('cli-bridge local spawn env builds without undefined references', async () 
     logger: { warn: () => {}, info: () => {} },
     effect: (fn) => fn(),
   }
-  const rt = createRuntimeContext(ctx, {})
+  const rt = createRuntimeContext(ctx, { modelCacheFile: null })
   assert.ok(rt.providers.length > 0)
   for (const provider of rt.providers) {
     const env = rt.spawnEnv(provider)
@@ -169,7 +169,7 @@ test('wsl-bridge host bundle exports contract and mounts cleanly', async () => {
   assert.equal(typeof mod.toWslUncPath, 'function')
 
   const host = createStubHostCtx()
-  mod.apply(host.ctx, {})
+  mod.apply(host.ctx, { modelCacheFile: null })
   assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/wsl-bridge'))
   host.disposeAll()
 })

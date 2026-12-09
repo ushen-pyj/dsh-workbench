@@ -277,12 +277,28 @@ function buildSelectionForModel(group, model, preferredEffort) {
   }
 }
 
+const LEGACY_EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i
+
+function findModelWithLegacyEffortFallback(models, modelId, preferredEffort) {
+  if (!Array.isArray(models) || typeof modelId !== 'string' || modelId === '') return null
+  const exact = models.find((m) => m?.id === modelId)
+  if (exact !== undefined) return { model: exact, effort: preferredEffort }
+  const legacy = LEGACY_EFFORT_SUFFIX_RE.exec(modelId)
+  if (legacy !== null) {
+    const baseModel = models.find((m) => m?.id === legacy[1])
+    if (baseModel !== undefined) {
+      return { model: baseModel, effort: preferredEffort || legacy[2].toLowerCase() }
+    }
+  }
+  return null
+}
+
 function resolveRoutableSelection(candidate, groups, { allowProviderFallback = false } = {}) {
   if (candidate === null || candidate === undefined || !Array.isArray(groups)) return null
   const group = groups.find((g) => g?.id === candidate.provider)
   if (group === undefined || !Array.isArray(group.models) || group.models.length === 0) return null
-  const exact = group.models.find((m) => m?.id === candidate.model)
-  if (exact !== undefined) return buildSelectionForModel(group, exact, candidate.reasoningEffort)
+  const matched = findModelWithLegacyEffortFallback(group.models, candidate.model, candidate.reasoningEffort)
+  if (matched !== null) return buildSelectionForModel(group, matched.model, matched.effort)
   if (allowProviderFallback) return buildSelectionForModel(group, group.models[0], candidate.reasoningEffort)
   return null
 }
@@ -308,8 +324,12 @@ function pickFallbackSelectionForEnv(rawCurrent, matchingGroups, cwd, env) {
   if (currentVendor !== null) {
     const sameVendorGroup = matchingGroups.find((g) => vendorIdOfProvider(g?.id) === currentVendor && Array.isArray(g?.models) && g.models.length > 0)
     if (sameVendorGroup !== undefined) {
-      const sameModel = sameVendorGroup.models.find((m) => m?.id === rawCurrent?.model)
-      return buildSelectionForModel(sameVendorGroup, sameModel ?? sameVendorGroup.models[0], rawCurrent?.reasoningEffort)
+      const matched = findModelWithLegacyEffortFallback(sameVendorGroup.models, rawCurrent?.model, rawCurrent?.reasoningEffort)
+      return buildSelectionForModel(
+        sameVendorGroup,
+        matched?.model ?? sameVendorGroup.models[0],
+        matched?.effort ?? rawCurrent?.reasoningEffort,
+      )
     }
   }
   // Otherwise prefer the first available CLI group in this environment, then any group.

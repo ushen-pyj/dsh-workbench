@@ -225,7 +225,8 @@ The plugin row in `cordis.patch.yml` accepts (all optional):
         images: true           # advertise text + image input
         promptOnStdin: true    # write the prompt to stdin instead of argv
         printTimeout: true     # pass --print-timeout just under timeoutMs
-        reasoningEfforts: []   # effort ids; empty for agy (its model ids name the effort)
+        collapseEffortVariants: true # group effort-suffixed models into Model + Effort
+        reasoningEfforts: []   # fallback effort ids when not grouped per model
         quotaArgs: ['usage']   # command that prints the account quota
         models:                # replaces the advertised model list
           - { id: gemini-4-neon-high, name: Gemini 4 Neon (High) }

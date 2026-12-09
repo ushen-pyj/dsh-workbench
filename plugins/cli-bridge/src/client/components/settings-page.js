@@ -16,8 +16,8 @@ export function StatusDot({ status, t }) {
   })
 }
 
-export function ModelPicker({ provider, models, t }) {
-  const [open, setOpen] = React.useState(false)
+export function ModelPicker({ provider, models, t, defaultOpen = false }) {
+  const [open, setOpen] = React.useState(defaultOpen)
   const panelId = `clib-models-${provider.id}`
   const count = models.length
   const probed = provider.probed !== false
@@ -308,6 +308,7 @@ export function ExtensionsBlock({ provider, t }) {
 
 export function ProviderCard({ provider, connected, pendingAction, busy, notice, checkingLogin, watchingLogin, t, now, onToggle, onInstall, onUpdate, onLogin, onCheckLogin, onDismissNotice }) {
   const [copied, setCopied] = React.useState(false)
+  const [expanded, setExpanded] = React.useState(false)
   const fastState = useFastModeStore()
   const models = provider.availableModels ?? provider.models ?? []
   const missing = provider.status === 'missing'
@@ -321,6 +322,19 @@ export function ProviderCard({ provider, connected, pendingAction, busy, notice,
   const formattedNotice = describeNotice(notice, provider, t)
   const supportsFast = provider.supportsFastMode === true
   const fastEnabled = fastState.byRoute[provider.route]?.enabled ?? (provider.fastMode === true)
+  const hasQuota = Array.isArray(provider.quota) && provider.quota.length > 0
+  const hasDetails = !missing || hasQuota
+  const detailsId = `clib-details-${provider.route ?? provider.id}`
+  const toggleExpanded = () => {
+    if (!hasDetails) return
+    setExpanded((current) => !current)
+  }
+  const onHeaderClick = (event) => {
+    if (!hasDetails) return
+    if (event.target?.closest?.('button, input, a, label')) return
+    if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+    toggleExpanded()
+  }
   const handleCopy = async (cmd) => {
     const ok = await copyToClipboard(cmd)
     if (!ok) return
@@ -331,92 +345,124 @@ export function ProviderCard({ provider, connected, pendingAction, busy, notice,
     className: 'clib-card',
     'data-status': provider.status,
     'data-connected': connected ? 'true' : 'false',
+    'data-expanded': hasDetails && expanded ? 'true' : 'false',
   }, [
-    h('div', { className: 'clib-card-top', key: 'top' }, [
-      h('div', { className: 'clib-id', key: 'id' }, [
-        h(StatusDot, { status: provider.status, t, key: 'dot' }),
-        h('div', { key: 'text' }, [
-          h('div', { className: 'clib-name', key: 'n' }, provider.name),
-          h('div', { className: 'clib-vendor-row', key: 'vr' }, [
-            h('span', { className: 'clib-vendor', key: 'v' }, provider.vendor),
-            !missing && typeof provider.version === 'string' && provider.version !== ''
-              ? h('span', { className: 'clib-version', key: 'ver', title: provider.binPath || undefined }, provider.version)
+    h('div', {
+      className: 'clib-card-head',
+      key: 'head',
+      'data-expandable': hasDetails ? 'true' : 'false',
+      onClick: onHeaderClick,
+    }, [
+      h('div', { className: 'clib-card-top', key: 'top' }, [
+        h('div', { className: 'clib-id', key: 'id' }, [
+          h(StatusDot, { status: provider.status, t, key: 'dot' }),
+          h('div', { key: 'text' }, [
+            h('div', { className: 'clib-name', key: 'n' }, provider.name),
+            h('div', { className: 'clib-vendor-row', key: 'vr' }, [
+              h('span', { className: 'clib-vendor', key: 'v' }, provider.vendor),
+              !missing && typeof provider.version === 'string' && provider.version !== ''
+                ? h('span', { className: 'clib-version', key: 'ver' }, provider.version)
+                : null,
+            ]),
+            !missing
+              ? h('div', { className: 'clib-caps', key: 'caps' }, [
+                provider.images ? h('span', { className: 'clib-cap', key: 'img' }, t('capImages')) : null,
+                supportsFast ? h('span', { className: 'clib-cap', key: 'fast', 'data-accent': fastEnabled ? 'true' : 'false' }, t('capFastMode')) : null,
+                provider.acp ? h('span', { className: 'clib-cap', key: 'acp' }, t('capAcp')) : null,
+                provider.streamJson ? h('span', { className: 'clib-cap', key: 'stream' }, t('capStream')) : null,
+                hasQuota
+                  ? h('span', { className: 'clib-cap', key: 'quota' }, t('capQuota'))
+                  : null,
+                provider.permissionAware
+                  ? h('span', { className: 'clib-cap', key: 'perm', 'data-accent': 'true' }, t('capPermission'))
+                  : null,
+              ])
               : null,
           ]),
-          !missing && typeof provider.binPath === 'string' && provider.binPath !== ''
-            ? h('div', { className: 'clib-detail', key: 'bin', title: provider.binPath }, provider.binPath)
+        ]),
+        h('div', { className: 'clib-side', key: 'side' }, [
+          h('span', { className: 'clib-pill', 'data-on': connected ? 'true' : 'false', key: 'pill' }, pillText),
+          needsLogin
+            ? h('span', {
+              className: 'clib-pill',
+              'data-tone': 'warn',
+              key: 'signin',
+              title: provider.loginHint || undefined,
+            }, t('signedOut'))
             : null,
-          !missing
-            ? h('div', { className: 'clib-caps', key: 'caps' }, [
-              provider.images ? h('span', { className: 'clib-cap', key: 'img' }, t('capImages')) : null,
-              supportsFast ? h('span', { className: 'clib-cap', key: 'fast', 'data-accent': fastEnabled ? 'true' : 'false' }, t('capFastMode')) : null,
-              provider.acp ? h('span', { className: 'clib-cap', key: 'acp' }, t('capAcp')) : null,
-              provider.streamJson ? h('span', { className: 'clib-cap', key: 'stream' }, t('capStream')) : null,
-              Array.isArray(provider.quota) && provider.quota.length > 0
-                ? h('span', { className: 'clib-cap', key: 'quota' }, t('capQuota'))
-                : null,
-              provider.permissionAware
-                ? h('span', { className: 'clib-cap', key: 'perm', 'data-accent': 'true' }, t('capPermission'))
-                : null,
-            ])
+          needsLogin
+            ? h('button', {
+              key: 'login',
+              type: 'button',
+              className: 'clib-btn',
+              'data-primary': 'true',
+              disabled,
+              title: provider.loginHint || undefined,
+              onClick: () => onLogin(provider.route),
+            }, activeAction === 'login' ? t('loggingIn') : t('login'))
+            : null,
+          missing
+            ? h('button', {
+              key: 'install',
+              type: 'button',
+              className: 'clib-btn',
+              'data-primary': connected ? 'false' : 'true',
+              disabled,
+              onClick: () => onInstall(provider.route),
+            }, activeAction === 'install' ? t('installing') : t('install'))
+            : h('button', {
+              key: 'update',
+              type: 'button',
+              className: 'clib-btn',
+              'data-primary': 'false',
+              disabled,
+              onClick: () => onUpdate(provider.route),
+            }, activeAction === 'update' ? t('updating') : t('update')),
+          showToggle
+            ? h('button', {
+              key: 'toggle',
+              type: 'button',
+              className: 'clib-btn',
+              'data-primary': connected || needsLogin ? 'false' : 'true',
+              disabled,
+              onClick: () => onToggle(provider.route, !connected),
+            }, activeAction === 'connect'
+              ? t('connecting')
+              : activeAction === 'disconnect'
+                ? t('disconnecting')
+                : connected
+                  ? t('disconnect')
+                  : t('connect'))
             : null,
         ]),
       ]),
-      h('div', { className: 'clib-side', key: 'side' }, [
-        h('span', { className: 'clib-pill', 'data-on': connected ? 'true' : 'false', key: 'pill' }, pillText),
-        needsLogin
-          ? h('span', {
-            className: 'clib-pill',
-            'data-tone': 'warn',
-            key: 'signin',
-            title: provider.loginHint || undefined,
-          }, t('signedOut'))
-          : null,
-        needsLogin
-          ? h('button', {
-            key: 'login',
-            type: 'button',
-            className: 'clib-btn',
-            'data-primary': 'true',
-            disabled,
-            title: provider.loginHint || undefined,
-            onClick: () => onLogin(provider.route),
-          }, activeAction === 'login' ? t('loggingIn') : t('login'))
-          : null,
-        missing
-          ? h('button', {
-            key: 'install',
-            type: 'button',
-            className: 'clib-btn',
-            'data-primary': connected ? 'false' : 'true',
-            disabled,
-            onClick: () => onInstall(provider.route),
-          }, activeAction === 'install' ? t('installing') : t('install'))
-          : h('button', {
-            key: 'update',
-            type: 'button',
-            className: 'clib-btn',
-            'data-primary': 'false',
-            disabled,
-            onClick: () => onUpdate(provider.route),
-          }, activeAction === 'update' ? t('updating') : t('update')),
-        showToggle
-          ? h('button', {
-            key: 'toggle',
-            type: 'button',
-            className: 'clib-btn',
-            'data-primary': connected || needsLogin ? 'false' : 'true',
-            disabled,
-            onClick: () => onToggle(provider.route, !connected),
-          }, activeAction === 'connect'
-            ? t('connecting')
-            : activeAction === 'disconnect'
-              ? t('disconnecting')
-              : connected
-                ? t('disconnect')
-                : t('connect'))
-          : null,
-      ]),
+      hasDetails
+        ? h('button', {
+          key: 'expand',
+          type: 'button',
+          className: 'clib-expand-btn',
+          'aria-expanded': expanded ? 'true' : 'false',
+          'aria-controls': detailsId,
+          'aria-label': expanded ? t('collapseDetails') : t('expandDetails'),
+          title: expanded ? t('collapseDetails') : t('expandDetails'),
+          onClick: (event) => {
+            event.stopPropagation()
+            toggleExpanded()
+          },
+        }, h('svg', {
+          className: 'clib-expand-caret',
+          viewBox: '0 0 12 12',
+          'aria-hidden': true,
+          style: { transform: expanded ? 'rotate(180deg)' : 'none' },
+        }, h('path', {
+          d: 'M2.5 4.5L6 8l3.5-3.5',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })))
+        : null,
     ]),
     formattedNotice !== null
       ? h('div', {
@@ -464,14 +510,18 @@ export function ProviderCard({ provider, connected, pendingAction, busy, notice,
         }, '×'),
       ])
       : null,
-    missing
-      ? null
-      : h(ModelPicker, { key: 'picker', provider, models, t }),
-    provider.extensions === true && !missing
-      ? h(ExtensionsBlock, { key: 'ext', provider, t })
-      : null,
-    Array.isArray(provider.quota) && provider.quota.length > 0
-      ? h(QuotaBlock, { key: 'quota', quota: provider.quota, t, now })
+    hasDetails && expanded
+      ? h('div', { className: 'clib-card-body', id: detailsId, key: 'body' }, [
+        missing
+          ? null
+          : h(ModelPicker, { key: 'picker', provider, models, t, defaultOpen: true }),
+        provider.extensions === true && !missing
+          ? h(ExtensionsBlock, { key: 'ext', provider, t })
+          : null,
+        hasQuota
+          ? h(QuotaBlock, { key: 'quota', quota: provider.quota, t, now })
+          : null,
+      ])
       : null,
   ])
 }

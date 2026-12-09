@@ -10,6 +10,9 @@ export const ROUTE_PREFIX = 'dsh-workbench-'
 /** Durable state (which CLIs the user connected) survives a plugin reload and a restart. */
 export const STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-workbench', 'cli-bridge.json')
 
+/** Persisted last-discovered model lists (local & WSL) so startup serves models immediately before background refresh completes. */
+export const MODELS_CACHE_FILE = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-workbench', 'cli-bridge-models-cache.json')
+
 /** HTTP surface used by the Client half. An exact route wins over `/api` and the SPA fallback. */
 export const ROUTE_PATH = '/plugin/dsh-workbench/cli-bridge'
 

@@ -52,7 +52,7 @@ export function createStateController(rt) {
         blurbEn: provider.blurbEn,
         install: provider.installUnix ?? provider.install,
         busyAction: inFlightActions.get(`wsl:${distro}:${provider.id}`) ?? null,
-        loginHint: displayLoginCommand(provider, distro),
+        loginHint: displayLoginCommand(provider, distro, binPath),
         probeCommand: provider.probeArgs === undefined ? null : `${provider.bin[0]} ${provider.probeArgs.join(' ')}`,
         docs: provider.docs,
         binPath,
@@ -73,7 +73,7 @@ export function createStateController(rt) {
         acp: provider.acp === true,
         permissionAware: provider.permissionAware === true,
         extensions: provider.extensions === true,
-        probed: info !== null,
+        probed: info !== null && info.partial !== true,
         status,
       }
     })
@@ -124,7 +124,7 @@ export function createStateController(rt) {
         acp: provider.acp === true,
         permissionAware: provider.permissionAware === true,
         extensions: provider.extensions === true,
-        probed: cached !== undefined,
+        probed: cached !== undefined && cached.partial !== true,
         status,
       }
     })
@@ -143,7 +143,7 @@ export function createStateController(rt) {
       providers: snapshot(),
       wslDistros: rt.getCachedWslDistros().map((d) => ({
         ...d,
-        probed: wslProbeCache.has(d.name),
+        probed: wslProbeCache.has(d.name) && wslProbeCache.get(d.name)?.partial !== true,
       })),
       wslProviders,
     }

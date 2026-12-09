@@ -31,8 +31,9 @@ import {
 } from './process.js'
 import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
 
-export function createDetectionService(rt) {
+export function createDetectionService(rt, deps = {}) {
   const {
+    ctx,
     providers,
     byRoute,
     state,
@@ -42,6 +43,8 @@ export function createDetectionService(rt) {
     wslProbeCache,
     services,
     forgetModels,
+    setCachedModels,
+    clearCachedModels,
     isConnected,
     spawnEnv,
     wslRouteFor,
@@ -49,6 +52,9 @@ export function createDetectionService(rt) {
   } = rt
 
   function runCapture(binPath, argv, timeout, provider) {
+    if (typeof deps.runCapture === 'function') {
+      return deps.runCapture(binPath, argv, timeout, provider)
+    }
     return new Promise((resolveWait) => {
       let out = ''
       let err = ''
@@ -277,32 +283,76 @@ export function createDetectionService(rt) {
     })
   }
 
+  function emitModelsUpdated(route) {
+    try {
+      ctx.emit('llm/models-updated', route)
+    } catch {
+      /* an older Host without the event still refreshes on reload */
+    }
+  }
+
   /** Probe one provider's version, sign-in state, models, and quota. */
   async function refreshProvider(provider) {
     const detected = quickDetect(provider)
+    const prev = probeCache.get(provider.id)
     let version = null
     let broken = false
     let discovered = []
     let signedIn = null
     let quota = []
+    let publishedEarly = false
+    const configFastMode = provider.id === 'codex'
+      ? readCodexConfigFastMode(join(homedir(), '.codex', 'config.toml'))
+      : null
+
     if (detected.binPath !== null) {
       const verProbe = await probeVersion(detected.binPath, provider)
       version = verProbe.version
       broken = verProbe.broken
       if (!broken) {
-        let discoverRun = null
-        if (provider.discoverArgs !== undefined) {
-          discoverRun = await runCapture(detected.binPath, provider.discoverArgs, 15_000, provider)
-          if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
+        // Run model discovery and sign-in/usage probe concurrently so slow quota RPCs
+        // (e.g. `agy usage`) do not block model list publication.
+        const discoverPromise = provider.discoverArgs !== undefined
+          ? runCapture(detected.binPath, provider.discoverArgs, 15_000, provider)
+          : Promise.resolve(null)
+        const probePromise = provider.probeArgs !== undefined
+          ? runCapture(detected.binPath, provider.probeArgs, 20_000, provider)
+          : Promise.resolve(null)
+
+        const discoverRun = await discoverPromise
+        if (discoverRun !== null && discoverRun.ok) {
+          discovered = parseModelList(discoverRun.out)
         }
         if (discovered.length === 0 && typeof provider.modelsCachePath === 'string' && provider.modelsCachePath !== '') {
           const cacheFile = join(homedir(), provider.modelsCachePath)
           const rawCache = readJson(cacheFile)
           if (rawCache !== undefined) discovered = parseCodexModelsCache(rawCache)
         }
-        let probeRun = null
-        if (provider.probeArgs !== undefined) {
-          probeRun = await runCapture(detected.binPath, provider.probeArgs, 20_000, provider)
+
+        if (discovered.length > 0) {
+          setCachedModels(provider.id, null, discovered)
+          const hasPendingProbe = provider.probeArgs !== undefined
+            || (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0)
+            || provider.quotaSource === 'codex-app-server'
+          if (hasPendingProbe) {
+            probeCache.set(provider.id, {
+              discovered,
+              version,
+              broken: false,
+              missing: false,
+              signedIn: prev?.signedIn ?? null,
+              quota: Array.isArray(prev?.quota) ? prev.quota : [],
+              quotaUpdatedAt: typeof prev?.quotaUpdatedAt === 'number' ? prev.quotaUpdatedAt : null,
+              configFastMode,
+              partial: true,
+            })
+            emitModelsUpdated(provider.route)
+            publishedEarly = true
+          }
+        }
+
+        const probeRun = await probePromise
+        if (probeRun !== null) {
           signedIn = parseSignInProbe(probeRun)
         } else if (discoverRun !== null) {
           const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
@@ -322,25 +372,30 @@ export function createDetectionService(rt) {
         }
       }
     }
-    const configFastMode = provider.id === 'codex'
-      ? readCodexConfigFastMode(join(homedir(), '.codex', 'config.toml'))
-      : null
+
+    const missing = detected.binPath === null
+    if (missing || broken || signedIn === false) {
+      clearCachedModels(provider.id, null)
+      forgetModels(provider.route)
+    } else if (discovered.length > 0) {
+      setCachedModels(provider.id, null, discovered)
+    }
+
     probeCache.set(provider.id, {
       discovered,
       version,
       broken,
+      missing,
       signedIn,
       quota,
       quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
       configFastMode,
     })
-    if (signedIn === false) forgetModels(provider.route)
-    if (discovered.length > 0 || isConnected(provider.route)) {
-      try {
-        ctx.emit('llm/models-updated', provider.route)
-      } catch {
-        /* an older Host without the event still refreshes on reload */
-      }
+
+    if (missing || broken || signedIn === false) {
+      emitModelsUpdated(provider.route)
+    } else if (!publishedEarly && (discovered.length > 0 || isConnected(provider.route))) {
+      emitModelsUpdated(provider.route)
     }
     return { provider, detected, version, broken, discovered, signedIn, quota }
   }
@@ -425,10 +480,12 @@ export function createDetectionService(rt) {
               discovered: [],
               version: null,
               broken: false,
+              missing: false,
               signedIn: detected.credentialPath !== null ? true : null,
               quota: nextQuota,
               quotaUpdatedAt: Date.now(),
               configFastMode: null,
+              partial: true,
             })
           }
         }
@@ -477,62 +534,52 @@ export function createDetectionService(rt) {
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
     }
+    let result
     inFlightActions.set(provider.id, 'install')
     try {
       const existing = quickDetect(provider)
       if (existing.binPath !== null) {
         const refreshed = await refreshProvider(provider)
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: 'install',
-            status: 'already-installed',
-            afterVersion: refreshed.version,
-            loginHint: provider.loginHint ?? null,
-          },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
-      const installCmd = installCommandFor(provider)
-      if (installCmd === null || installCmd.trim() === '') {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'install', status: 'failed', error: `No install command is configured for ${provider.name}.` },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
-      const run = await runShellCommand(installCmd, INSTALL_TIMEOUT_MS, provider)
-      const combined = cleanOutput(`${run.out}\n${run.err}`)
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: 'install',
-            status: 'failed',
-            error: conciseError(combined, `Failed to install ${provider.name}.`),
-          },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
-      await refreshSystemPath()
-      const refreshed = await refreshProvider(provider)
-      const status = refreshed.detected.binPath !== null ? 'installed' : 'installed-restart-needed'
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        result = {
           action: 'install',
-          status,
+          status: 'already-installed',
           afterVersion: refreshed.version,
           loginHint: provider.loginHint ?? null,
-        },
-        state: { providers: services.controller.snapshot() },
+        }
+      } else {
+        const installCmd = installCommandFor(provider)
+        if (installCmd === null || installCmd.trim() === '') {
+          result = { action: 'install', status: 'failed', error: `No install command is configured for ${provider.name}.` }
+        } else {
+          const run = await runShellCommand(installCmd, INSTALL_TIMEOUT_MS, provider)
+          const combined = cleanOutput(`${run.out}\n${run.err}`)
+          if (!run.ok) {
+            result = {
+              action: 'install',
+              status: 'failed',
+              error: conciseError(combined, `Failed to install ${provider.name}.`),
+            }
+          } else {
+            await refreshSystemPath()
+            const refreshed = await refreshProvider(provider)
+            const status = refreshed.detected.binPath !== null ? 'installed' : 'installed-restart-needed'
+            result = {
+              action: 'install',
+              status,
+              afterVersion: refreshed.version,
+              loginHint: provider.loginHint ?? null,
+            }
+          }
+        }
       }
     } finally {
       inFlightActions.delete(provider.id)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 
@@ -543,145 +590,124 @@ export function createDetectionService(rt) {
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
     }
+    let result = null
     inFlightActions.set(provider.id, 'update')
     try {
       await refreshSystemPath()
       const detected = quickDetect(provider)
       if (detected.binPath === null) {
         await refreshProvider(provider)
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
+        result = { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null }
+      } else {
+        const beforeVersion = (await probeVersion(detected.binPath, provider)).version
+        const beforeSemver = extractSemver(beforeVersion)
+        const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0
+        const updateCmd = updateCommandFor(provider)
 
-      const beforeVersion = (await probeVersion(detected.binPath, provider)).version
-      const beforeSemver = extractSemver(beforeVersion)
-      const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0
-      const updateCmd = updateCommandFor(provider)
-
-      // Path 1: npm-managed package (e.g. Codex CLI) — check registry first so already-latest returns fast.
-      if (!provider.customUpdate && provider.npmPackage !== undefined && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
-        const npmBin = whichSync(['npm'], pathDirs())
-        if (npmBin !== undefined) {
-          let latestVersion = null
-          const viewRun = await runCapture(npmBin, ['view', provider.npmPackage, 'version'], 15_000, provider)
-          if (viewRun.ok) {
-            latestVersion = parseVersionLine(viewRun.out)
-            const latestSemver = extractSemver(latestVersion)
-            if (beforeSemver !== null && latestSemver !== null) {
-              const cmp = compareSemver(beforeSemver, latestSemver)
-              if (cmp !== null && cmp >= 0) {
-                const refreshed = await refreshProvider(provider)
-                return {
-                  httpStatus: 200,
-                  ok: true,
-                  result: {
+        // Path 1: npm-managed package (e.g. Codex CLI) — check registry first so already-latest returns fast.
+        if (!provider.customUpdate && provider.npmPackage !== undefined && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
+          const npmBin = whichSync(['npm'], pathDirs())
+          if (npmBin !== undefined) {
+            let latestVersion = null
+            const viewRun = await runCapture(npmBin, ['view', provider.npmPackage, 'version'], 15_000, provider)
+            if (viewRun.ok) {
+              latestVersion = parseVersionLine(viewRun.out)
+              const latestSemver = extractSemver(latestVersion)
+              if (beforeSemver !== null && latestSemver !== null) {
+                const cmp = compareSemver(beforeSemver, latestSemver)
+                if (cmp !== null && cmp >= 0) {
+                  const refreshed = await refreshProvider(provider)
+                  result = {
                     action: 'update',
                     status: 'up-to-date',
                     beforeVersion,
                     afterVersion: refreshed.version ?? beforeVersion,
                     latestVersion: latestSemver,
-                  },
-                  state: { providers: services.controller.snapshot() },
+                  }
+                }
+              }
+            }
+            if (result === null) {
+              const upgradeRun = await runCapture(npmBin, ['install', '-g', `${provider.npmPackage}@latest`], INSTALL_TIMEOUT_MS, provider)
+              const combined = cleanOutput(`${upgradeRun.out}\n${upgradeRun.err}`)
+              if (!upgradeRun.ok) {
+                result = {
+                  action: 'update',
+                  status: 'failed',
+                  beforeVersion,
+                  error: conciseError(combined, `Failed to update ${provider.name}.`),
+                }
+              } else {
+                await refreshSystemPath()
+                const refreshed = await refreshProvider(provider)
+                const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+                result = {
+                  action: 'update',
+                  status,
+                  beforeVersion,
+                  afterVersion: refreshed.version,
+                  latestVersion,
                 }
               }
             }
           }
-          const upgradeRun = await runCapture(npmBin, ['install', '-g', `${provider.npmPackage}@latest`], INSTALL_TIMEOUT_MS, provider)
-          const combined = cleanOutput(`${upgradeRun.out}\n${upgradeRun.err}`)
-          if (!upgradeRun.ok) {
-            return {
-              httpStatus: 200,
-              ok: true,
-              result: {
+        }
+
+        // Path 2: built-in self-update subcommand (e.g. `agy update`, `codex update`, `grok update`),
+        // with fallback to the platform update/install command if the CLI lacks that subcommand.
+        if (result === null) {
+          let run = null
+          let combined = ''
+          if (!provider.customUpdate && hasUpdateArgs) {
+            run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
+            combined = cleanOutput(`${run.out}\n${run.err}`)
+            if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+              run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
+              combined = cleanOutput(`${run.out}\n${run.err}`)
+            }
+          } else if (updateCmd !== null) {
+            run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
+            combined = cleanOutput(`${run.out}\n${run.err}`)
+          } else {
+            result = {
+              action: 'update',
+              status: 'failed',
+              beforeVersion,
+              error: `No update command is configured for ${provider.name}.`,
+            }
+          }
+
+          if (result === null && run !== null) {
+            if (!run.ok) {
+              result = {
                 action: 'update',
                 status: 'failed',
                 beforeVersion,
                 error: conciseError(combined, `Failed to update ${provider.name}.`),
-              },
-              state: { providers: services.controller.snapshot() },
+              }
+            } else {
+              await refreshSystemPath()
+              const refreshed = await refreshProvider(provider)
+              const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+              result = {
+                action: 'update',
+                status,
+                beforeVersion,
+                afterVersion: refreshed.version,
+                latestVersion: null,
+              }
             }
           }
-          await refreshSystemPath()
-          const refreshed = await refreshProvider(provider)
-          const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
-          return {
-            httpStatus: 200,
-            ok: true,
-            result: {
-              action: 'update',
-              status,
-              beforeVersion,
-              afterVersion: refreshed.version,
-              latestVersion,
-            },
-            state: { providers: services.controller.snapshot() },
-          }
         }
-      }
-
-      // Path 2: built-in self-update subcommand (e.g. `agy update`, `codex update`, `grok update`),
-      // with fallback to the platform update/install command if the CLI lacks that subcommand.
-      let run
-      let combined = ''
-      if (!provider.customUpdate && hasUpdateArgs) {
-        run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
-        combined = cleanOutput(`${run.out}\n${run.err}`)
-        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
-          run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
-          combined = cleanOutput(`${run.out}\n${run.err}`)
-        }
-      } else if (updateCmd !== null) {
-        run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
-        combined = cleanOutput(`${run.out}\n${run.err}`)
-      } else {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: 'update',
-            status: 'failed',
-            beforeVersion,
-            error: `No update command is configured for ${provider.name}.`,
-          },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
-
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: {
-            action: 'update',
-            status: 'failed',
-            beforeVersion,
-            error: conciseError(combined, `Failed to update ${provider.name}.`),
-          },
-          state: { providers: services.controller.snapshot() },
-        }
-      }
-
-      await refreshSystemPath()
-      const refreshed = await refreshProvider(provider)
-      const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
-          action: 'update',
-          status,
-          beforeVersion,
-          afterVersion: refreshed.version,
-          latestVersion: null,
-        },
-        state: { providers: services.controller.snapshot() },
       }
     } finally {
       inFlightActions.delete(provider.id)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 

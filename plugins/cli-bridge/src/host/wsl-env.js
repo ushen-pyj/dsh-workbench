@@ -36,8 +36,30 @@ import {
 import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
 import { writeState } from './state.js'
 
-export function createWslEnvService(rt) {
+/**
+ * Build the POSIX `sh -c` command that launches a vendor CLI interactively
+ * inside WSL while preserving Windows interop PATH for OAuth browser opening.
+ *
+ * IMPORTANT: Keep this command free of double quotes (`"`). Windows PowerShell
+ * 5.1 strips/unbalances embedded `"` when passing arguments to native
+ * executables (`wsl.exe`), which truncates the `sh -c` script and causes the
+ * login terminal to exit 0 immediately without launching the CLI.
+ */
+export function buildLinuxLoginShellCommand(binPath, loginArgs) {
+  const binDir = posixDirname(binPath)
+  const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(' ')
+  return [
+    'cd 2>/dev/null || true',
+    'unset CI',
+    `PATH=${shSingleQuote(binDir)}:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.pnpm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.grok/bin:$HOME/.gemini/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/bin:$PATH`,
+    'export PATH',
+    `exec ${cmdParts}`,
+  ].join('; ')
+}
+
+export function createWslEnvService(rt, deps = {}) {
   const {
+    ctx,
     providers,
     byRoute,
     state,
@@ -47,12 +69,17 @@ export function createWslEnvService(rt) {
     wslProbeCache,
     services,
     forgetModels,
+    setCachedModels,
+    clearCachedModels,
     wslRouteFor,
     isWslConnected,
     resolveRoute,
   } = rt
 
   function runWslCapture(args, timeoutMs = 15_000, stdinText) {
+    if (typeof deps.runWslCapture === 'function') {
+      return deps.runWslCapture(args, timeoutMs, stdinText)
+    }
     const cleanArgs = args.map((arg) => (typeof arg === 'string' ? arg.replace(/\r\n/g, '\n').replace(/\r/g, '\n') : arg))
     return new Promise((resolveWait) => {
       const outChunks = []
@@ -246,15 +273,26 @@ export function createWslEnvService(rt) {
       }
     }
 
-    const resultMap = {}
+    const prevEntry = wslProbeCache.get(distro)
+    const resultMap = { ...(prevEntry?.providers ?? {}) }
+    const entry = { probedAt: prevEntry?.probedAt ?? 0, home: wslHome, providers: resultMap, partial: true }
+    wslProbeCache.set(distro, entry)
+
+    const emitWslRoute = (route) => {
+      try { ctx.emit('llm/models-updated', route) } catch { /* ignore */ }
+    }
+
     await Promise.all(providers.map(async (provider) => {
       const base = foundById.get(provider.id) ?? { binPath: null, credentialPath: null }
+      const prevInfo = prevEntry?.providers?.[provider.id] ?? null
+      const route = wslRouteFor(distro, provider.id)
       let binPath = base.binPath
       let version = null
       let broken = false
       let discovered = []
       let signedIn = null
       let quota = []
+      let publishedEarly = false
 
       if (binPath !== null) {
         const verRun = await runWslCapture(['-d', distro, '--', binPath, '--version'], 8000)
@@ -264,17 +302,46 @@ export function createWslEnvService(rt) {
           binPath = null
         } else {
           version = parseVersionLine(verRun.out || verRun.err)
-          let discoverRun = null
-          if (provider.discoverArgs !== undefined) {
-            discoverRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.discoverArgs], 15_000)
-            if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
+          const discoverPromise = provider.discoverArgs !== undefined
+            ? runWslCapture(['-d', distro, '--', binPath, ...provider.discoverArgs], 15_000)
+            : Promise.resolve(null)
+          const probePromise = provider.probeArgs !== undefined
+            ? runWslCapture(['-d', distro, '--', binPath, ...provider.probeArgs], 20_000)
+            : Promise.resolve(null)
+
+          const discoverRun = await discoverPromise
+          if (discoverRun !== null && discoverRun.ok) {
+            discovered = parseModelList(discoverRun.out)
           }
           if (discovered.length === 0 && provider.id === 'codex' && wslCodexModels.length > 0) {
             discovered = wslCodexModels
           }
-          let probeRun = null
-          if (provider.probeArgs !== undefined) {
-            probeRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.probeArgs], 20_000)
+
+          if (discovered.length > 0) {
+            setCachedModels(provider.id, distro, discovered)
+            const hasPendingProbe = provider.probeArgs !== undefined
+              || (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0)
+              || provider.quotaSource === 'codex-app-server'
+            if (hasPendingProbe) {
+              resultMap[provider.id] = {
+                binPath,
+                credentialPath: base.credentialPath,
+                version,
+                broken: false,
+                discovered,
+                signedIn: prevInfo?.signedIn ?? null,
+                quota: Array.isArray(prevInfo?.quota) ? prevInfo.quota : [],
+                quotaUpdatedAt: typeof prevInfo?.quotaUpdatedAt === 'number' ? prevInfo.quotaUpdatedAt : null,
+                configFastMode: provider.id === 'codex' ? wslCodexConfigFastMode : null,
+                partial: true,
+              }
+              emitWslRoute(route)
+              publishedEarly = true
+            }
+          }
+
+          const probeRun = await probePromise
+          if (probeRun !== null) {
             signedIn = parseSignInProbe(probeRun)
           } else if (discoverRun !== null) {
             const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
@@ -306,17 +373,20 @@ export function createWslEnvService(rt) {
         quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
         configFastMode: provider.id === 'codex' ? wslCodexConfigFastMode : null,
       }
-      if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id))
+      if (binPath === null || broken || signedIn === false) {
+        clearCachedModels(provider.id, distro)
+        forgetModels(route)
+        emitWslRoute(route)
+      } else {
+        if (discovered.length > 0) setCachedModels(provider.id, distro, discovered)
+        if (!publishedEarly && (discovered.length > 0 || isWslConnected(distro, provider.id))) {
+          emitWslRoute(route)
+        }
+      }
     }))
 
-    const entry = { probedAt: Date.now(), home: wslHome, providers: resultMap }
-    wslProbeCache.set(distro, entry)
-    for (const provider of providers) {
-      const info = resultMap[provider.id]
-      if ((info?.discovered?.length ?? 0) > 0 || isWslConnected(distro, provider.id)) {
-        try { ctx.emit('llm/models-updated', wslRouteFor(distro, provider.id)) } catch { /* ignore */ }
-      }
-    }
+    entry.probedAt = Date.now()
+    delete entry.partial
     return entry
   }
 
@@ -442,6 +512,11 @@ export function createWslEnvService(rt) {
     }
     existingEntry.providers = { ...(existingEntry.providers ?? {}), [provider.id]: updated }
     existingEntry.probedAt = Date.now()
+    if (binPath === null || broken || signedIn === false) {
+      clearCachedModels(provider.id, distro)
+    } else if (discovered.length > 0) {
+      setCachedModels(provider.id, distro, discovered)
+    }
     if (signedIn === false) forgetModels(wslRouteFor(distro, provider.id))
     if (discovered.length > 0 || signedIn === true || isWslConnected(distro, provider.id)) {
       try { ctx.emit('llm/models-updated', wslRouteFor(distro, provider.id)) } catch { /* ignore */ }
@@ -475,19 +550,11 @@ export function createWslEnvService(rt) {
     }
   }
 
-  /** Build the Linux sh command to launch a vendor CLI interactively while preserving Windows interop PATH for OAuth browser opening. */
-  function buildLinuxLoginShellCommand(binPath, loginArgs) {
-    const binDir = posixDirname(binPath)
-    const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(' ')
-    return [
-      'unset CI',
-      `export PATH=${shSingleQuote(binDir)}:"$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.pnpm-global/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.grok/bin:$HOME/.gemini/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/bin:$PATH"`,
-      `exec ${cmdParts}`,
-    ].join('; ')
-  }
-
   /** Launch a visible interactive terminal window to guide the user through CLI sign-in. */
   async function launchLoginTerminal({ provider, binPath, distro, displayCommand }) {
+    if (typeof deps.launchLoginTerminal === 'function') {
+      return deps.launchLoginTerminal({ provider, binPath, distro, displayCommand })
+    }
     const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : []
     const label = distro !== null ? `${provider.name} (WSL: ${distro})` : provider.name
     const loginDir = join(tmpdir(), 'dsh-cli-bridge', 'login')
@@ -502,7 +569,7 @@ export function createWslEnvService(rt) {
         ? [
           `$env:WSL_UTF8 = '1'`,
           `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, loginArgs))}`,
-          `& wsl.exe -d ${psSingleQuote(distro)} -- sh -c $linuxCmd`,
+          `& wsl.exe -d ${psSingleQuote(distro)} -e sh -c $linuxCmd`,
         ]
         : [
           `$bin = ${psSingleQuote(binPath)}`,
@@ -577,7 +644,7 @@ export function createWslEnvService(rt) {
           '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
           `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in · ${label}`)}`,
           `$env:WSL_UTF8 = '1'`,
-          `& wsl.exe -d ${psSingleQuote(exactDistro)} -- sh -c ${psSingleQuote(linuxCmd)}`,
+          `& wsl.exe -d ${psSingleQuote(exactDistro)} -e sh -c ${psSingleQuote(linuxCmd)}`,
           'if ($LASTEXITCODE -ne 0) { Read-Host "Press Enter to close" | Out-Null }',
         ].join('; ')
         const encoded = Buffer.from(psInner, 'utf16le').toString('base64')
@@ -656,6 +723,7 @@ export function createWslEnvService(rt) {
     if (inFlightActions.has(provider.id)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} is already busy.` }
     }
+    let result
     inFlightActions.set(provider.id, 'login')
     try {
       let detected = quickDetect(provider)
@@ -665,33 +733,30 @@ export function createWslEnvService(rt) {
       }
       const command = displayLoginCommand(provider, null)
       if (detected.binPath === null) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'login', status: 'not-installed', command },
-          state: services.controller.fullStateSnapshot(),
-        }
-      }
-      const launch = await launchLoginTerminal({
-        provider,
-        binPath: detected.binPath,
-        distro: null,
-        displayCommand: command,
-      })
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        result = { action: 'login', status: 'not-installed', command }
+      } else {
+        const launch = await launchLoginTerminal({
+          provider,
+          binPath: detected.binPath,
+          distro: null,
+          displayCommand: command,
+        })
+        result = {
           action: 'login',
           status: launch.status,
           command,
           terminal: launch.terminal ?? null,
           error: launch.error ?? null,
-        },
-        state: services.controller.fullStateSnapshot(),
+        }
       }
     } finally {
       inFlightActions.delete(provider.id)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 
@@ -705,40 +770,38 @@ export function createWslEnvService(rt) {
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
     }
+    let result
     inFlightActions.set(lockKey, 'login')
     try {
       let cached = wslProbeCache.get(distro)
       if (cached === undefined) cached = await probeWslDistro(distro)
       const info = cached?.providers?.[provider.id]
-      const command = displayLoginCommand(provider, distro)
+      const command = displayLoginCommand(provider, distro, info?.binPath ?? null)
       if (!info?.binPath || info.broken) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'login', status: 'not-installed', command },
-          state: services.controller.fullStateSnapshot(),
-        }
-      }
-      const launch = await launchLoginTerminal({
-        provider,
-        binPath: info.binPath,
-        distro,
-        displayCommand: command,
-      })
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
+        result = { action: 'login', status: 'not-installed', command }
+      } else {
+        const launch = await launchLoginTerminal({
+          provider,
+          binPath: info.binPath,
+          distro,
+          displayCommand: command,
+        })
+        result = {
           action: 'login',
           status: launch.status,
           command,
           terminal: launch.terminal ?? null,
           error: launch.error ?? null,
-        },
-        state: services.controller.fullStateSnapshot(),
+        }
       }
     } finally {
       inFlightActions.delete(lockKey)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 
@@ -781,42 +844,36 @@ export function createWslEnvService(rt) {
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
     }
+    let result
     inFlightActions.set(lockKey, 'install')
     try {
       const cmd = provider.installUnix ?? provider.install
       if (!cmd) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'install', status: 'failed', error: `No Linux install command configured for ${provider.name}.` },
-          state: services.controller.fullStateSnapshot(),
+        result = { action: 'install', status: 'failed', error: `No Linux install command configured for ${provider.name}.` }
+      } else {
+        const run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${cmd}`)
+        const combined = cleanOutput(`${run.out}\n${run.err}`)
+        if (!run.ok) {
+          result = { action: 'install', status: 'failed', error: conciseError(combined, `Failed to install ${provider.name} in ${distro}.`) }
+        } else {
+          const refreshed = await probeWslDistro(distro)
+          const info = refreshed?.providers?.[provider.id]
+          result = {
+            action: 'install',
+            status: info?.binPath ? 'installed' : 'installed-restart-needed',
+            afterVersion: info?.version ?? null,
+            loginHint: displayLoginCommand(provider, distro, info?.binPath ?? null),
+          }
         }
-      }
-      const run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${cmd}`)
-      const combined = cleanOutput(`${run.out}\n${run.err}`)
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'install', status: 'failed', error: conciseError(combined, `Failed to install ${provider.name} in ${distro}.`) },
-          state: services.controller.fullStateSnapshot(),
-        }
-      }
-      const refreshed = await probeWslDistro(distro)
-      const info = refreshed?.providers?.[provider.id]
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: {
-          action: 'install',
-          status: info?.binPath ? 'installed' : 'installed-restart-needed',
-          afterVersion: info?.version ?? null,
-          loginHint: displayLoginCommand(provider, distro),
-        },
-        state: services.controller.fullStateSnapshot(),
       }
     } finally {
       inFlightActions.delete(lockKey)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 
@@ -829,56 +886,47 @@ export function createWslEnvService(rt) {
     if (inFlightActions.has(lockKey)) {
       return { httpStatus: 409, ok: false, error: `${provider.name} in ${distro} is already busy.` }
     }
+    let result
     inFlightActions.set(lockKey, 'update')
     try {
       const before = (await probeWslDistro(distro))?.providers?.[provider.id]
       if (!before?.binPath) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null },
-          state: services.controller.fullStateSnapshot(),
-        }
-      }
-      const updateCmd = provider.updateUnix ?? provider.installUnix ?? null
-      let run
-      let combined = ''
-      if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
-        run = await runWslCapture(['-d', distro, '--', before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS)
-        combined = cleanOutput(`${run.out}\n${run.err}`)
-        if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+        result = { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null }
+      } else {
+        const updateCmd = provider.updateUnix ?? provider.installUnix ?? null
+        let run = null
+        let combined = ''
+        if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
+          run = await runWslCapture(['-d', distro, '--', before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS)
+          combined = cleanOutput(`${run.out}\n${run.err}`)
+          if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+            run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
+            combined = cleanOutput(`${run.out}\n${run.err}`)
+          }
+        } else if (updateCmd !== null) {
           run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
           combined = cleanOutput(`${run.out}\n${run.err}`)
+        } else {
+          result = { action: 'update', status: 'failed', beforeVersion: before.version, error: `No update command configured for ${provider.name}.` }
         }
-      } else if (updateCmd !== null) {
-        run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
-        combined = cleanOutput(`${run.out}\n${run.err}`)
-      } else {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'update', status: 'failed', beforeVersion: before.version, error: `No update command configured for ${provider.name}.` },
-          state: services.controller.fullStateSnapshot(),
+        if (result === undefined && run !== null) {
+          if (!run.ok) {
+            result = { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) }
+          } else {
+            const after = (await probeWslDistro(distro))?.providers?.[provider.id]
+            const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined })
+            result = { action: 'update', status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null }
+          }
         }
-      }
-      if (!run.ok) {
-        return {
-          httpStatus: 200,
-          ok: true,
-          result: { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) },
-          state: services.controller.fullStateSnapshot(),
-        }
-      }
-      const after = (await probeWslDistro(distro))?.providers?.[provider.id]
-      const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined })
-      return {
-        httpStatus: 200,
-        ok: true,
-        result: { action: 'update', status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null },
-        state: services.controller.fullStateSnapshot(),
       }
     } finally {
       inFlightActions.delete(lockKey)
+    }
+    return {
+      httpStatus: 200,
+      ok: true,
+      result,
+      state: services.controller.fullStateSnapshot(),
     }
   }
 

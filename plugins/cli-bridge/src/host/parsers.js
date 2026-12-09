@@ -151,6 +151,195 @@ export function parseModelList(text) {
   return models
 }
 
+export const REASONING_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+const REASONING_EFFORT_LABELS = {
+  off: 'Off',
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+}
+
+const EFFORT_ID_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i
+
+const EFFORT_NAME_ALIASES = {
+  none: ['none', 'off'],
+  minimal: ['minimal', 'min'],
+  low: ['low'],
+  medium: ['medium', 'med'],
+  high: ['high'],
+  xhigh: ['xhigh', 'extra', 'extra high', 'extra-high', 'very high'],
+  max: ['max', 'maximum'],
+}
+
+/** Human-readable display label for a reasoning effort id (e.g. `xhigh` -> `XHigh`). */
+export function formatReasoningEffortName(effortId) {
+  if (typeof effortId !== 'string') return ''
+  const key = effortId.trim().toLowerCase()
+  if (key === '') return ''
+  if (key in REASONING_EFFORT_LABELS) return REASONING_EFFORT_LABELS[key]
+  return key.charAt(0).toUpperCase() + key.slice(1)
+}
+
+/** Parse `<baseId>-<effort>` into `{ baseId, effort }` when the suffix is a known reasoning effort. */
+export function parseEffortVariantId(modelId) {
+  if (typeof modelId !== 'string') return null
+  const match = EFFORT_ID_RE.exec(modelId.trim())
+  if (match === null) return null
+  const baseId = match[1].trim()
+  const effort = match[2].toLowerCase()
+  if (baseId === '') return null
+  return { baseId, effort }
+}
+
+function stripEffortDisplaySuffix(name, effort) {
+  if (typeof name !== 'string') return null
+  const match = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(name.trim())
+  if (match === null) return null
+  const paren = match[2].trim().toLowerCase()
+  const aliases = EFFORT_NAME_ALIASES[effort] ?? [effort]
+  if (!aliases.includes(paren)) return null
+  const base = match[1].trim()
+  return base !== '' ? base : null
+}
+
+/**
+ * Pick the concrete variant model id for a requested effort, falling back to
+ * the closest available effort or the model's default effort.
+ */
+export function pickClosestEffortVariant(variants, requestedEffort, defaultEffort = null) {
+  if (variants === null || typeof variants !== 'object') return null
+  const req = typeof requestedEffort === 'string' ? requestedEffort.trim().toLowerCase() : ''
+  if (req !== '' && typeof variants[req] === 'string' && variants[req] !== '') return variants[req]
+  const reqIdx = REASONING_EFFORT_ORDER.indexOf(req)
+  if (reqIdx >= 0) {
+    for (let dist = 1; dist < REASONING_EFFORT_ORDER.length; dist += 1) {
+      const lower = REASONING_EFFORT_ORDER[reqIdx - dist]
+      if (lower !== undefined && typeof variants[lower] === 'string' && variants[lower] !== '') return variants[lower]
+      const higher = REASONING_EFFORT_ORDER[reqIdx + dist]
+      if (higher !== undefined && typeof variants[higher] === 'string' && variants[higher] !== '') return variants[higher]
+    }
+  }
+  if (typeof defaultEffort === 'string' && typeof variants[defaultEffort] === 'string' && variants[defaultEffort] !== '') {
+    return variants[defaultEffort]
+  }
+  return Object.values(variants).find((v) => typeof v === 'string' && v !== '') ?? null
+}
+
+/**
+ * Collapse flat effort-suffixed CLI models (e.g. `gemini-4-neon-high`,
+ * `gemini-4-neon-low`) into two-level base models (`gemini-4-neon` with
+ * `reasoningEfforts`, `defaultReasoningEffort`, and `effortModelIds`).
+ *
+ * Only groups with at least two distinct effort variants are collapsed, so
+ * standalone models whose names happen to end in `-max` or `-neon` stay intact.
+ */
+export function collapseEffortVariantModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return []
+  const groups = new Map()
+  const standaloneById = new Map()
+  const order = []
+
+  for (const model of models) {
+    if (model === null || typeof model !== 'object' || typeof model.id !== 'string' || model.id.trim() === '') continue
+    const id = model.id.trim()
+    const hasExplicitEfforts = Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0
+    const parsed = hasExplicitEfforts ? null : parseEffortVariantId(id)
+    if (parsed === null) {
+      if (!standaloneById.has(id)) {
+        const entry = { ...model, id }
+        standaloneById.set(id, entry)
+        order.push({ kind: 'standalone', id, model: entry })
+      }
+      continue
+    }
+    let group = groups.get(parsed.baseId)
+    if (group === undefined) {
+      group = { baseId: parsed.baseId, variants: [], effortOrder: [], effortModelIds: {} }
+      groups.set(parsed.baseId, group)
+      order.push({ kind: 'group', baseId: parsed.baseId })
+    }
+    if (!(parsed.effort in group.effortModelIds)) {
+      group.effortOrder.push(parsed.effort)
+      group.effortModelIds[parsed.effort] = id
+      group.variants.push({
+        model: { ...model, id },
+        effort: parsed.effort,
+        strippedName: stripEffortDisplaySuffix(model.name, parsed.effort),
+      })
+    }
+  }
+
+  const out = []
+  const emitted = new Set()
+
+  const buildCollapsed = (group, baseOverride = null) => {
+    const sortedEfforts = [...group.effortOrder].sort(
+      (a, b) => REASONING_EFFORT_ORDER.indexOf(a) - REASONING_EFFORT_ORDER.indexOf(b),
+    )
+    const firstEffort = group.effortOrder[0]
+    const defaultReasoningEffort = (firstEffort !== 'none' && firstEffort !== 'minimal' && firstEffort !== 'low')
+      ? firstEffort
+      : (sortedEfforts.includes('high')
+        ? 'high'
+        : (sortedEfforts.includes('medium') ? 'medium' : firstEffort))
+    const baseName = (typeof baseOverride?.name === 'string' && baseOverride.name.trim() !== '' && baseOverride.name !== group.baseId)
+      ? baseOverride.name.trim()
+      : (group.variants.find((v) => v.strippedName !== null)?.strippedName ?? group.baseId)
+    const effortModelIds = {}
+    for (const effort of sortedEfforts) {
+      effortModelIds[effort] = group.effortModelIds[effort]
+    }
+    const item = {
+      id: group.baseId,
+      name: baseName,
+      reasoningEfforts: sortedEfforts,
+      defaultReasoningEffort,
+      effortModelIds,
+    }
+    const cw = baseOverride?.contextWindow ?? group.variants.find((v) => Number.isFinite(v.model.contextWindow) && v.model.contextWindow > 0)?.model.contextWindow
+    if (Number.isFinite(cw) && cw > 0) item.contextWindow = cw
+    const fastTier = baseOverride?.fastTier !== undefined
+      ? baseOverride.fastTier
+      : group.variants.find((v) => v.model.fastTier !== undefined)?.model.fastTier
+    if (fastTier !== undefined) item.fastTier = fastTier
+    return item
+  }
+
+  for (const token of order) {
+    if (token.kind === 'standalone') {
+      if (emitted.has(token.id)) continue
+      const matchingGroup = groups.get(token.id)
+      if (matchingGroup !== undefined && matchingGroup.variants.length >= 2) {
+        emitted.add(token.id)
+        out.push(buildCollapsed(matchingGroup, token.model))
+      } else {
+        emitted.add(token.id)
+        out.push(token.model)
+      }
+      continue
+    }
+    const group = groups.get(token.baseId)
+    if (group === undefined || emitted.has(token.baseId)) continue
+    if (group.variants.length < 2) {
+      for (const variant of group.variants) {
+        if (emitted.has(variant.model.id)) continue
+        emitted.add(variant.model.id)
+        out.push(variant.model)
+      }
+      continue
+    }
+    emitted.add(token.baseId)
+    out.push(buildCollapsed(group, standaloneById.get(token.baseId) ?? null))
+  }
+
+  return out
+}
+
 export const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 /** Normalize an arbitrary skill id/name into DSH's strict kebab-case skill name grammar. */
@@ -442,27 +631,14 @@ export function parseCodexRateLimits(result) {
   return quota
 }
 
-/** Collapse one tool parameter value into a short single line for the process log. */
-export function shortValue(value) {
-  if (value === undefined || value === null) return ''
-  const text = typeof value === 'string' ? value : JSON.stringify(value)
-  if (typeof text !== 'string') return ''
-  return text.replace(/\s+/g, ' ').trim().slice(0, 160)
-}
-
-/** Render one CLI tool step as a readable process line. */
-export function describeToolStep(name, parameters, prefix = '') {
-  const args = parameters !== null && typeof parameters === 'object'
-    ? Object.values(parameters).map(shortValue).filter((value) => value !== '')
-    : []
-  const detail = args.length === 0 ? '' : ` ${args.slice(0, 2).join(' · ')}`
-  return `▸ ${prefix}${String(name ?? 'tool')}${detail}`
-}
-
-/** Shorten one tool output for the process log. */
-export function describeToolOutput(output) {
-  if (typeof output !== 'string' || output.trim() === '') return ''
-  const text = output.replace(/\r/g, '').replace(/\s+/g, ' ').trim()
-  if (text === '') return ''
-  return text.length > 240 ? `${text.slice(0, 240)}…` : text
-}
+export {
+  describeAcpToolCall,
+  describeFileChanges,
+  describeShellCommand,
+  describeToolOutput,
+  describeToolStep,
+  formatToolBlock,
+  shortPath,
+  shortValue,
+  unwrapShellWrapper,
+} from './tool-summary.js'

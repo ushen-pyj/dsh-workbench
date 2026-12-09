@@ -11,7 +11,15 @@ import {
 } from '../../../../shared/wsl.js'
 import { acpToolOutput, createAcpSession, createThoughtTailer, mapAcpUsage, messageUsageFor } from './acp.js'
 import { CURRENT_WSL_DISTRO } from './constants.js'
-import { describeToolOutput, describeToolStep, shortValue } from './parsers.js'
+import {
+  describeAcpToolCall,
+  describeFileChanges,
+  describeShellCommand,
+  describeToolOutput,
+  describeToolStep,
+  formatToolBlock,
+  shortValue,
+} from './tool-summary.js'
 import { installCommandFor, isDefaultModel, pathDirs, runCli, shSingleQuote, whichSync } from './process.js'
 import { buildDeltaPrompt, buildPrompt, estimateMessagesChars, hashText } from './prompt.js'
 import { quickDetect } from './providers.js'
@@ -40,6 +48,7 @@ export function createStreamService(rt) {
     resolveServiceTier,
     modelsOf,
     modelInfo,
+    resolveCliModelId,
     attachmentsService,
     mapUsage,
     removeTempDir,
@@ -177,10 +186,12 @@ export function createStreamService(rt) {
         : thoughtRoot)
       : null
 
+    const effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro)
+
     let plan = sessionStore.planTurn({
       dshSessionId,
       provider,
-      model: options.model,
+      model: effectiveModel,
       wslDistro,
       cwd,
       permissionMode,
@@ -356,7 +367,7 @@ export function createStreamService(rt) {
           const stepKey = Number.isFinite(step.step_index) ? `step:${step.step_index}` : 'step'
           if (step.step_type === 'tool' && step.state === 'ACTIVE' && toolName !== undefined) {
             const stepLabel = Number.isFinite(step.step_index) ? `[${step.step_index}] ` : ''
-            const lineText = `${describeToolStep(toolName, step.tool_info?.parameters, stepLabel)}\n`
+            const lineText = describeToolStep(toolName, step.tool_info?.parameters, stepLabel)
             for (const event of beginTool(stepKey, lineText)) yield event
             return
           }
@@ -395,7 +406,7 @@ export function createStreamService(rt) {
               for (const event of emitProcess(`✻ ${cleanOutput(block.thinking.trim())}`)) yield event
             } else if (block?.type === 'tool_use') {
               const toolId = typeof block.id === 'string' && block.id !== '' ? block.id : `tool:${nextIndex}`
-              const lineText = `${describeToolStep(block.name, block.input)}\n`
+              const lineText = describeToolStep(block.name, block.input)
               for (const event of beginTool(toolId, lineText)) yield event
             } else if (block?.type === 'text' && typeof block.text === 'string' && block.text !== '') {
               for (const event of emitText(cleanOutput(block.text))) yield event
@@ -458,16 +469,17 @@ export function createStreamService(rt) {
           const item = payload.item
           const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : `item:${nextIndex}`
           if (item.type === 'command_execution') {
-            const cmd = shortValue(item.command)
-            for (const event of beginTool(itemId, `▸ ${cmd || 'command'}\n`)) yield event
+            const { summary, detail } = describeShellCommand(item.command)
+            for (const event of beginTool(itemId, formatToolBlock(summary, detail))) yield event
           } else if (item.type === 'mcp_tool_call') {
             const toolName = item.server ? `${item.server}/${item.tool ?? 'tool'}` : (item.tool ?? 'mcp')
-            for (const event of beginTool(itemId, `${describeToolStep(toolName, item.arguments)}\n`)) yield event
+            for (const event of beginTool(itemId, describeToolStep(toolName, item.arguments))) yield event
           } else if (item.type === 'file_change') {
-            for (const event of beginTool(itemId, '▸ file_change\n')) yield event
+            const changes = describeFileChanges(item.changes)
+            for (const event of beginTool(itemId, formatToolBlock(changes ? `修改文件 · ${changes}` : '修改文件'))) yield event
           } else if (item.type === 'web_search') {
-            const q = shortValue(item.query)
-            for (const event of beginTool(itemId, `▸ web_search${q ? ` ${q}` : ''}\n`)) yield event
+            const q = shortValue(item.query, 80)
+            for (const event of beginTool(itemId, formatToolBlock(q ? `联网搜索 "${q}"` : '联网搜索'))) yield event
           }
           return
         }
@@ -505,9 +517,7 @@ export function createStreamService(rt) {
             return
           }
           if (item.type === 'file_change') {
-            const changes = Array.isArray(item.changes)
-              ? item.changes.map((c) => `${c?.kind ?? 'edit'} ${c?.path ?? ''}`.trim()).filter(Boolean).slice(0, 4).join(', ')
-              : ''
+            const changes = describeFileChanges(item.changes)
             const detail = describeToolOutput(changes)
             for (const event of endTool(itemId, detail === '' ? '\n✓' : `\n✓ · ${detail}`)) yield event
             return
@@ -560,9 +570,13 @@ export function createStreamService(rt) {
           const toolId = String(payload.id ?? payload.toolCallId ?? payload.tool_call_id ?? `tool:${nextIndex}`)
           const toolName = payload.name ?? payload.tool ?? payload.function?.name ?? 'tool'
           const toolParams = payload.args ?? payload.input ?? payload.parameters ?? payload.function?.arguments
-          const lineText = typeof payload.title === 'string' && payload.title !== ''
-            ? `▸ ${payload.title}\n`
-            : `${describeToolStep(toolName, toolParams)}\n`
+          const lineText = describeAcpToolCall({
+            title: payload.title,
+            kind: payload.kind,
+            locations: payload.locations,
+            name: toolName,
+            args: toolParams,
+          })
           for (const event of beginTool(toolId, lineText)) yield event
           return
         }
@@ -645,7 +659,7 @@ export function createStreamService(rt) {
         let acpProduced = false
         if (useAcp) {
           const acpArgv = typeof provider.acpArgs === 'function'
-            ? [...provider.extraArgs, ...provider.acpArgs({ permissionMode, model: options.model, effort: options.reasoningEffort })]
+            ? [...provider.extraArgs, ...provider.acpArgs({ permissionMode, model: effectiveModel, effort: options.reasoningEffort })]
             : [...provider.extraArgs, 'acp']
           const reusedAcp = isDeltaAttempt && attemptPlan.resumeEntry?.transport === 'acp' && attemptPlan.resumeEntry.acpSession?.isAlive()
             ? attemptPlan.resumeEntry.acpSession
@@ -669,7 +683,7 @@ export function createStreamService(rt) {
           // model/mode switching, permission answers and cached-read usage all come from one session.
           for await (const event of activeAcpSession.runTurn({
             prompt,
-            model: options.model,
+            model: effectiveModel,
             timeoutMs,
             signal: options.signal,
             permissionMode,
@@ -776,7 +790,7 @@ export function createStreamService(rt) {
           const persistSession = allowNative && resumeSessionId === undefined
           const argv = [
             ...provider.extraArgs,
-            ...provider.args(options.model, prompt, {
+            ...provider.args(effectiveModel, prompt, {
               effort: options.reasoningEffort,
               serviceTier,
               printTimeout,
@@ -891,7 +905,7 @@ export function createStreamService(rt) {
           plan = sessionStore.planTurn({
             dshSessionId,
             provider,
-            model: options.model,
+            model: effectiveModel,
             wslDistro,
             cwd,
             permissionMode,
@@ -955,7 +969,7 @@ export function createStreamService(rt) {
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
-            model: options.model,
+            model: effectiveModel,
             wslDistro,
             cwd,
             permissionMode,

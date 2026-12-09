@@ -26,6 +26,8 @@ export const EN = {
   btnLogs: 'Logs',
   btnHideLogs: 'Hide Logs',
   btnInspect: 'Inspect',
+  expandDetails: 'Expand environment details',
+  collapseDetails: 'Collapse environment details',
   envNode: 'Linux Node',
   envDsh: 'Linux DSH',
   envCliBridge: 'CLI Bridge',

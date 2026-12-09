@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_ACP_IDLE_TTL_MS, DEFAULT_MAX_ACP_POOL_SIZE } from './constants.js'
-import { describeToolOutput, shortValue } from './parsers.js'
+import { describeAcpToolCall, describeToolOutput } from './tool-summary.js'
 import { isDefaultModel, spawnDescriptor } from './process.js'
 
 /**
@@ -132,13 +132,7 @@ export function messageUsageFor(cumulative, promptTokens) {
 
 /** Read one tool-call payload out of an ACP `session/update`. */
 export function acpToolLine(update) {
-  if (typeof update.title === 'string' && update.title !== '') return `▸ ${update.title}`
-  const name = typeof update.name === 'string' && update.name !== '' ? update.name : 'tool'
-  const params = update.args !== null && typeof update.args === 'object'
-    ? Object.values(update.args).map(shortValue).filter((value) => value !== '')
-    : []
-  const detail = params.length === 0 ? '' : ` ${params.slice(0, 2).join(' · ')}`
-  return `▸ ${name}${detail}`
+  return describeAcpToolCall(update)
 }
 
 /** Collapse an ACP tool result into one short line. */
@@ -507,7 +501,8 @@ export function createAcpSession({
                   const detail = acpToolOutput(update.rawOutput)
                   out.push({ kind: 'acp-tool-end', id: update.toolCallId, text: detail === '' ? '\n✓' : `\n✓ · ${detail}` })
                 } else if (update.status === 'failed') {
-                  out.push({ kind: 'acp-tool-end', id: update.toolCallId, text: '\n✗' })
+                  const detail = acpToolOutput(update.rawOutput)
+                  out.push({ kind: 'acp-tool-end', id: update.toolCallId, text: detail === '' ? '\n✗' : `\n✗ · ${detail}` })
                 }
                 continue
               }

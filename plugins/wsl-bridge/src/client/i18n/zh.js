@@ -26,6 +26,8 @@ export const ZH = {
   btnLogs: '日志',
   btnHideLogs: '收起日志',
   btnInspect: '检测环境',
+  expandDetails: '展开环境详情',
+  collapseDetails: '收起环境详情',
   envNode: 'Linux Node',
   envDsh: 'Linux DSH',
   envCliBridge: 'CLI 连接插件',
