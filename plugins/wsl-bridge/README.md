@@ -9,7 +9,7 @@ Connects DeepSeek Harness on Windows to WSL:
 - **Add WSL workspaces directly from New Workspace** — Shadows DSH's three `directoryFlow` slots (`sidebar.workspaces.directoryFlow`, `conversation.hero.workspace.directoryFlow`, `workspace.picker.directoryFlow`) to offer both native Windows folder selection and a fast WSL distro + Linux directory browser (`~`, `/`, editable path bar, new folder, hidden files).
 - **Deployment gate before directory selection** — A distribution that has not deployed the Linux DSH Host cannot be browsed or added as a workspace. The picker probes that distro on open, shows its Node / DSH / CLI-bridge state, and offers a one-click **Deploy & Start Linux Host** action; the Add button stays disabled until the Host is installed.
 - **Distinct WSL workspace icon colors & distro badges** — Dynamically tints WSL workspace folder icons in both the Windows sidebar and WSL Guest Host (per-distro palette or unified WSL color, plus toggleable distro badge).
-- **Embedded WSL Workbench** — Adds a `WSL` sidebar panel embedding the running Linux DSH Host directly inside DSH (or opening it in a new tab), plus workspace right-click actions (`Open in WSL Linux Host`).
+- **Embedded WSL Workbench** — From **Settings → WSL 连接**, open the running Linux DSH Host embedded inside DSH (or in a new tab); workspace right-click actions (`Open in WSL Linux Host`) remain available. No extra sidebar panel is added.
 
 ## Install
 

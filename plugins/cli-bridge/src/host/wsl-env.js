@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   cleanOutput,
   decodeWslBuffer,
@@ -11,7 +11,7 @@ import {
   toWslUncPath,
   WSL_CLEAN_PATH_SH,
 } from '../../../../shared/wsl.js'
-import { INSTALL_TIMEOUT_MS, ROUTE_PREFIX } from './constants.js'
+import { INSTALL_TIMEOUT_MS, CURRENT_WSL_DISTRO, ROUTE_PREFIX } from './constants.js'
 import {
   parseCodexModelsCache,
   parseCodexServiceTierValue,
@@ -22,6 +22,7 @@ import {
   classifyUpdateOutcome,
   conciseError,
   displayLoginCommand,
+  envWithDiscoveredPath,
   isFile,
   parseVersionLine,
   pathDirs,
@@ -450,22 +451,8 @@ export function createWslEnvService(rt) {
 
   /** Interactive environment for sign-in terminals: never force CI=1 or disable colors. */
   function interactiveEnv(provider) {
-    const env = { ...process.env }
+    const env = envWithDiscoveredPath({ ...process.env })
     delete env.CI
-    if (discoveredPathDirs.length > 0) {
-      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
-      const current = String(env[pathKey] ?? '').split(delimiter).filter((entry) => entry.trim() !== '')
-      const seen = new Set(current.map((entry) => (process.platform === 'win32' ? entry.toLowerCase() : entry)))
-      const merged = [...current]
-      for (const dir of discoveredPathDirs) {
-        const key = process.platform === 'win32' ? dir.toLowerCase() : dir
-        if (!seen.has(key)) {
-          seen.add(key)
-          merged.push(dir)
-        }
-      }
-      env[pathKey] = merged.join(delimiter)
-    }
     for (const [key, value] of Object.entries(provider?.env ?? {})) {
       if (typeof value === 'string') env[key] = value
     }

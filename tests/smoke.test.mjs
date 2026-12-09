@@ -143,6 +143,24 @@ test('cli-bridge host bundle exports contract and mounts cleanly', async () => {
   host.disposeAll()
 })
 
+test('cli-bridge local spawn env builds without undefined references', async () => {
+  const { createRuntimeContext } = await import('../plugins/cli-bridge/src/host/runtime-context.js')
+  const ctx = {
+    get: () => undefined,
+    on: () => {},
+    emit: () => {},
+    logger: { warn: () => {}, info: () => {} },
+    effect: (fn) => fn(),
+  }
+  const rt = createRuntimeContext(ctx, {})
+  assert.ok(rt.providers.length > 0)
+  for (const provider of rt.providers) {
+    const env = rt.spawnEnv(provider)
+    assert.equal(typeof env, 'object', `${provider.id} spawn env`)
+    assert.equal(typeof (env.PATH ?? env.Path), 'string', `${provider.id} spawn env PATH`)
+  }
+})
+
 test('wsl-bridge host bundle exports contract and mounts cleanly', async () => {
   const mod = await import('../plugins/wsl-bridge/index.js')
   assert.deepEqual(mod.inject, [])
@@ -203,6 +221,7 @@ test('wsl-bridge client bundle loads and registers slots', () => {
   }
   plugin.apply(context)
   assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-wsl-bridge'))
-  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.panellist' && s.id === 'dsh-workbench-wsl-bridge'))
+  assert.ok(!registeredSlots.some((s) => s.name === 'sidebar.panellist'), 'WSL workbench must not add a sidebar panel')
+  assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'dsh-workbench-wsl-bridge'))
   assert.ok(registeredSlots.some((s) => s.name === 'sidebar.workspaces.directoryFlow' && s.priority === -100))
 })

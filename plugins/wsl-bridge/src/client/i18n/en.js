@@ -1,7 +1,6 @@
 export const EN = {
   sectionTitle: 'WSL connections',
   sectionDesc: 'Run native Linux DSH Hosts inside WSL, add WSL workspaces directly, and distinguish WSL workspace icons from Windows.',
-  panelLabel: 'WSL',
   refresh: 'Refresh',
   refreshing: 'Checking…',
   distrosHeading: 'WSL Distributions & Linux DSH Hosts',

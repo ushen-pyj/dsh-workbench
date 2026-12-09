@@ -158,7 +158,12 @@ export function createDetectionService(rt) {
     if (!run.ok && BROKEN_STUB_RE.test(combined)) {
       return { version: null, broken: true }
     }
-    return { version: parseVersionLine(run.out || run.err), broken: false }
+    // Only trust stderr as version text when it actually contains a version;
+    // otherwise a failed spawn would surface its error message as `version`.
+    const stdout = cleanOutput(run.out)
+    const stderr = cleanOutput(run.err)
+    const version = parseVersionLine(stdout !== '' ? stdout : (extractSemver(stderr) !== null ? stderr : ''))
+    return { version, broken: false }
   }
 
   /** Query Codex's account rate limits via a one-shot `codex app-server --listen stdio://` JSON-RPC call. */

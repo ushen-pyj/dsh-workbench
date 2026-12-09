@@ -150,7 +150,7 @@ var LINUX_CLEAN_PATH_SH = buildCleanWslPathSh([
 ]);
 
 // plugins/cli-bridge/src/host/constants.js
-var CURRENT_WSL_DISTRO2 = detectCurrentWslDistro();
+var CURRENT_WSL_DISTRO = detectCurrentWslDistro();
 var ROUTE_PREFIX = "dsh-workbench-";
 var STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "dsh-workbench", "cli-bridge.json");
 var ROUTE_PATH = "/plugin/dsh-workbench/cli-bridge";
@@ -286,14 +286,14 @@ function whichSync(names, searchDirs) {
   }
   return void 0;
 }
-var discoveredPathDirs2 = [];
+var discoveredPathDirs = [];
 function pathDirs() {
   const raw = process.env.PATH ?? process.env.Path ?? "";
-  const fromPath = raw.split(delimiter).filter((entry) => entry.trim() !== "").filter((entry) => CURRENT_WSL_DISTRO2 === null || !isWindowsInteropDir(entry));
+  const fromPath = raw.split(delimiter).filter((entry) => entry.trim() !== "").filter((entry) => CURRENT_WSL_DISTRO === null || !isWindowsInteropDir(entry));
   const seen = /* @__PURE__ */ new Set();
   const out = [];
-  for (const dir of [...fromPath, ...discoveredPathDirs2, ...extraBinDirs()]) {
-    if (CURRENT_WSL_DISTRO2 !== null && isWindowsInteropDir(dir)) continue;
+  for (const dir of [...fromPath, ...discoveredPathDirs, ...extraBinDirs()]) {
+    if (CURRENT_WSL_DISTRO !== null && isWindowsInteropDir(dir)) continue;
     const key = process.platform === "win32" ? dir.toLowerCase() : dir;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -302,7 +302,23 @@ function pathDirs() {
   return out;
 }
 function setDiscoveredPathDirs(next) {
-  discoveredPathDirs2 = Array.isArray(next) ? next : [];
+  discoveredPathDirs = Array.isArray(next) ? next : [];
+}
+function envWithDiscoveredPath(env) {
+  if (discoveredPathDirs.length === 0) return env;
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const current = String(env[pathKey] ?? "").split(delimiter).filter((entry) => entry.trim() !== "");
+  const seen = new Set(current.map((entry) => process.platform === "win32" ? entry.toLowerCase() : entry));
+  const merged = [...current];
+  for (const dir of discoveredPathDirs) {
+    const key = process.platform === "win32" ? dir.toLowerCase() : dir;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(dir);
+    }
+  }
+  env[pathKey] = merged.join(delimiter);
+  return env;
 }
 function psSingleQuote(value) {
   return `'${String(value ?? "").replace(/'/g, "''")}'`;
@@ -2078,7 +2094,7 @@ function createStateController(rt) {
     return {
       env: {
         platform: process.platform,
-        wslDistro: CURRENT_WSL_DISTRO2
+        wslDistro: CURRENT_WSL_DISTRO
       },
       providers: snapshot(),
       wslDistros: rt.getCachedWslDistros().map((d) => ({
@@ -2292,7 +2308,10 @@ ${run.err}`);
     if (!run.ok && BROKEN_STUB_RE.test(combined)) {
       return { version: null, broken: true };
     }
-    return { version: parseVersionLine(run.out || run.err), broken: false };
+    const stdout = cleanOutput(run.out);
+    const stderr = cleanOutput(run.err);
+    const version = parseVersionLine(stdout !== "" ? stdout : extractSemver(stderr) !== null ? stderr : "");
+    return { version, broken: false };
   }
   function fetchCodexQuota(binPath, provider, distro = null, timeoutMs2 = 2e4) {
     if (typeof binPath !== "string" || binPath.trim() === "") return Promise.resolve([]);
@@ -3471,7 +3490,7 @@ async function buildDeltaPrompt(deltaMessages, {
 // plugins/cli-bridge/src/host/runtime-context.js
 import { existsSync as existsSync3, rmSync } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { delimiter as delimiter2, join as join8 } from "node:path";
+import { join as join8 } from "node:path";
 
 // plugins/cli-bridge/src/host/session-continuity.js
 function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSIONS } = {}) {
@@ -3725,21 +3744,7 @@ function createRuntimeContext(ctx2, config) {
   const inFlightActions = /* @__PURE__ */ new Map();
   const isConnected = (route) => state.connected[route] === true;
   function spawnEnv(provider) {
-    const env = { ...process.env };
-    if (discoveredPathDirs.length > 0) {
-      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-      const current = String(env[pathKey] ?? "").split(delimiter2).filter((entry) => entry.trim() !== "");
-      const seen = new Set(current.map((entry) => process.platform === "win32" ? entry.toLowerCase() : entry));
-      const merged = [...current];
-      for (const dir of discoveredPathDirs) {
-        const key = process.platform === "win32" ? dir.toLowerCase() : dir;
-        if (!seen.has(key)) {
-          seen.add(key);
-          merged.push(dir);
-        }
-      }
-      env[pathKey] = merged.join(delimiter2);
-    }
+    const env = envWithDiscoveredPath({ ...process.env });
     for (const [key, value] of Object.entries(provider?.env ?? {})) {
       if (typeof value === "string") env[key] = value;
     }
@@ -5435,7 +5440,7 @@ ${stderr.slice(-1500)}`}`,
       if (target.distro !== null) {
         return { id: route, name: `${target.provider.name} (WSL: ${target.distro})` };
       }
-      const suffix = CURRENT_WSL_DISTRO2 !== null ? `WSL: ${CURRENT_WSL_DISTRO2}` : "CLI";
+      const suffix = CURRENT_WSL_DISTRO !== null ? `WSL: ${CURRENT_WSL_DISTRO}` : "CLI";
       return { id: route, name: `${target.provider.name} (${suffix})` };
     },
     providerRetryPolicy() {
@@ -5550,7 +5555,7 @@ import { spawn as spawn4 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { delimiter as delimiter3, dirname as dirname2, join as join11 } from "node:path";
+import { dirname as dirname2, join as join11 } from "node:path";
 function createWslEnvService(rt) {
   const {
     providers,
@@ -5950,22 +5955,8 @@ ${discoverRun.err}`);
     return updated;
   }
   function interactiveEnv(provider) {
-    const env = { ...process.env };
+    const env = envWithDiscoveredPath({ ...process.env });
     delete env.CI;
-    if (discoveredPathDirs.length > 0) {
-      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-      const current = String(env[pathKey] ?? "").split(delimiter3).filter((entry) => entry.trim() !== "");
-      const seen = new Set(current.map((entry) => process.platform === "win32" ? entry.toLowerCase() : entry));
-      const merged = [...current];
-      for (const dir of discoveredPathDirs) {
-        const key = process.platform === "win32" ? dir.toLowerCase() : dir;
-        if (!seen.has(key)) {
-          seen.add(key);
-          merged.push(dir);
-        }
-      }
-      env[pathKey] = merged.join(delimiter3);
-    }
     for (const [key, value] of Object.entries(provider?.env ?? {})) {
       if (typeof value === "string") env[key] = value;
     }

@@ -8,4 +8,4 @@ Run native Linux DeepSeek Harness Hosts inside your WSL distributions while keep
 - **Direct WSL workspace creation**: Clicking **Add workspace** opens a unified picker for **Windows Local** folders and **WSL Linux** directories across all detected distros.
 - **Distinct WSL icon colors**: WSL workspaces stand out from Windows folders with customizable per-distro or unified accent colors and an optional distro badge.
 - **Independent WSL CLIs**: Automatically syncs `@dsh-workbench/cli-bridge` into each WSL Linux DSH Host so each distro connects to the CLIs installed inside that distro (e.g. Claude Code, Codex, Antigravity, Cursor, Grok Build), completely isolated from Windows `/mnt/*` paths.
-- **Embedded WSL Workbench**: Switch to the **WSL** sidebar panel (or right-click any WSL workspace → **Open in WSL Linux Host**) to use the running Linux Host directly inside DSH or open it in a browser tab.
+- **Embedded WSL Workbench**: From **Settings → WSL 连接** choose **Open workbench** (or right-click any WSL workspace → **Open in WSL Linux Host**) to use the running Linux Host directly inside DSH or open it in a browser tab. No sidebar panel is added.

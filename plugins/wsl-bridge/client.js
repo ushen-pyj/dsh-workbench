@@ -1387,7 +1387,6 @@ function createI18n({ en, zh, namespace = null }) {
 var EN = {
   sectionTitle: "WSL connections",
   sectionDesc: "Run native Linux DSH Hosts inside WSL, add WSL workspaces directly, and distinguish WSL workspace icons from Windows.",
-  panelLabel: "WSL",
   refresh: "Refresh",
   refreshing: "Checking\u2026",
   distrosHeading: "WSL Distributions & Linux DSH Hosts",
@@ -1493,7 +1492,6 @@ var EN = {
 var ZH = {
   sectionTitle: "WSL \u8FDE\u63A5",
   sectionDesc: "\u5728 WSL \u5185\u8FD0\u884C\u539F\u751F Linux DSH Host\uFF0C\u652F\u6301\u65B0\u52A0\u5DE5\u4F5C\u533A\u76F4\u9009 WSL \u76EE\u5F55\uFF0C\u5E76\u7528\u4E0D\u540C\u56FE\u6807\u989C\u8272\u533A\u5206 WSL \u4E0E Windows \u5DE5\u4F5C\u533A\u3002",
-  panelLabel: "WSL",
   refresh: "\u5237\u65B0\u68C0\u6D4B",
   refreshing: "\u68C0\u6D4B\u4E2D\u2026",
   distrosHeading: "WSL \u53D1\u884C\u7248\u4E0E Linux DSH Host",
@@ -1663,12 +1661,6 @@ var index_default = {
       name: "main",
       key: PANEL_ID
     }, Workbench));
-    context.slots.inject("sidebar.panellist", () => context.slots.register({
-      name: "sidebar.panellist",
-      id: PANEL_ID,
-      order: 35,
-      label: () => makeTranslate(context)("panelLabel")
-    }, WslIcon));
     context.effect(() => context.contextMenus.register({
       id: "dsh-workbench-wsl.open-host",
       target: "workspace",

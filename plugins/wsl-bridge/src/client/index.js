@@ -77,19 +77,14 @@ export default {
       ),
     )
 
-    // 4. Global sidebar panel + main view embedding the running WSL Linux DSH Host.
+    // 4. Global main view embedding the running WSL Linux DSH Host. It is opened
+    //    from Settings → WSL 连接 or a WSL workspace's context menu; the sidebar
+    //    stays reserved for the shipped panels, so no sidebar.panellist entry.
     const Workbench = withTranslate(context, WslWorkbenchPanel, {})
     context.slots.inject('main', () => context.slots.register({
       name: 'main',
       key: PANEL_ID,
     }, Workbench))
-
-    context.slots.inject('sidebar.panellist', () => context.slots.register({
-      name: 'sidebar.panellist',
-      id: PANEL_ID,
-      order: 35,
-      label: () => makeTranslate(context)('panelLabel'),
-    }, WslIcon))
 
     // 5. Right-click context menu on WSL workspaces to jump straight into their Linux DSH Host.
     context.effect(() => context.contextMenus.register({

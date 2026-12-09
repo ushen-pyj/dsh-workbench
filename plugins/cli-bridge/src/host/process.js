@@ -155,6 +155,28 @@ export function setDiscoveredPathDirs(next) {
   discoveredPathDirs = Array.isArray(next) ? next : []
 }
 
+/**
+ * Merge the directories discovered by a post-install PATH refresh into one
+ * spawn environment, so a CLI installed during this session is callable
+ * without restarting the Host.
+ */
+export function envWithDiscoveredPath(env) {
+  if (discoveredPathDirs.length === 0) return env
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
+  const current = String(env[pathKey] ?? '').split(delimiter).filter((entry) => entry.trim() !== '')
+  const seen = new Set(current.map((entry) => (process.platform === 'win32' ? entry.toLowerCase() : entry)))
+  const merged = [...current]
+  for (const dir of discoveredPathDirs) {
+    const key = process.platform === 'win32' ? dir.toLowerCase() : dir
+    if (!seen.has(key)) {
+      seen.add(key)
+      merged.push(dir)
+    }
+  }
+  env[pathKey] = merged.join(delimiter)
+  return env
+}
+
 export function psSingleQuote(value) {
   return `'${String(value ?? '').replace(/'/g, "''")}'`
 }

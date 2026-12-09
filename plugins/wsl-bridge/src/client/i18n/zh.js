@@ -1,7 +1,6 @@
 export const ZH = {
   sectionTitle: 'WSL 连接',
   sectionDesc: '在 WSL 内运行原生 Linux DSH Host，支持新加工作区直选 WSL 目录，并用不同图标颜色区分 WSL 与 Windows 工作区。',
-  panelLabel: 'WSL',
   refresh: '刷新检测',
   refreshing: '检测中…',
   distrosHeading: 'WSL 发行版与 Linux DSH Host',

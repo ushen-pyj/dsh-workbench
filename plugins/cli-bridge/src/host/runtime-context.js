@@ -1,6 +1,6 @@
 import { existsSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import { readJson, toWslUncPath, wslDistroSlug } from '../../../../shared/wsl.js'
 import { createAcpSessionPool, DEFAULT_THOUGHT_ROOT } from './acp.js'
 import {
@@ -15,7 +15,7 @@ import {
   ROUTE_PREFIX,
 } from './constants.js'
 import { parseCodexModelsCache, readCodexConfigFastMode } from './parsers.js'
-import { isDefaultModel, pathDirs } from './process.js'
+import { envWithDiscoveredPath, isDefaultModel, pathDirs } from './process.js'
 import { buildProviders, quickDetect } from './providers.js'
 import { createSessionContinuityStore } from './session-continuity.js'
 import { readState } from './state.js'
@@ -101,21 +101,7 @@ export function createRuntimeContext(ctx, config) {
   const isConnected = (route) => state.connected[route] === true
 
   function spawnEnv(provider) {
-    const env = { ...process.env }
-    if (discoveredPathDirs.length > 0) {
-      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
-      const current = String(env[pathKey] ?? '').split(delimiter).filter((entry) => entry.trim() !== '')
-      const seen = new Set(current.map((entry) => (process.platform === 'win32' ? entry.toLowerCase() : entry)))
-      const merged = [...current]
-      for (const dir of discoveredPathDirs) {
-        const key = process.platform === 'win32' ? dir.toLowerCase() : dir
-        if (!seen.has(key)) {
-          seen.add(key)
-          merged.push(dir)
-        }
-      }
-      env[pathKey] = merged.join(delimiter)
-    }
+    const env = envWithDiscoveredPath({ ...process.env })
     for (const [key, value] of Object.entries(provider?.env ?? {})) {
       if (typeof value === 'string') env[key] = value
     }
