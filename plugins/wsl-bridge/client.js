@@ -39,6 +39,86 @@ try {
 }
 var h = React.createElement;
 
+// shared/client/remote-registry.js
+var REGISTRY_KEY = "__DSH_WORKBENCH_REMOTE_REGISTRY__";
+function getRegistry() {
+  let reg = globalThis[REGISTRY_KEY];
+  if (reg == null || typeof reg !== "object" || typeof reg.providers?.get !== "function") {
+    reg = {
+      providers: /* @__PURE__ */ new Map(),
+      listeners: /* @__PURE__ */ new Set()
+    };
+    globalThis[REGISTRY_KEY] = reg;
+  }
+  return reg;
+}
+function notify() {
+  const reg = getRegistry();
+  for (const fn of [...reg.listeners]) {
+    try {
+      fn();
+    } catch {
+    }
+  }
+}
+function registerRemoteProvider(provider) {
+  if (provider == null || typeof provider.id !== "string" || provider.id === "") {
+    return () => {
+    };
+  }
+  const reg = getRegistry();
+  reg.providers.set(provider.id, provider);
+  notify();
+  return () => {
+    if (reg.providers.get(provider.id) === provider) {
+      reg.providers.delete(provider.id);
+      notify();
+    }
+  };
+}
+function listRemoteProviders() {
+  const reg = getRegistry();
+  return [...reg.providers.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+}
+function subscribeRemoteProviders(listener) {
+  const reg = getRegistry();
+  reg.listeners.add(listener);
+  return () => {
+    reg.listeners.delete(listener);
+  };
+}
+function useRemoteProviders() {
+  const [, setTick] = React.useState(0);
+  React.useEffect(() => {
+    const bump = () => setTick((n) => n + 1);
+    let providerUnsubs = [];
+    const resubProviders = () => {
+      for (const fn of providerUnsubs) {
+        try {
+          fn();
+        } catch {
+        }
+      }
+      providerUnsubs = listRemoteProviders().map((p) => typeof p.subscribe === "function" ? p.subscribe(bump) : null).filter((fn) => typeof fn === "function");
+    };
+    resubProviders();
+    const unsubReg = subscribeRemoteProviders(() => {
+      resubProviders();
+      bump();
+    });
+    return () => {
+      unsubReg();
+      for (const fn of providerUnsubs) {
+        try {
+          fn();
+        } catch {
+        }
+      }
+    };
+  }, []);
+  return listRemoteProviders();
+}
+
 // shared/client/transport.js
 function createNonceTransport({
   routePath,
@@ -621,6 +701,349 @@ function WslLoader({ size = 56, iconSize = 24 }) {
 }
 
 // plugins/wsl-bridge/src/client/components/directory-flow.js
+function WslDirectoryTab({ open, busy, onCancel, openWslWorkspace, t }) {
+  const store = useSharedState();
+  const data = store.data;
+  const settings = data?.settings ?? {};
+  const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
+  const [loadingDistros, setLoadingDistros] = React.useState(false);
+  const [distro, setDistro] = React.useState(null);
+  const [pathInput, setPathInput] = React.useState("~");
+  const [curPath, setCurPath] = React.useState("~");
+  const [parentPath, setParentPath] = React.useState(null);
+  const [homePath, setHomePath] = React.useState("~");
+  const [entries, setEntries] = React.useState([]);
+  const [showHidden, setShowHidden] = React.useState(false);
+  const [loadingDir, setLoadingDir] = React.useState(false);
+  const [dirError, setDirError] = React.useState(null);
+  const [creatingFolder, setCreatingFolder] = React.useState(false);
+  const [newFolderName, setNewFolderName] = React.useState("");
+  const [submitting, setSubmitting] = React.useState(false);
+  const [probing, setProbing] = React.useState(false);
+  const [deploying, setDeploying] = React.useState(false);
+  const loadDirectory = React.useCallback(async (targetDistro, targetPath, hidden) => {
+    if (!targetDistro) return;
+    setLoadingDir(true);
+    setDirError(null);
+    try {
+      const res = await api("POST", {
+        action: "list-dir",
+        distro: targetDistro,
+        path: targetPath || "~",
+        showHidden: hidden
+      });
+      if (res.ok === false) {
+        setDirError(res.error || "Directory not accessible");
+        setEntries([]);
+      } else {
+        setCurPath(res.path);
+        setPathInput(res.path);
+        setParentPath(res.parent ?? null);
+        setHomePath(res.home ?? "~");
+        setEntries(Array.isArray(res.entries) ? res.entries : []);
+      }
+    } catch (error) {
+      setDirError(error instanceof Error ? error.message : String(error));
+      setEntries([]);
+    } finally {
+      setLoadingDir(false);
+    }
+  }, []);
+  const probeDistro = React.useCallback(async (name) => {
+    if (!name) return null;
+    setProbing(true);
+    try {
+      const body = await api("POST", { action: "inspect", distro: name });
+      if (body.state) setSharedState({ data: body.state });
+      return body.probe ?? null;
+    } catch (error) {
+      setDirError(error instanceof Error ? error.message : String(error));
+      return null;
+    } finally {
+      setProbing(false);
+    }
+  }, []);
+  React.useEffect(() => {
+    if (!open) return void 0;
+    let alive = true;
+    setSubmitting(false);
+    setCreatingFolder(false);
+    setNewFolderName("");
+    setDirError(null);
+    setLoadingDistros(true);
+    void (async () => {
+      const fresh = await refreshState();
+      if (!alive) return;
+      setLoadingDistros(false);
+      const freshSettings = fresh?.settings ?? settings;
+      const list = (fresh?.distros ?? []).filter((d) => !d.hidden);
+      const chosen = freshSettings.lastDistro && list.some((d) => d.name === freshSettings.lastDistro) ? freshSettings.lastDistro : list.find((d) => d.isDefault)?.name ?? list[0]?.name ?? null;
+      setDistro(chosen);
+      if (chosen !== null) {
+        const listed = list.find((d) => d.name === chosen);
+        const probed = listed?.probe ?? await probeDistro(chosen);
+        if (!alive) return;
+        if (probed?.dshReady === true) {
+          const startPath = freshSettings.lastPathByDistro?.[chosen] || "~";
+          await loadDirectory(chosen, startPath, false);
+        }
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [open]);
+  const selectedInfo = visibleDistros.find((d) => d.name === distro) ?? null;
+  const selectedProbe = selectedInfo?.probe ?? null;
+  const distroReady = selectedProbe?.dshReady === true;
+  const checkingDistro = probing && selectedProbe === null;
+  const handleSelectDistro = (name) => {
+    setDistro(name);
+    setCreatingFolder(false);
+    setDirError(null);
+    const listed = visibleDistros.find((d) => d.name === name);
+    const saved = settings.lastPathByDistro?.[name] || "~";
+    void (async () => {
+      const probed = listed?.probe ?? await probeDistro(name);
+      if (probed?.dshReady === true) await loadDirectory(name, saved, showHidden);
+    })();
+  };
+  const handleDeployHost = async () => {
+    if (!distro || deploying) return;
+    setDeploying(true);
+    setDirError(null);
+    try {
+      const body = await api("POST", { action: "start-host", distro });
+      if (body.state) setSharedState({ data: body.state });
+      const installed = body.state?.distros?.find((d) => d.name === distro)?.probe;
+      if (installed?.dshReady !== true) return;
+      const startPath = settings.lastPathByDistro?.[distro] || "~";
+      await loadDirectory(distro, startPath, showHidden);
+    } catch (error) {
+      setDirError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeploying(false);
+    }
+  };
+  const handleCreateFolder = async () => {
+    const clean = newFolderName.trim();
+    if (!clean || !distro) return;
+    try {
+      const created = await api("POST", { action: "mkdir", distro, parentPath: curPath, name: clean });
+      setCreatingFolder(false);
+      setNewFolderName("");
+      await loadDirectory(distro, created.path, showHidden);
+    } catch (error) {
+      setDirError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const handleAddWsl = async () => {
+    if (!distro || submitting || busy) return;
+    if (!distroReady) {
+      setDirError(t("wslNotReadyTitle", { distro }));
+      return;
+    }
+    setSubmitting(true);
+    setDirError(null);
+    try {
+      const targetPath = pathInput.trim() || curPath || "~";
+      const res = await api("POST", {
+        action: "add-wsl-workspace",
+        distro,
+        linuxPath: targetPath
+      });
+      if (res.state) setSharedState({ data: res.state });
+      if (!res.ok) {
+        setSubmitting(false);
+        setDirError(res.error || "Failed to add WSL workspace.");
+        return;
+      }
+      setSubmitting(false);
+      onCancel();
+      if (typeof openWslWorkspace === "function") {
+        openWslWorkspace(distro, {
+          workspaceId: res.workspace?.workspaceId ?? null,
+          path: res.workspace?.path ?? targetPath
+        });
+      }
+    } catch (error) {
+      setSubmitting(false);
+      setDirError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const selectedColor = distro ? colorForDistro(data, distro) : "#10B981";
+  const probeMeta = selectedProbe ? h("div", { key: "meta", className: "wslb-meta-grid", style: { width: "100%", textAlign: "left" } }, [
+    h("div", { key: "n", className: "wslb-meta-item" }, [
+      h("span", { key: "k", className: "wslb-meta-k" }, t("envNode")),
+      h("span", { key: "v", className: "wslb-meta-v" }, selectedProbe.nodeVersion || t("envMissing"))
+    ]),
+    h("div", { key: "d", className: "wslb-meta-item" }, [
+      h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
+      h("span", { key: "v", className: "wslb-meta-v" }, selectedProbe.dshReady ? selectedProbe.dshVersion || t("envInstalled") : t("envMissing"))
+    ]),
+    h("div", { key: "c", className: "wslb-meta-item" }, [
+      h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
+      h("span", { key: "v", className: "wslb-meta-v" }, selectedProbe.hasCliBridge ? t("envInstalled") : t("envMissing"))
+    ]),
+    h("div", { key: "cl", className: "wslb-meta-item" }, [
+      h("span", { key: "k", className: "wslb-meta-k" }, t("envClis")),
+      h("span", { key: "v", className: "wslb-meta-v" }, selectedProbe.clis?.length ? selectedProbe.clis.map((c) => c.id).join(", ") : t("envNone"))
+    ])
+  ]) : null;
+  const wslPane = loadingDistros && visibleDistros.length === 0 ? [h("div", { className: "wslb-dir-empty", key: "loadingdistros" }, t("readingHost"))] : visibleDistros.length === 0 ? [h("div", { className: "wslb-dir-empty", key: "nodistro" }, t("distrosEmpty"))] : [
+    h("div", { className: "wslb-distro-bar", key: "dbar" }, visibleDistros.map((item) => {
+      const accent = colorForDistro(data, item.name);
+      const active = item.name === distro;
+      const ready = item.probe?.dshReady === true;
+      const running = item.host?.status === "running";
+      const pill = running ? t("wslHostRunningPill") : ready ? t("wslHostDeployedPill") : t("wslHostMissingPill");
+      return h("button", {
+        key: item.name,
+        type: "button",
+        className: "wslb-distro-chip",
+        "data-active": String(active),
+        style: { "--wslb-accent": accent },
+        onClick: () => handleSelectDistro(item.name)
+      }, [
+        h("span", { key: "c", className: "wslb-dot", "data-state": running ? "running" : ready ? "idle" : "error" }),
+        h("span", { key: "n" }, item.name),
+        h("span", {
+          key: "p",
+          className: "wslb-pill",
+          "data-tone": running ? "ok" : ready ? "warn" : void 0,
+          style: { padding: "0 5px", fontSize: "10px" }
+        }, pill)
+      ]);
+    })),
+    dirError ? h("div", { key: "err", className: "wslb-error" }, dirError) : null,
+    checkingDistro ? h("div", { className: "wslb-dir-empty", key: "checking" }, t("wslChecking")) : !distroReady ? h("div", { className: "wslb-win-box", key: "setup" }, [
+      h(WslIcon, { key: "ic", size: 30 }),
+      h("div", { key: "st", style: { fontSize: "14px", fontWeight: 600 } }, t("wslNotReadyTitle", { distro: distro ?? "WSL" })),
+      h("div", { key: "sd", className: "wslb-desc" }, t("wslNotReadyDesc", { distro: distro ?? "WSL" })),
+      probeMeta,
+      deploying ? h("div", { key: "dh", className: "wslb-desc" }, t("wslDeployingHint", { distro: distro ?? "WSL" })) : h("button", {
+        key: "dep",
+        type: "button",
+        className: "wslb-btn",
+        "data-primary": "true",
+        disabled: !distro || deploying,
+        onClick: () => void handleDeployHost()
+      }, t("wslDeployBtn")),
+      h("div", { key: "hint", className: "wslb-desc", style: { fontSize: "12px" } }, t("wslNotReadyHint")),
+      h("div", { key: "more", className: "wslb-desc", style: { fontSize: "12px" } }, t("wslUnavailableHint"))
+    ]) : [
+      h("form", {
+        key: "pbar",
+        className: "wslb-path-bar",
+        onSubmit: (e) => {
+          e.preventDefault();
+          if (distro) void loadDirectory(distro, pathInput, showHidden);
+        }
+      }, [
+        h("button", {
+          key: "home",
+          type: "button",
+          className: "wslb-btn",
+          onClick: () => distro && void loadDirectory(distro, homePath || "~", showHidden)
+        }, "~"),
+        h("button", {
+          key: "root",
+          type: "button",
+          className: "wslb-btn",
+          onClick: () => distro && void loadDirectory(distro, "/", showHidden)
+        }, "/"),
+        h("button", {
+          key: "up",
+          type: "button",
+          className: "wslb-btn",
+          disabled: parentPath === null,
+          onClick: () => distro && parentPath && void loadDirectory(distro, parentPath, showHidden)
+        }, t("wslUp")),
+        h("input", {
+          key: "inp",
+          type: "text",
+          className: "wslb-input wslb-path-input",
+          value: pathInput,
+          placeholder: t("wslPathPlaceholder"),
+          onChange: (e) => setPathInput(e.target.value)
+        }),
+        h("button", { key: "go", type: "submit", className: "wslb-btn" }, t("wslGo")),
+        h("button", {
+          key: "mk",
+          type: "button",
+          className: "wslb-btn",
+          onClick: () => setCreatingFolder((v) => !v)
+        }, `+ ${t("wslNewFolder")}`)
+      ]),
+      creatingFolder ? h("div", { key: "mkrow", className: "wslb-path-bar" }, [
+        h("input", {
+          key: "mki",
+          type: "text",
+          className: "wslb-input wslb-path-input",
+          autoFocus: true,
+          value: newFolderName,
+          placeholder: t("wslFolderNamePlaceholder"),
+          onChange: (e) => setNewFolderName(e.target.value),
+          onKeyDown: (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void handleCreateFolder();
+            }
+          }
+        }),
+        h("button", { key: "mkok", type: "button", className: "wslb-btn", "data-primary": "true", onClick: () => void handleCreateFolder() }, t("wslCreate")),
+        h("button", { key: "mkc", type: "button", className: "wslb-btn", onClick: () => setCreatingFolder(false) }, t("wslCancel"))
+      ]) : null,
+      h("div", { key: "list", className: "wslb-dir-list" }, loadingDir ? h("div", { className: "wslb-dir-empty" }, t("wslLoadingDir")) : entries.length === 0 ? h("div", { className: "wslb-dir-empty" }, t("wslEmptyDir")) : entries.map((entry) => h("button", {
+        key: entry.path,
+        type: "button",
+        className: "wslb-dir-item",
+        onClick: () => distro && void loadDirectory(distro, entry.path, showHidden)
+      }, [
+        h(FolderSvg, { key: "ic", color: selectedColor }),
+        h("span", { key: "nm", style: { flex: "1 1 auto", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, entry.name),
+        entry.isSymlink ? h("span", { key: "sl", className: "wslb-pill" }, "\u2192") : null
+      ]))),
+      h("div", { key: "opts", className: "wslb-row" }, [
+        h("label", { key: "hid", className: "wslb-check", style: { fontSize: "12px" } }, [
+          h("input", {
+            key: "cb",
+            type: "checkbox",
+            checked: showHidden,
+            onChange: (e) => {
+              const next = e.target.checked;
+              setShowHidden(next);
+              if (distro) void loadDirectory(distro, curPath, next);
+            }
+          }),
+          h("span", { key: "lb" }, t("wslShowHidden"))
+        ]),
+        h("span", { key: "native-hint", className: "wslb-unc" }, t("wslNativeRunHint", { distro: distro ?? "WSL", path: pathInput || curPath }))
+      ])
+    ]
+  ];
+  return h(React.Fragment, null, [
+    h("style", { key: "css" }, wsl_bridge_default),
+    h("div", { className: "wslb-modal-body", key: "body-wsl" }, wslPane),
+    h("div", { className: "wslb-modal-foot", key: "foot-wsl" }, [
+      h("button", {
+        key: "cancel",
+        type: "button",
+        className: "wslb-btn",
+        disabled: busy || submitting,
+        onClick: () => onCancel()
+      }, t("wslCancel")),
+      h("button", {
+        key: "confirm",
+        type: "button",
+        className: "wslb-btn",
+        "data-primary": "true",
+        disabled: !distro || !distroReady || busy || submitting || loadingDir || deploying,
+        onClick: () => void handleAddWsl()
+      }, submitting ? t("wslAdding") : t("wslAddBtn"))
+    ])
+  ]);
+}
 function WslDirectoryFlow({
   open,
   busy,
@@ -636,6 +1059,8 @@ function WslDirectoryFlow({
   const data = store.data;
   const settings = data?.settings ?? {};
   const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
+  const providers = useRemoteProviders();
+  const extraProviders = providers.filter((p) => p.id !== "wsl" && typeof p.DirectoryTab === "function");
   const [tab, setTab] = React.useState("wsl");
   const [loadingDistros, setLoadingDistros] = React.useState(false);
   const [distro, setDistro] = React.useState(null);
@@ -1008,41 +1433,61 @@ function WslDirectoryFlow({
             className: "wslb-seg-btn",
             "data-active": String(tab === "wsl"),
             onClick: () => setTab("wsl")
-          }, t("modeWsl"))
+          }, t("modeWsl")),
+          ...extraProviders.map((prov) => h("button", {
+            key: prov.id,
+            type: "button",
+            className: "wslb-seg-btn",
+            "data-active": String(tab === prov.id),
+            onClick: () => setTab(prov.id)
+          }, prov.getTabLabel?.() ?? prov.id))
         ]) : null
       ]),
-      tab === "windows" ? h("div", { className: "wslb-modal-body", key: "body-win" }, [
-        h("div", { className: "wslb-win-box", key: "box" }, [
-          h(FolderSvg, { key: "ic", size: 28 }),
-          h("div", { key: "wt", style: { fontSize: "14px", fontWeight: 600 } }, t("winPromptTitle")),
-          h("div", { key: "wd", className: "wslb-desc" }, t("winPromptDesc")),
+      tab === "windows" ? [
+        h("div", { className: "wslb-modal-body", key: "body-win" }, [
+          h("div", { className: "wslb-win-box", key: "box" }, [
+            h(FolderSvg, { key: "ic", size: 28 }),
+            h("div", { key: "wt", style: { fontSize: "14px", fontWeight: 600 } }, t("winPromptTitle")),
+            h("div", { key: "wd", className: "wslb-desc" }, t("winPromptDesc")),
+            h("button", {
+              key: "pick",
+              type: "button",
+              className: "wslb-btn",
+              "data-primary": "true",
+              disabled: pickingNative || busy,
+              onClick: () => void handlePickWindows()
+            }, pickingNative ? t("winPicking") : t("winPickBtn"))
+          ])
+        ]),
+        h("div", { className: "wslb-modal-foot", key: "foot-win" }, [
           h("button", {
-            key: "pick",
+            key: "cancel",
+            type: "button",
+            className: "wslb-btn",
+            disabled: busy || submitting,
+            onClick: () => onCancel()
+          }, t("wslCancel"))
+        ])
+      ] : tab !== "wsl" && extraProviders.some((p) => p.id === tab) ? h(extraProviders.find((p) => p.id === tab).DirectoryTab, { key: `prov-${tab}`, open, busy, onCancel }) : [
+        h("div", { className: "wslb-modal-body", key: "body-wsl" }, wslPane),
+        h("div", { className: "wslb-modal-foot", key: "foot-wsl" }, [
+          h("button", {
+            key: "cancel",
+            type: "button",
+            className: "wslb-btn",
+            disabled: busy || submitting,
+            onClick: () => onCancel()
+          }, t("wslCancel")),
+          h("button", {
+            key: "confirm",
             type: "button",
             className: "wslb-btn",
             "data-primary": "true",
-            disabled: pickingNative || busy,
-            onClick: () => void handlePickWindows()
-          }, pickingNative ? t("winPicking") : t("winPickBtn"))
+            disabled: !distro || !distroReady || busy || submitting || loadingDir || deploying,
+            onClick: () => void handleAddWsl()
+          }, submitting ? t("wslAdding") : t("wslAddBtn"))
         ])
-      ]) : h("div", { className: "wslb-modal-body", key: "body-wsl" }, wslPane),
-      h("div", { className: "wslb-modal-foot", key: "foot" }, [
-        h("button", {
-          key: "cancel",
-          type: "button",
-          className: "wslb-btn",
-          disabled: busy || submitting,
-          onClick: () => onCancel()
-        }, t("wslCancel")),
-        tab === "wsl" ? h("button", {
-          key: "confirm",
-          type: "button",
-          className: "wslb-btn",
-          "data-primary": "true",
-          disabled: !distro || !distroReady || busy || submitting || loadingDir || deploying,
-          onClick: () => void handleAddWsl()
-        }, submitting ? t("wslAdding") : t("wslAddBtn")) : null
-      ])
+      ]
     ])
   ]);
   return ReactDOM.createPortal(modal, document.body);
@@ -1478,6 +1923,8 @@ function WslHeroWorkspacePicker({
   const data = store.data;
   const showBadge = data?.settings?.showDistroBadge !== false;
   const wsSnap = useNativeWorkspaces(context);
+  const providers = useRemoteProviders();
+  const extraProviders = providers.filter((p) => p.id !== "wsl" && typeof p.getHeroItems === "function");
   const menuRef = React.useRef(null);
   const [pos, setPos] = React.useState(null);
   const [flowOpen, setFlowOpen] = React.useState(false);
@@ -1600,6 +2047,11 @@ function WslHeroWorkspacePicker({
       setPickingFolder(false);
     }
   };
+  const extraSections = extraProviders.map((prov) => ({
+    id: prov.id,
+    heading: prov.getSectionLabel?.() ?? prov.id,
+    items: prov.getHeroItems?.() ?? []
+  })).filter((sec) => sec.items.length > 0);
   const menuEl = open && pos !== null && typeof document !== "undefined" && document.body != null ? ReactDOM.createPortal(
     h("div", {
       ref: menuRef,
@@ -1673,7 +2125,42 @@ function WslHeroWorkspacePicker({
               borderColor: `color-mix(in srgb, ${item.color} 32%, transparent)`
             }
           }, item.distro) : null
-        ]))
+        ])),
+        ...extraSections.flatMap((sec) => [
+          h("div", { key: `div-${sec.id}`, className: "wslb-hero-menu-divider" }),
+          h("div", { key: `sec-${sec.id}`, className: "wslb-hero-menu-section" }, sec.heading),
+          ...sec.items.map((item) => h("button", {
+            key: `${sec.id}:${item.key}`,
+            type: "button",
+            role: "menuitem",
+            className: "wslb-hero-menu-item",
+            "data-busy": String(Boolean(item.busy)),
+            title: item.tooltip || item.path || item.title,
+            disabled: pickingFolder || Boolean(item.busy),
+            onClick: () => {
+              if (item.busy) return;
+              onClose?.();
+              item.onSelect?.();
+            }
+          }, [
+            h("span", { key: "ic", className: "wslb-hero-menu-icon", style: { color: item.color } }, [
+              h(FolderSvg, { key: "f", size: 15, color: item.color })
+            ]),
+            h("span", { key: "lb", className: "wslb-hero-menu-label" }, [
+              h("span", { key: "t", className: "wslb-hero-menu-title" }, item.title)
+            ]),
+            item.busy ? h(SpinnerSvg, { key: "sp", size: 12, className: "wslb-sb-spinner" }) : null,
+            item.showBadge && item.badge ? h("span", {
+              key: "bg",
+              className: "wslb-sb-badge",
+              style: {
+                color: item.color,
+                background: `color-mix(in srgb, ${item.color} 14%, transparent)`,
+                borderColor: `color-mix(in srgb, ${item.color} 32%, transparent)`
+              }
+            }, item.badge) : null
+          ]))
+        ])
       ]),
       h("div", { key: "foot-div", className: "wslb-hero-menu-divider" }),
       h("button", {
@@ -2708,7 +3195,10 @@ function installGuestEmbedBridge(context) {
     } catch {
     }
   };
+  let disposed = false;
   let pendingNav = null;
+  let navInProgress = false;
+  let navFlushTimer = null;
   if (query.sessionId) {
     pendingNav = { type: "select-session", sessionId: query.sessionId, workspaceId: query.workspaceId, path: query.path };
   } else if (query.workspaceId || query.path) {
@@ -2727,51 +3217,37 @@ function installGuestEmbedBridge(context) {
     }
     return null;
   };
-  const executeNavigation = (cmd) => {
+  const resolveNavigationPlan = (cmd) => {
     const workspacesSvc = getService2(context, "workspaces");
     const sessionsSvc = getService2(context, "sessions");
     const uiWorkspace = getService2(context, "uiWorkspace");
     const layout = getService2(context, "layout");
-    if (workspacesSvc?.list === void 0 || uiWorkspace === void 0) return false;
+    if (workspacesSvc?.list === void 0 || uiWorkspace === void 0) {
+      return { status: "wait" };
+    }
     const wsSnap = workspacesSvc.list.getSnapshot?.() ?? { phase: "idle", items: [], archivedSessionIds: [] };
     const sessSnap = sessionsSvc?.list?.getSnapshot?.() ?? { phase: "ready", ids: [], byId: {} };
     if (cmd.type === "select-session" && typeof cmd.sessionId === "string" && cmd.sessionId !== "") {
-      if (sessSnap.phase !== "ready" && sessSnap.byId?.[cmd.sessionId] === void 0) return false;
-      try {
-        layout?.selectPanel?.(null);
-      } catch {
+      if (sessSnap.phase !== "ready" && sessSnap.byId?.[cmd.sessionId] === void 0) {
+        return { status: "wait" };
       }
-      try {
-        uiWorkspace.openSession?.(cmd.sessionId);
-        return true;
-      } catch {
-        return false;
-      }
+      return { status: "run", kind: "open-session", sessionId: cmd.sessionId, uiWorkspace, layout };
     }
-    if (wsSnap.phase !== "ready" && (wsSnap.items?.length ?? 0) === 0) return false;
+    if (wsSnap.phase !== "ready" && (wsSnap.items?.length ?? 0) === 0) {
+      return { status: "wait" };
+    }
     const target = findWorkspace(wsSnap.items, cmd.workspaceId, cmd.path);
     if (target === null) {
-      return wsSnap.phase === "ready";
-    }
-    try {
-      layout?.selectPanel?.(null);
-    } catch {
+      return wsSnap.phase === "ready" ? { status: "drop" } : { status: "wait" };
     }
     if (cmd.type === "new-session") {
-      try {
-        if (typeof uiWorkspace.openWorkspace === "function") {
-          void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {
-          });
-        } else {
-          uiWorkspace.startSession?.(target.workspaceId);
-        }
-        return true;
-      } catch {
-        return false;
-      }
+      return { status: "run", kind: "new-session", workspaceId: target.workspaceId, uiWorkspace, layout };
+    }
+    const candidateIds = Array.isArray(target.sessionIds) ? target.sessionIds : [];
+    if (candidateIds.length > 0 && sessSnap.phase !== "ready") {
+      return { status: "wait" };
     }
     const archived = new Set(Array.isArray(wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : []);
-    const candidateIds = Array.isArray(target.sessionIds) ? target.sessionIds : [];
     const byId = sessSnap.byId ?? {};
     let bestSession = null;
     let bestTs = -1;
@@ -2785,22 +3261,55 @@ function installGuestEmbedBridge(context) {
         bestTs = ts;
       }
     }
+    if (bestSession !== null && typeof uiWorkspace.openSession === "function") {
+      return { status: "run", kind: "open-session", sessionId: bestSession, uiWorkspace, layout };
+    }
+    return { status: "run", kind: "open-workspace", workspaceId: target.workspaceId, uiWorkspace, layout };
+  };
+  const runNavigationPlan = (plan) => {
     try {
-      if (bestSession !== null && typeof uiWorkspace.openSession === "function") {
-        uiWorkspace.openSession(bestSession);
-      } else if (typeof uiWorkspace.openWorkspace === "function") {
-        void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {
-        });
-      }
-      return true;
+      plan.layout?.selectPanel?.(null);
     } catch {
-      return false;
+    }
+    if (plan.kind === "open-session") {
+      plan.uiWorkspace.openSession?.(plan.sessionId);
+      return;
+    }
+    if (plan.kind === "new-session") {
+      if (typeof plan.uiWorkspace.openWorkspace === "function") {
+        void plan.uiWorkspace.openWorkspace(plan.workspaceId).catch(() => {
+        });
+      } else {
+        plan.uiWorkspace.startSession?.(plan.workspaceId);
+      }
+      return;
+    }
+    if (plan.kind === "open-workspace" && typeof plan.uiWorkspace.openWorkspace === "function") {
+      void plan.uiWorkspace.openWorkspace(plan.workspaceId).catch(() => {
+      });
     }
   };
+  const scheduleNavFlush = () => {
+    if (disposed || pendingNav === null || navFlushTimer !== null) return;
+    navFlushTimer = setTimeout(() => {
+      navFlushTimer = null;
+      if (!disposed) flushPendingNav();
+    }, 0);
+  };
   const flushPendingNav = () => {
-    if (pendingNav === null) return;
-    if (executeNavigation(pendingNav)) {
-      pendingNav = null;
+    if (disposed || pendingNav === null || navInProgress) return;
+    const cmd = pendingNav;
+    const plan = resolveNavigationPlan(cmd);
+    if (plan.status === "wait") return;
+    pendingNav = null;
+    if (plan.status === "drop") return;
+    navInProgress = true;
+    try {
+      runNavigationPlan(plan);
+    } catch {
+    } finally {
+      navInProgress = false;
+      if (pendingNav !== null) scheduleNavFlush();
     }
   };
   let lastDigest = "";
@@ -2860,14 +3369,16 @@ function installGuestEmbedBridge(context) {
     postToParent(payload);
   };
   const scheduleSync = () => {
-    flushPendingNav();
+    if (disposed) return;
+    if (pendingNav !== null) scheduleNavFlush();
     if (syncTimer !== null) return;
     syncTimer = setTimeout(() => {
       syncTimer = null;
-      emitStateSync(false);
+      if (!disposed) emitStateSync(false);
     }, 100);
   };
   const onMessage = (event) => {
+    if (disposed) return;
     if (!isTrustedEmbedOrigin(event?.origin)) return;
     const data = event?.data;
     if (data === null || typeof data !== "object" || data.source !== MSG_SOURCE_CONTROLLER) return;
@@ -2883,7 +3394,9 @@ function installGuestEmbedBridge(context) {
     if (data.type === "select-workspace" || data.type === "select-session" || data.type === "new-session") {
       pendingNav = data;
       flushPendingNav();
-      setTimeout(() => emitStateSync(true), 180);
+      setTimeout(() => {
+        if (!disposed) emitStateSync(true);
+      }, 180);
     }
   };
   if (typeof window?.addEventListener === "function") {
@@ -2895,7 +3408,15 @@ function installGuestEmbedBridge(context) {
   postToParent({ type: "ready" });
   scheduleSync();
   return () => {
-    if (syncTimer !== null) clearTimeout(syncTimer);
+    disposed = true;
+    if (navFlushTimer !== null) {
+      clearTimeout(navFlushTimer);
+      navFlushTimer = null;
+    }
+    if (syncTimer !== null) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
     if (typeof window?.removeEventListener === "function") {
       window.removeEventListener("message", onMessage);
     }
@@ -3469,6 +3990,51 @@ var index_default = {
       label: () => makeTranslate(context)("sectionTitle")
     }, WslIcon));
     if (!isController) return;
+    const WslDirectoryTabBound = withTranslate(context, WslDirectoryTab, { openWslWorkspace });
+    context.effect(() => registerRemoteProvider({
+      id: "wsl",
+      order: 10,
+      getTabLabel: () => makeTranslate(context)("modeWsl"),
+      getSectionLabel: () => makeTranslate(context)("sbHeading"),
+      DirectoryTab: WslDirectoryTabBound,
+      subscribe: (listener) => {
+        storeListeners.add(listener);
+        return () => {
+          storeListeners.delete(listener);
+        };
+      },
+      getHeroItems: () => {
+        const store = getSharedState();
+        const data = store.data;
+        const t = makeTranslate(context);
+        const showBadge = data?.settings?.showDistroBadge !== false;
+        const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
+        const distroNames = new Set(visibleDistros.map((d) => d.name));
+        for (const key of Object.keys(data?.wslWorkspaces ?? {})) distroNames.add(key);
+        for (const key of Object.keys(store.guestLiveByDistro ?? {})) distroNames.add(key);
+        const out = [];
+        for (const distro of distroNames) {
+          const distroInfo = (data?.distros ?? []).find((d) => d.name === distro);
+          if (distroInfo?.hidden) continue;
+          const distroBusy = isDistroConnecting(store, distroInfo, distro);
+          const wsList = workspacesForDistro(store, distro);
+          for (const ws of wsList) {
+            out.push({
+              key: workspaceKey(distro, ws.path),
+              badge: distro,
+              showBadge,
+              color: colorForDistro(data, distro),
+              title: ws.title || ws.path,
+              path: ws.path,
+              busy: distroBusy,
+              tooltip: distroBusy ? `${distro}:${ws.path} \xB7 ${t("sbConnecting")}` : `${distro}:${ws.path}`,
+              onSelect: () => newWslSession(distro, { workspaceId: ws.workspaceId ?? null, path: ws.path })
+            });
+          }
+        }
+        return out;
+      }
+    }), "dsh-workbench-wsl-bridge: remote provider registry");
     const desktopPicker = globalThis.__DSH_DIRECTORY_PICKER__;
     const nativePick = desktopPicker !== void 0 && typeof desktopPicker.pick === "function" ? () => desktopPicker.pick() : () => context.uiWorkspace.pickDirectory();
     const HeroWorkspacePicker = withTranslate(context, WslHeroWorkspacePicker, {

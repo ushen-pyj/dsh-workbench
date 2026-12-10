@@ -635,6 +635,152 @@ test('guest-embed installs frameless CSS, handles postMessage navigation, and em
   }
 })
 
+test('guest-embed avoids re-entrant recursion when openSession synchronously notifies sessions.list subscribers', async () => {
+  const messageListeners = []
+  const styleNodes = []
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevBoot = globalThis.__DSH_WORKBENCH_WSL_BRIDGE__
+
+  const parentWin = { postMessage() {} }
+  const fakeWindow = {
+    location: {
+      search: '',
+      hash: '#wslb_embed=1&wslb_parent_origin=dsh-app%3A%2F%2Fapp',
+    },
+    parent: parentWin,
+    top: parentWin,
+    addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn) },
+    removeEventListener(type, fn) {
+      const idx = messageListeners.indexOf(fn)
+      if (idx >= 0) messageListeners.splice(idx, 1)
+    },
+  }
+  fakeWindow.self = fakeWindow
+
+  const dataset = {}
+  const fakeDocument = {
+    documentElement: { dataset },
+    head: {
+      appendChild(node) { node.parentNode = fakeDocument.head; styleNodes.push(node) },
+      removeChild(node) {
+        const idx = styleNodes.indexOf(node)
+        if (idx >= 0) styleNodes.splice(idx, 1)
+        node.parentNode = null
+      },
+    },
+    getElementById: (id) => styleNodes.find((n) => n.id === id) ?? null,
+    createElement: () => ({ id: '', textContent: '', parentNode: null }),
+  }
+
+  globalThis.window = fakeWindow
+  globalThis.document = fakeDocument
+  globalThis.__DSH_WORKBENCH_WSL_BRIDGE__ = { mode: 'guest', guestDistro: 'Ubuntu' }
+
+  try {
+    const { installGuestEmbedBridge } = await import('../plugins/wsl-bridge/src/client/features/guest-embed.js')
+    const wsSubscribers = new Set()
+    const sessSubscribers = new Set()
+    const openedSessions = []
+    const openedWorkspaces = []
+    let notifyingSessions = false
+    let reentrantOpenCount = 0
+
+    let wsSnap = {
+      phase: 'ready',
+      archivedSessionIds: [],
+      items: [{ workspaceId: 'ws-1', path: '/home/dev/mercury', title: 'mercury', sessionIds: ['s-1'] }],
+    }
+    let sessSnap = {
+      phase: 'pending',
+      ids: [],
+      byId: {},
+    }
+
+    const notifySessions = () => {
+      notifyingSessions = true
+      try {
+        for (const fn of [...sessSubscribers]) fn()
+      } finally {
+        notifyingSessions = false
+      }
+    }
+
+    const context = {
+      workspaces: {
+        list: {
+          getSnapshot: () => wsSnap,
+          subscribe: (fn) => { wsSubscribers.add(fn); return () => wsSubscribers.delete(fn) },
+        },
+      },
+      sessions: {
+        list: {
+          getSnapshot: () => sessSnap,
+          subscribe: (fn) => { sessSubscribers.add(fn); return () => sessSubscribers.delete(fn) },
+        },
+      },
+      uiWorkspace: {
+        openSession(id) {
+          if (notifyingSessions) reentrantOpenCount += 1
+          openedSessions.push(id)
+          assert.ok(openedSessions.length <= 5, 'openSession must not recurse infinitely')
+          // Real DSH `sessions.retain` synchronously updates `retainedBy.mainView` and notifies `sessions.list`.
+          if (sessSnap.byId[id]) {
+            sessSnap = {
+              ...sessSnap,
+              byId: {
+                ...sessSnap.byId,
+                [id]: { ...sessSnap.byId[id], retainedBy: { mainView: 1 } },
+              },
+            }
+          }
+          notifySessions()
+        },
+        openWorkspace: async (id) => { openedWorkspaces.push(id) },
+      },
+      layout: { selectPanel: () => {} },
+    }
+
+    const dispose = installGuestEmbedBridge(context)
+
+    // 1. select-workspace while sessions.list is still pending must wait instead of opening a blank session
+    for (const fn of messageListeners) {
+      fn({ origin: 'dsh-app://app', data: { source: 'dsh-workbench-wsl-controller', type: 'select-workspace', workspaceId: 'ws-1' } })
+    }
+    assert.deepEqual(openedWorkspaces, [])
+    assert.deepEqual(openedSessions, [])
+
+    // 2. When sessions.list becomes ready, navigation flushes asynchronously outside the store notification
+    sessSnap = {
+      phase: 'ready',
+      ids: ['s-1'],
+      byId: {
+        's-1': { id: 's-1', title: '询问模型与当前系统信息', blank: false, running: false, updatedAt: 200, retainedBy: {} },
+      },
+    }
+    notifySessions()
+    assert.deepEqual(openedSessions, [], 'must defer navigation out of synchronous store subscriber callback')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(openedSessions, ['s-1'])
+    assert.equal(reentrantOpenCount, 0)
+    assert.deepEqual(openedWorkspaces, [])
+
+    // 3. Direct select-session once ready must invoke openSession exactly once despite synchronous subscriber notification
+    for (const fn of messageListeners) {
+      fn({ origin: 'dsh-app://app', data: { source: 'dsh-workbench-wsl-controller', type: 'select-session', sessionId: 's-1' } })
+    }
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(openedSessions, ['s-1', 's-1'])
+    assert.equal(reentrantOpenCount, 0)
+
+    dispose()
+  } finally {
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.__DSH_WORKBENCH_WSL_BRIDGE__ = prevBoot
+  }
+})
+
 test('wsl-bridge client auto-connects existing WSL workspaces on boot, blocks sidebar clicks with loading animation until ready, and enables instant open', async () => {
   const code = readFileSync(resolve('plugins/wsl-bridge/client.js'), 'utf8')
   let spec = null

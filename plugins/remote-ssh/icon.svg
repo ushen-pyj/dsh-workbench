@@ -1,0 +1,12 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Remote SSH">
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#0f2942"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="none" stroke="#0ea5e9" stroke-width="2"/>
+  <rect x="11" y="14" width="42" height="14" rx="4" fill="#173d60" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="18" cy="21" r="2.2" fill="#34d399"/>
+  <circle cx="25" cy="21" r="2.2" fill="#38bdf8"/>
+  <path d="M33 21 H46" stroke="#bae6fd" stroke-width="2" stroke-linecap="round"/>
+  <rect x="11" y="34" width="42" height="16" rx="4" fill="#102a43" stroke="#0ea5e9" stroke-width="1.6"/>
+  <path d="M18 40 L23 42.5 L18 45" fill="none" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M27 45 H38" stroke="#e0f2fe" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="46" cy="42" r="2.6" fill="#0ea5e9"/>
+</svg>

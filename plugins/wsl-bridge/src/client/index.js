@@ -8,6 +8,7 @@
  *   in `shell.overlay` so switching workspaces never reloads.
  */
 import { React, h } from '../../../../shared/client/react.js'
+import { registerRemoteProvider } from '../../../../shared/client/remote-registry.js'
 import {
   api,
   bootInfo,
@@ -15,13 +16,17 @@ import {
   ensureDistroMounted,
   expectedFrameKey,
   getSharedState,
+  isDistroConnecting,
   PANEL_ID,
   refreshState,
   sendFrameCommand,
   setDistroConnecting,
   setSharedState,
+  storeListeners,
+  workspaceKey,
+  workspacesForDistro,
 } from './api.js'
-import { WslDirectoryFlow } from './components/directory-flow.js'
+import { WslDirectoryFlow, WslDirectoryTab } from './components/directory-flow.js'
 import { WslFramePool } from './components/frame-pool.js'
 import { WslHeroWorkspacePicker } from './components/hero-workspace-picker.js'
 import { WslIcon } from './components/icons.js'
@@ -29,7 +34,7 @@ import { WslSettingsPage } from './components/settings-page.js'
 import { WslSidebarPortal } from './components/sidebar-workspaces.js'
 import { WslWorkbenchPanel } from './components/workbench-panel.js'
 import { installGuestEmbedBridge } from './features/guest-embed.js'
-import { extractWslDistroFromPath, installWorkspaceIconStyler, WSL_PATH_RE } from './features/icon-styler.js'
+import { colorForDistro, extractWslDistroFromPath, installWorkspaceIconStyler, WSL_PATH_RE } from './features/icon-styler.js'
 import { makeTranslate, withTranslate } from './i18n/index.js'
 
 export default {
@@ -316,6 +321,52 @@ export default {
     }, WslIcon))
 
     if (!isController) return
+
+    // Register WSL in the shared remote-provider registry so wsl-bridge and remote-ssh coexist cleanly.
+    const WslDirectoryTabBound = withTranslate(context, WslDirectoryTab, { openWslWorkspace })
+    context.effect(() => registerRemoteProvider({
+      id: 'wsl',
+      order: 10,
+      getTabLabel: () => makeTranslate(context)('modeWsl'),
+      getSectionLabel: () => makeTranslate(context)('sbHeading'),
+      DirectoryTab: WslDirectoryTabBound,
+      subscribe: (listener) => {
+        storeListeners.add(listener)
+        return () => { storeListeners.delete(listener) }
+      },
+      getHeroItems: () => {
+        const store = getSharedState()
+        const data = store.data
+        const t = makeTranslate(context)
+        const showBadge = data?.settings?.showDistroBadge !== false
+        const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden)
+        const distroNames = new Set(visibleDistros.map((d) => d.name))
+        for (const key of Object.keys(data?.wslWorkspaces ?? {})) distroNames.add(key)
+        for (const key of Object.keys(store.guestLiveByDistro ?? {})) distroNames.add(key)
+
+        const out = []
+        for (const distro of distroNames) {
+          const distroInfo = (data?.distros ?? []).find((d) => d.name === distro)
+          if (distroInfo?.hidden) continue
+          const distroBusy = isDistroConnecting(store, distroInfo, distro)
+          const wsList = workspacesForDistro(store, distro)
+          for (const ws of wsList) {
+            out.push({
+              key: workspaceKey(distro, ws.path),
+              badge: distro,
+              showBadge,
+              color: colorForDistro(data, distro),
+              title: ws.title || ws.path,
+              path: ws.path,
+              busy: distroBusy,
+              tooltip: distroBusy ? `${distro}:${ws.path} · ${t('sbConnecting')}` : `${distro}:${ws.path}`,
+              onSelect: () => newWslSession(distro, { workspaceId: ws.workspaceId ?? null, path: ws.path }),
+            })
+          }
+        }
+        return out
+      },
+    }), 'dsh-workbench-wsl-bridge: remote provider registry')
 
     // 4. Shadow the hero workspace picker so new sessions can directly pick BOTH Windows
     //    and WSL workspaces, and shadow directoryFlow slots so "Add workspace" offers both.

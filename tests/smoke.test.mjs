@@ -252,3 +252,60 @@ test('wsl-bridge client bundle loads and registers slots', () => {
   const items = wslMenu.resolve({ distro: 'Ubuntu', workspaceId: 'ws-1', path: '/home/dev/app', title: 'app' })
   assert.ok(items.some((it) => it.id === 'delete-wsl-workspace' && it.danger === true && it.icon?.key === 'workspace.delete'))
 })
+
+test('remote-ssh host bundle exports contract, mounts cleanly, and does not monkey-patch local shell', async () => {
+  const mod = await import('../plugins/remote-ssh/index.js')
+  assert.deepEqual(mod.inject, [])
+  assert.equal(typeof mod.apply, 'function')
+  assert.equal(typeof mod.parseSshConfig, 'function')
+  assert.equal(typeof mod.parseSshTargetInput, 'function')
+  assert.equal(typeof mod.buildSshArgs, 'function')
+
+  const host = createStubHostCtx()
+  const origExecute = host.shell.execute
+  const origSpawnTerminal = host.subprocess.spawnTerminal
+  mod.apply(host.ctx, { autoConnectOnBoot: false })
+  assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/remote-ssh'))
+  assert.ok(host.registeredRoutes.some((r) => r.kind === 'prefix' && r.path === '/plugin/dsh-workbench/remote-ssh/guest'))
+  assert.equal(host.shell.execute, origExecute, 'remote-ssh must not wrap local ctx.shell.execute')
+  assert.equal(host.subprocess.spawnTerminal, origSpawnTerminal, 'remote-ssh must not wrap local ctx.subprocess.spawnTerminal')
+  host.disposeAll()
+})
+
+test('remote-ssh client bundle loads and registers slots', () => {
+  const { spec, plugin } = loadClientBundle('plugins/remote-ssh/client.js')
+  assert.equal(spec.id, '@dsh-workbench/remote-ssh')
+  assert.equal(typeof plugin.apply, 'function')
+
+  const registeredSlots = []
+  const registeredMenus = []
+  const context = {
+    effect: (fn) => { fn() },
+    locale: { getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
+    workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+    uiWorkspace: { pickDirectory: async () => null },
+    layout: { selectPanel: () => {} },
+    contextMenus: { register: (entry) => { registeredMenus.push(entry); return () => {} } },
+    slots: {
+      inject: (_name, fn) => {
+        const res = fn()
+        if (res && typeof res[Symbol.iterator] === 'function') {
+          for (const _ of res) { /* consume generator */ }
+        }
+      },
+      register: (meta) => { registeredSlots.push(meta); return () => {} },
+    },
+  }
+  plugin.apply(context)
+  assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-remote-ssh'))
+  assert.ok(!registeredSlots.some((s) => s.name === 'sidebar.panellist'), 'Remote SSH workbench must not add a sidebar panel')
+  assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'dsh-workbench-remote-ssh'))
+  assert.ok(registeredSlots.some((s) => s.name === 'shell.overlay' && s.id === 'dsh-workbench-remote-ssh-overlay'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.hero.workspace' && s.priority === -100))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.workspaces.directoryFlow' && s.priority === -100))
+  assert.ok(registeredSlots.some((s) => s.name === 'workspace.picker.directoryFlow' && s.priority === -100))
+  const sshMenu = registeredMenus.find((m) => m.target === 'ssh-workspace')
+  assert.ok(sshMenu !== undefined, 'ssh-workspace right-click context menu must be registered')
+  const items = sshMenu.resolve({ hostId: 'gpu-1', workspaceId: 'ws-1', path: '/home/dev/app', title: 'app' })
+  assert.ok(items.some((it) => it.id === 'delete-ssh-workspace' && it.danger === true && it.icon?.key === 'workspace.delete'))
+})

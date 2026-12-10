@@ -112,7 +112,10 @@ export function installGuestEmbedBridge(context) {
   }
 
   // Pending navigation command while workspaces/sessions stores finish initial sync.
+  let disposed = false
   let pendingNav = null
+  let navInProgress = false
+  let navFlushTimer = null
   if (query.sessionId) {
     pendingNav = { type: 'select-session', sessionId: query.sessionId, workspaceId: query.workspaceId, path: query.path }
   } else if (query.workspaceId || query.path) {
@@ -133,52 +136,47 @@ export function installGuestEmbedBridge(context) {
     return null
   }
 
-  const executeNavigation = (cmd) => {
+  const resolveNavigationPlan = (cmd) => {
     const workspacesSvc = getService(context, 'workspaces')
     const sessionsSvc = getService(context, 'sessions')
     const uiWorkspace = getService(context, 'uiWorkspace')
     const layout = getService(context, 'layout')
-    if (workspacesSvc?.list === undefined || uiWorkspace === undefined) return false
+    if (workspacesSvc?.list === undefined || uiWorkspace === undefined) {
+      return { status: 'wait' }
+    }
 
     const wsSnap = workspacesSvc.list.getSnapshot?.() ?? { phase: 'idle', items: [], archivedSessionIds: [] }
     const sessSnap = sessionsSvc?.list?.getSnapshot?.() ?? { phase: 'ready', ids: [], byId: {} }
 
     if (cmd.type === 'select-session' && typeof cmd.sessionId === 'string' && cmd.sessionId !== '') {
-      if (sessSnap.phase !== 'ready' && sessSnap.byId?.[cmd.sessionId] === undefined) return false
-      try { layout?.selectPanel?.(null) } catch { /* ignore */ }
-      try {
-        uiWorkspace.openSession?.(cmd.sessionId)
-        return true
-      } catch {
-        return false
+      if (sessSnap.phase !== 'ready' && sessSnap.byId?.[cmd.sessionId] === undefined) {
+        return { status: 'wait' }
       }
+      return { status: 'run', kind: 'open-session', sessionId: cmd.sessionId, uiWorkspace, layout }
     }
 
-    if (wsSnap.phase !== 'ready' && (wsSnap.items?.length ?? 0) === 0) return false
+    if (wsSnap.phase !== 'ready' && (wsSnap.items?.length ?? 0) === 0) {
+      return { status: 'wait' }
+    }
     const target = findWorkspace(wsSnap.items, cmd.workspaceId, cmd.path)
     if (target === null) {
       // Wait until workspace list finishes syncing if still loading.
-      return wsSnap.phase === 'ready'
+      return wsSnap.phase === 'ready' ? { status: 'drop' } : { status: 'wait' }
     }
-
-    try { layout?.selectPanel?.(null) } catch { /* ignore */ }
 
     if (cmd.type === 'new-session') {
-      try {
-        if (typeof uiWorkspace.openWorkspace === 'function') {
-          void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {})
-        } else {
-          uiWorkspace.startSession?.(target.workspaceId)
-        }
-        return true
-      } catch {
-        return false
-      }
+      return { status: 'run', kind: 'new-session', workspaceId: target.workspaceId, uiWorkspace, layout }
     }
 
-    // select-workspace: open the most recent non-archived, non-blank session in this workspace, or create/reuse blank.
-    const archived = new Set(Array.isArray(wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : [])
+    // select-workspace: wait for sessions list when the workspace already lists sessions
+    // so we open the most recent non-blank session rather than creating a blank one prematurely.
     const candidateIds = Array.isArray(target.sessionIds) ? target.sessionIds : []
+    if (candidateIds.length > 0 && sessSnap.phase !== 'ready') {
+      return { status: 'wait' }
+    }
+
+    // Open the most recent non-archived, non-blank session in this workspace, or create/reuse blank.
+    const archived = new Set(Array.isArray(wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : [])
     const byId = sessSnap.byId ?? {}
     let bestSession = null
     let bestTs = -1
@@ -193,22 +191,58 @@ export function installGuestEmbedBridge(context) {
       }
     }
 
-    try {
-      if (bestSession !== null && typeof uiWorkspace.openSession === 'function') {
-        uiWorkspace.openSession(bestSession)
-      } else if (typeof uiWorkspace.openWorkspace === 'function') {
-        void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {})
+    if (bestSession !== null && typeof uiWorkspace.openSession === 'function') {
+      return { status: 'run', kind: 'open-session', sessionId: bestSession, uiWorkspace, layout }
+    }
+    return { status: 'run', kind: 'open-workspace', workspaceId: target.workspaceId, uiWorkspace, layout }
+  }
+
+  const runNavigationPlan = (plan) => {
+    try { plan.layout?.selectPanel?.(null) } catch { /* ignore */ }
+    if (plan.kind === 'open-session') {
+      plan.uiWorkspace.openSession?.(plan.sessionId)
+      return
+    }
+    if (plan.kind === 'new-session') {
+      if (typeof plan.uiWorkspace.openWorkspace === 'function') {
+        void plan.uiWorkspace.openWorkspace(plan.workspaceId).catch(() => {})
+      } else {
+        plan.uiWorkspace.startSession?.(plan.workspaceId)
       }
-      return true
-    } catch {
-      return false
+      return
+    }
+    if (plan.kind === 'open-workspace' && typeof plan.uiWorkspace.openWorkspace === 'function') {
+      void plan.uiWorkspace.openWorkspace(plan.workspaceId).catch(() => {})
     }
   }
 
+  const scheduleNavFlush = () => {
+    if (disposed || pendingNav === null || navFlushTimer !== null) return
+    navFlushTimer = setTimeout(() => {
+      navFlushTimer = null
+      if (!disposed) flushPendingNav()
+    }, 0)
+  }
+
   const flushPendingNav = () => {
-    if (pendingNav === null) return
-    if (executeNavigation(pendingNav)) {
-      pendingNav = null
+    if (disposed || pendingNav === null || navInProgress) return
+    const cmd = pendingNav
+    const plan = resolveNavigationPlan(cmd)
+    if (plan.status === 'wait') return
+    // Consume `pendingNav` BEFORE invoking `uiWorkspace.*`: `openSession()`
+    // synchronously retains the session and notifies `sessions.list` subscribers
+    // (`scheduleSync`), which would otherwise re-enter `flushPendingNav()`
+    // recursively until the call stack overflows and leaves `openState` stuck on `'loading'`.
+    pendingNav = null
+    if (plan.status === 'drop') return
+    navInProgress = true
+    try {
+      runNavigationPlan(plan)
+    } catch {
+      /* do not re-queue a failing navigation */
+    } finally {
+      navInProgress = false
+      if (pendingNav !== null) scheduleNavFlush()
     }
   }
 
@@ -283,15 +317,19 @@ export function installGuestEmbedBridge(context) {
   }
 
   const scheduleSync = () => {
-    flushPendingNav()
+    if (disposed) return
+    // Defer pending navigation out of synchronous store subscriber notifications
+    // so `uiWorkspace.openSession()` never mutates `sessions.list` re-entrantly.
+    if (pendingNav !== null) scheduleNavFlush()
     if (syncTimer !== null) return
     syncTimer = setTimeout(() => {
       syncTimer = null
-      emitStateSync(false)
+      if (!disposed) emitStateSync(false)
     }, 100)
   }
 
   const onMessage = (event) => {
+    if (disposed) return
     if (!isTrustedEmbedOrigin(event?.origin)) return
     const data = event?.data
     if (data === null || typeof data !== 'object' || data.source !== MSG_SOURCE_CONTROLLER) return
@@ -308,7 +346,9 @@ export function installGuestEmbedBridge(context) {
     if (data.type === 'select-workspace' || data.type === 'select-session' || data.type === 'new-session') {
       pendingNav = data
       flushPendingNav()
-      setTimeout(() => emitStateSync(true), 180)
+      setTimeout(() => {
+        if (!disposed) emitStateSync(true)
+      }, 180)
     }
   }
 
@@ -324,7 +364,15 @@ export function installGuestEmbedBridge(context) {
   scheduleSync()
 
   return () => {
-    if (syncTimer !== null) clearTimeout(syncTimer)
+    disposed = true
+    if (navFlushTimer !== null) {
+      clearTimeout(navFlushTimer)
+      navFlushTimer = null
+    }
+    if (syncTimer !== null) {
+      clearTimeout(syncTimer)
+      syncTimer = null
+    }
     if (typeof window?.removeEventListener === 'function') {
       window.removeEventListener('message', onMessage)
     }

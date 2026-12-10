@@ -1,4 +1,5 @@
 import { React, ReactDOM, h } from '../../../../../shared/client/react.js'
+import { useRemoteProviders } from '../../../../../shared/client/remote-registry.js'
 import { isDistroConnecting, refreshState, useSharedState, workspaceKey, workspacesForDistro } from '../api.js'
 import { colorForDistro } from '../features/icon-styler.js'
 import CSS from '../styles/wsl-bridge.css'
@@ -89,6 +90,8 @@ export function WslHeroWorkspacePicker({
   const data = store.data
   const showBadge = data?.settings?.showDistroBadge !== false
   const wsSnap = useNativeWorkspaces(context)
+  const providers = useRemoteProviders()
+  const extraProviders = providers.filter((p) => p.id !== 'wsl' && typeof p.getHeroItems === 'function')
   const menuRef = React.useRef(null)
   const [pos, setPos] = React.useState(null)
   const [flowOpen, setFlowOpen] = React.useState(false)
@@ -222,6 +225,14 @@ export function WslHeroWorkspacePicker({
     }
   }
 
+  const extraSections = extraProviders
+    .map((prov) => ({
+      id: prov.id,
+      heading: prov.getSectionLabel?.() ?? prov.id,
+      items: prov.getHeroItems?.() ?? [],
+    }))
+    .filter((sec) => sec.items.length > 0)
+
   const menuEl = open && pos !== null && typeof document !== 'undefined' && document.body != null
     ? ReactDOM.createPortal(
       h('div', {
@@ -308,6 +319,44 @@ export function WslHeroWorkspacePicker({
               }, item.distro)
               : null,
           ])),
+
+          ...extraSections.flatMap((sec) => [
+            h('div', { key: `div-${sec.id}`, className: 'wslb-hero-menu-divider' }),
+            h('div', { key: `sec-${sec.id}`, className: 'wslb-hero-menu-section' }, sec.heading),
+            ...sec.items.map((item) => h('button', {
+              key: `${sec.id}:${item.key}`,
+              type: 'button',
+              role: 'menuitem',
+              className: 'wslb-hero-menu-item',
+              'data-busy': String(Boolean(item.busy)),
+              title: item.tooltip || item.path || item.title,
+              disabled: pickingFolder || Boolean(item.busy),
+              onClick: () => {
+                if (item.busy) return
+                onClose?.()
+                item.onSelect?.()
+              },
+            }, [
+              h('span', { key: 'ic', className: 'wslb-hero-menu-icon', style: { color: item.color } }, [
+                h(FolderSvg, { key: 'f', size: 15, color: item.color }),
+              ]),
+              h('span', { key: 'lb', className: 'wslb-hero-menu-label' }, [
+                h('span', { key: 't', className: 'wslb-hero-menu-title' }, item.title),
+              ]),
+              item.busy ? h(SpinnerSvg, { key: 'sp', size: 12, className: 'wslb-sb-spinner' }) : null,
+              item.showBadge && item.badge
+                ? h('span', {
+                  key: 'bg',
+                  className: 'wslb-sb-badge',
+                  style: {
+                    color: item.color,
+                    background: `color-mix(in srgb, ${item.color} 14%, transparent)`,
+                    borderColor: `color-mix(in srgb, ${item.color} 32%, transparent)`,
+                  },
+                }, item.badge)
+                : null,
+            ])),
+          ]),
         ]),
 
         h('div', { key: 'foot-div', className: 'wslb-hero-menu-divider' }),

@@ -6,6 +6,7 @@ DeepSeek Harness（DSH）插件工作台：一个仓库收纳若干本地开发�
 | --- | --- | --- |
 | [`plugins/cli-bridge`](plugins/cli-bridge/README.md) | `@dsh-workbench/cli-bridge` | 把本机及各 WSL 发行版内已登录的 AI 厂商 CLI（Claude Code、Codex、Google Antigravity、Grok Build）注册为 DSH 可选模型；设置里支持 Windows / WSL 分环境独立管理、查看可用模型、扩展（技能/插件/MCP）与额度，并支持图片输入与过程显示 |
 | [`plugins/wsl-bridge`](plugins/wsl-bridge/README.md) | `@dsh-workbench/wsl-bridge` | WSL 连接：在各 WSL 发行版内一键部署并运行原生 Linux DSH Host（自动同步安装 `cli-bridge`，支持空闲自动休眠）；Windows 统一侧边栏直接展示并打开 WSL 工作区与会话，主视图无壳保活嵌入 Linux DSH Host（零 9P 文件 IO 与逐条 `wsl.exe` 转发）；接管「新加工作区」直选 Windows 或原生 WSL 目录 |
+| [`plugins/remote-ssh`](plugins/remote-ssh/README.md) | `@dsh-workbench/remote-ssh` | SSH 远程连接：原理与 `wsl-bridge` 一致，通过 SSH 在远程 Linux 服务器一键部署并运行原生 Linux DSH Host（自动同步安装 `cli-bridge`，经由 `ssh -L` 本地端口转发安全接入，支持空闲自动休眠）；自动读取 `~/.ssh/config` 与手动管理主机，在统一侧边栏无壳保活嵌入远程工作区，并与 `wsl-bridge` 无缝共存 |
 
 ## 安装到 DSH
 

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SSH 远程连接",
+    "description": "dsh-workbench 插件：为 DeepSeek Harness 提供 Remote SSH 远程开发能力。通过 SSH 自动在远程 Linux 服务器部署并运行原生 Linux DSH Host（完整 Linux bash、Landlock 沙箱、Linux PTY 终端，自动安装 CLI 连接并经由 SSH 端口转发安全接入）；支持自动读取 ~/.ssh/config 与手动管理主机，在统一左侧边栏直接打开并无壳保活嵌入远程工作区。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Remote SSH",
+    "description": "dsh-workbench plugin: Remote SSH development for DeepSeek Harness. Deploys and runs native Linux DSH Hosts on remote SSH Linux servers (native bash, Landlock sandbox, Linux PTY terminal, and remote CLIs via CLI Bridge) over SSH local port forwarding; auto-discovers ~/.ssh/config hosts plus custom hosts, and embeds remote workspaces seamlessly in one unified sidebar.",
+    "detail": "docs/DETAIL.md"
+  }
+}

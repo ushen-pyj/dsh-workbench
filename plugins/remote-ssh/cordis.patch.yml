@@ -1,0 +1,17 @@
+# dsh-workbench · Remote SSH: Remote Linux DSH Host manager over SSH, SSH workspace picker, and distinct workspace icon coloring.
+#
+# Every key below is optional; the values shown are the built-in defaults.
+# - insert:
+#     - id: dsh-workbench-remote-ssh
+#       name: '@dsh-workbench/remote-ssh'
+#       config:
+#         dshVersion: '0.2.2-rc.5'           # @deepseek-ai/dsh version to install on remote Linux servers
+#         nodeVersion: '24.23.0'             # portable Node.js LTS version downloaded if remote lacks Linux Node >= 24.9
+#         portBase: 17920                    # starting local loopback port for SSH tunnels
+#         useSshConfig: true                 # auto-discover hosts from ~/.ssh/config
+#         strictHostKeyChecking: 'accept-new' # 'accept-new' | 'yes' | 'no'
+#         syncCliBridge: true                # auto-install @dsh-workbench/cli-bridge into each remote DSH Host
+#         syncCredentials: true              # copy local ~/.dsh/.credentials.yaml if remote has none
+- insert:
+    - id: dsh-workbench-remote-ssh
+      name: '@dsh-workbench/remote-ssh'

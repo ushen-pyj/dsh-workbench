@@ -433,3 +433,68 @@ test('wsl-bridge WslSettingsPage collapses distro env details by default and exp
   assert.ok(metaText.includes('v22.14.0'), 'expanded WSL details should show Linux Node version')
   assert.ok(metaText.includes('codex'), 'expanded WSL details should show WSL CLIs')
 })
+
+test('remote-ssh SshSettingsPage collapses host env details by default and expands on click', async () => {
+  const mockState = {
+    mode: 'controller',
+    settings: { iconColorMode: 'per-host', showHostBadge: true, defaultPickerTab: 'remember' },
+    hosts: [
+      {
+        id: 'gpu-box',
+        label: 'gpu-box',
+        host: '10.0.0.10',
+        port: 2222,
+        user: 'dev',
+        source: 'manual',
+        hidden: false,
+        hostState: { status: 'stopped', url: null, logs: [] },
+        probe: {
+          ok: true,
+          nodeVersion: 'v24.23.0',
+          dshReady: true,
+          dshVersion: '0.2.2-rc.5',
+          hasCliBridge: true,
+          clis: [{ id: 'claude' }],
+        },
+      },
+    ],
+  }
+
+  let resolveFetch = null
+  const fetchPromise = new Promise((r) => { resolveFetch = r })
+  const { Page, render, reset } = loadSettingsSection('plugins/remote-ssh/client.js', async () => {
+    resolveFetch()
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, state: mockState }),
+    }
+  })
+  await fetchPromise
+  await new Promise((r) => setTimeout(r, 10))
+
+  const wrapped = render(() => Page({}))
+  reset()
+  const Inner = wrapped.type
+  const collapsedTree = render(() => Inner(wrapped.props))
+
+  const cards = collectNodes(collapsedTree, (n) => n.props?.className === 'sshb-card' && n.props?.['data-expanded'] !== undefined)
+  assert.equal(cards.length, 1, 'should render one SSH host card')
+  assert.equal(cards[0].props['data-expanded'], 'false', 'SSH host card must be collapsed by default')
+  assert.equal(collectNodes(cards[0], (n) => n.props?.className === 'sshb-meta-grid').length, 0, 'meta grid must be hidden by default')
+
+  const head = collectNodes(cards[0], (n) => n.props?.className === 'sshb-card-head')[0]
+  assert.ok(head, 'SSH host card header should exist')
+
+  head.props.onClick({ target: { closest: (sel) => (sel.includes('button') ? {} : null) } })
+  const afterBtnClick = render(() => Inner(wrapped.props))
+  assert.equal(collectNodes(afterBtnClick, (n) => n.props?.className === 'sshb-meta-grid').length, 0)
+
+  head.props.onClick({ target: { closest: () => null } })
+  const expandedTree = render(() => Inner(wrapped.props))
+  const metaGrids = collectNodes(expandedTree, (n) => n.props?.className === 'sshb-meta-grid')
+  assert.equal(metaGrids.length, 1, 'meta grid should be visible after click')
+  const metaText = collectText(metaGrids[0]).join(' ')
+  assert.ok(metaText.includes('v24.23.0'), 'expanded SSH details should show Linux Node version')
+  assert.ok(metaText.includes('claude'), 'expanded SSH details should show remote CLIs')
+})
