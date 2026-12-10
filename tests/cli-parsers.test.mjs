@@ -13,7 +13,9 @@ import {
   pickClosestEffortVariant,
 } from '../plugins/cli-bridge/src/host/parsers.js'
 import { createRuntimeContext } from '../plugins/cli-bridge/src/host/runtime-context.js'
+import { createStateController } from '../plugins/cli-bridge/src/host/controller.js'
 import { createDetectionService } from '../plugins/cli-bridge/src/host/detection.js'
+import { BUILTIN, inferSignInFromDiscover, parseSignInProbe } from '../plugins/cli-bridge/src/host/providers.js'
 import { classifyUpdateOutcome, compareSemver, extractSemver } from '../plugins/cli-bridge/src/host/process.js'
 import { blocksToText, buildPrompt, hashMessages, trimTranscriptEntries } from '../plugins/cli-bridge/src/host/prompt.js'
 import { createSessionContinuityStore } from '../plugins/cli-bridge/src/host/session-continuity.js'
@@ -24,6 +26,160 @@ test('parseModelList handles tab-separated output', () => {
     { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
     { id: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
   ])
+})
+
+test('parseModelList ignores Grok unauthenticated/status notices and placeholder default model', () => {
+  const unauthOut = [
+    'You are not authenticated.',
+    '',
+    'Default model: default',
+    '',
+    'Available models:',
+    '  * default (default)',
+  ].join('\n')
+  assert.deepEqual(parseModelList(unauthOut), [])
+
+  const apiKeyOut = [
+    'You are using XAI_API_KEY.',
+    '',
+    'Default model: grok-4.6',
+    '',
+    'Available models:',
+    '  * grok-4.6 (default)',
+    '  - grok-4.5',
+  ].join('\n')
+  assert.deepEqual(parseModelList(apiKeyOut), [
+    { id: 'grok-4.6', name: 'grok-4.6' },
+    { id: 'grok-4.5', name: 'grok-4.5' },
+  ])
+})
+
+test('every built-in provider has a sign-in probe and parseSignInProbe / inferSignInFromDiscover detect logged-out CLIs', () => {
+  for (const provider of BUILTIN) {
+    assert.ok(Array.isArray(provider.probeArgs) && provider.probeArgs.length > 0, `${provider.id} must define probeArgs`)
+    assert.ok(typeof provider.loginHint === 'string' && provider.loginHint.trim() !== '', `${provider.id} must define loginHint`)
+  }
+
+  // Grok `whoami --format json`
+  assert.equal(parseSignInProbe({
+    ok: true,
+    out: JSON.stringify({ status: 'unauthenticated', isAuthenticated: false, message: 'Not logged in' }),
+    err: '',
+  }), false)
+  assert.equal(parseSignInProbe({
+    ok: true,
+    out: JSON.stringify({ status: 'authenticated', isAuthenticated: true, email: 'dev@example.com' }),
+    err: '',
+  }), true)
+  // Grok plain-text `whoami`
+  assert.equal(parseSignInProbe({ ok: true, out: 'Not logged in\n', err: '' }), false)
+  assert.equal(parseSignInProbe({ ok: true, out: 'dev@example.com\n', err: '' }), true)
+
+  // Claude `auth status`
+  assert.equal(parseSignInProbe({ ok: true, out: JSON.stringify({ loggedIn: false }), err: '' }), false)
+  assert.equal(parseSignInProbe({ ok: true, out: JSON.stringify({ loggedIn: true }), err: '' }), true)
+
+  // Codex `login status`
+  assert.equal(parseSignInProbe({ ok: false, out: '', err: 'Not logged in' }), false)
+  assert.equal(parseSignInProbe({ ok: true, out: 'Logged in using ChatGPT\n', err: '' }), true)
+
+  // Antigravity `usage`
+  assert.equal(parseSignInProbe({ ok: false, out: '', err: 'Error: Please sign in to view account usage.' }), false)
+  assert.equal(parseSignInProbe({ ok: true, out: 'Gemini Models\tWeekly Limit Remaining\t80%\n', err: '' }), true)
+
+  // Fallback discovery check even when `grok models` exits with code 0 while unauthenticated
+  assert.equal(inferSignInFromDiscover(
+    { ok: true, out: 'You are not authenticated.\n\nDefault model: default\n\nAvailable models:\n  * default (default)\n', err: '' },
+    [],
+  ), false)
+  assert.equal(inferSignInFromDiscover(
+    { ok: true, out: 'Available models:\n  * default (default)\n', err: '' },
+    [{ id: 'default', name: 'default' }],
+  ), null)
+  assert.equal(inferSignInFromDiscover(
+    { ok: true, out: 'Available models:\n  * grok-4.6 (default)\n', err: '' },
+    [{ id: 'grok-4.6', name: 'grok-4.6' }],
+  ), true)
+})
+
+test('refreshProvider marks unauthenticated Grok as signedIn=false/status=found and supports XAI_API_KEY auth', async () => {
+  const ctx = { get: () => undefined, on: () => () => {}, emit: () => {}, logger: { warn: () => {}, info: () => {} }, effect: () => {} }
+  const rt = createRuntimeContext(ctx, {
+    modelCacheFile: null,
+    providers: { grok: { command: 'fake-grok' } },
+  })
+  const grok = rt.providers.find((p) => p.id === 'grok')
+  rt.state.connected[grok.route] = true
+  const controller = createStateController(rt)
+  const detection = createDetectionService(rt, {
+    runCapture(_bin, argv) {
+      if (argv[0] === '--version') return Promise.resolve({ ok: true, out: 'grok 2.0.15\n', err: '' })
+      if (argv[0] === 'whoami') {
+        return Promise.resolve({
+          ok: true,
+          out: JSON.stringify({ status: 'unauthenticated', isAuthenticated: false, message: 'Not logged in' }),
+          err: '',
+        })
+      }
+      if (argv[0] === 'models') {
+        return Promise.resolve({
+          ok: true,
+          out: 'You are not authenticated.\n\nDefault model: default\n\nAvailable models:\n  * default (default)\n',
+          err: '',
+        })
+      }
+      return Promise.resolve({ ok: false, out: '', err: '' })
+    },
+  })
+  rt.services.detection = detection
+  rt.services.controller = controller
+
+  const unauthRes = await detection.refreshProvider(grok)
+  assert.equal(unauthRes.signedIn, false)
+  assert.deepEqual(unauthRes.discovered, [])
+  const unauthSnap = controller.snapshot().find((p) => p.id === 'grok')
+  assert.equal(unauthSnap.signedIn, false)
+  assert.equal(unauthSnap.status, 'found')
+  assert.equal(unauthSnap.probed, true)
+  assert.deepEqual(unauthSnap.models, [])
+
+  // When authenticated via XAI_API_KEY env var, `grok whoami` still reports unauthenticated,
+  // but `grok models` returns concrete models with `You are using XAI_API_KEY.`.
+  const rtApiKey = createRuntimeContext(ctx, {
+    modelCacheFile: null,
+    providers: { grok: { command: 'fake-grok', env: { XAI_API_KEY: 'xai-test-key' } } },
+  })
+  const grokApi = rtApiKey.providers.find((p) => p.id === 'grok')
+  const ctrlApi = createStateController(rtApiKey)
+  const detApi = createDetectionService(rtApiKey, {
+    runCapture(_bin, argv) {
+      if (argv[0] === '--version') return Promise.resolve({ ok: true, out: 'grok 2.0.15\n', err: '' })
+      if (argv[0] === 'whoami') {
+        return Promise.resolve({
+          ok: true,
+          out: JSON.stringify({ status: 'unauthenticated', isAuthenticated: false, message: 'Not logged in' }),
+          err: '',
+        })
+      }
+      if (argv[0] === 'models') {
+        return Promise.resolve({
+          ok: true,
+          out: 'You are using XAI_API_KEY.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n',
+          err: '',
+        })
+      }
+      return Promise.resolve({ ok: false, out: '', err: '' })
+    },
+  })
+  rtApiKey.services.detection = detApi
+  rtApiKey.services.controller = ctrlApi
+
+  const apiRes = await detApi.refreshProvider(grokApi)
+  assert.equal(apiRes.signedIn, true)
+  assert.deepEqual(apiRes.discovered.map((m) => m.id), ['grok-4.6', 'grok-4.5'])
+  const apiSnap = ctrlApi.snapshot().find((p) => p.id === 'grok')
+  assert.equal(apiSnap.signedIn, true)
+  assert.equal(apiSnap.status, 'ready')
 })
 
 test('Antigravity discovery publishes the model catalog after a cold start', async () => {
@@ -58,6 +214,30 @@ test('parseQuota and parseCodexRateLimits extract percentage rows', () => {
   assert.equal(agy[0].scope, 'Gemini Models')
   assert.equal(agy[0].percent, 85)
 
+  const grok = parseQuota(JSON.stringify({
+    status: 'ok',
+    plan: 'Premium',
+    period: 'weekly',
+    usedPercent: 33.2,
+    resetsAt: '2026-12-14T03:28:21Z',
+    payAsYouGo: { mode: 'unlimited', usedCents: 0 },
+    partialFailure: null,
+  }))
+  assert.equal(grok.length, 1)
+  assert.equal(grok[0].scope, 'Premium')
+  assert.equal(grok[0].label, 'Weekly limit')
+  assert.ok(Math.abs(grok[0].percent - 66.8) < 1e-9)
+  assert.equal(grok[0].resetAt, '2026-12-14T03:28:21Z')
+
+  assert.deepEqual(
+    parseQuota(JSON.stringify({ status: 'unauthenticated', message: 'Not logged in' })),
+    [],
+  )
+  assert.deepEqual(
+    parseQuota(JSON.stringify({ status: 'ok', plan: 'Pro', period: '5h', remainingPercent: 42, resetsAt: 1800000000 })),
+    [{ scope: 'Pro', label: '5-hour limit', percent: 42, resetAt: new Date(1800000000 * 1000).toISOString() }],
+  )
+
   const codex = parseCodexRateLimits({
     rateLimits: {
       primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1800000000 },
@@ -67,6 +247,89 @@ test('parseQuota and parseCodexRateLimits extract percentage rows', () => {
   assert.equal(codex.length, 2)
   assert.equal(codex[0].percent, 75)
   assert.equal(codex[1].percent, 90)
+})
+
+test('refreshProvider and refreshProviderQuota fetch Grok JSON quota only when authenticated', async () => {
+  const ctx = { get: () => undefined, on: () => () => {}, emit: () => {}, logger: { warn: () => {}, info: () => {} }, effect: () => {} }
+  const calls = []
+  const rt = createRuntimeContext(ctx, {
+    modelCacheFile: null,
+    providers: { grok: { command: 'fake-grok' } },
+  })
+  const grok = rt.providers.find((p) => p.id === 'grok')
+  assert.deepEqual(grok.quotaArgs, ['usage', '--json'])
+
+  let usedPct = 33.2
+  const controller = createStateController(rt)
+  const detection = createDetectionService(rt, {
+    runCapture(_bin, argv) {
+      calls.push(argv.join(' '))
+      if (argv[0] === '--version') return Promise.resolve({ ok: true, out: 'grok 2.0.15\n', err: '' })
+      if (argv[0] === 'whoami') {
+        return Promise.resolve({ ok: true, out: JSON.stringify({ status: 'authenticated', isAuthenticated: true }), err: '' })
+      }
+      if (argv[0] === 'models') {
+        return Promise.resolve({ ok: true, out: 'Available models:\n  * grok-4.7 (default)\n', err: '' })
+      }
+      if (argv[0] === 'usage' && argv[1] === '--json') {
+        return Promise.resolve({
+          ok: true,
+          out: JSON.stringify({
+            status: 'ok',
+            plan: 'Premium',
+            period: 'weekly',
+            usedPercent: usedPct,
+            resetsAt: '2026-12-14T03:28:21Z',
+          }),
+          err: '',
+        })
+      }
+      return Promise.resolve({ ok: false, out: '', err: '' })
+    },
+  })
+  rt.services.detection = detection
+  rt.services.controller = controller
+
+  const res = await detection.refreshProvider(grok)
+  assert.equal(res.signedIn, true)
+  assert.equal(res.quota.length, 1)
+  assert.equal(res.quota[0].label, 'Weekly limit')
+  assert.ok(Math.abs(res.quota[0].percent - 66.8) < 1e-9)
+
+  const snap = controller.snapshot().find((p) => p.id === 'grok')
+  assert.equal(snap.supportsQuota, true)
+  assert.equal(snap.quota.length, 1)
+  assert.ok(calls.includes('usage --json'))
+
+  // Force quota refresh updates remaining percentage.
+  usedPct = 40
+  const refreshed = await detection.refreshProviderQuota(grok.route, null, { force: true })
+  assert.equal(refreshed.ok, true)
+  assert.equal(refreshed.quota.length, 1)
+  assert.equal(refreshed.quota[0].percent, 60)
+
+  // Unauthenticated Grok skips `usage --json`.
+  const unauthCalls = []
+  const rtUnauth = createRuntimeContext(ctx, {
+    modelCacheFile: null,
+    providers: { grok: { command: 'fake-grok' } },
+  })
+  const grokUnauth = rtUnauth.providers.find((p) => p.id === 'grok')
+  const detUnauth = createDetectionService(rtUnauth, {
+    runCapture(_bin, argv) {
+      unauthCalls.push(argv.join(' '))
+      if (argv[0] === '--version') return Promise.resolve({ ok: true, out: 'grok 2.0.15\n', err: '' })
+      if (argv[0] === 'whoami') return Promise.resolve({ ok: true, out: JSON.stringify({ status: 'unauthenticated', isAuthenticated: false }), err: '' })
+      if (argv[0] === 'models') return Promise.resolve({ ok: true, out: 'You are not authenticated.\n', err: '' })
+      return Promise.resolve({ ok: false, out: '', err: '' })
+    },
+  })
+  rtUnauth.services.detection = detUnauth
+  rtUnauth.services.controller = createStateController(rtUnauth)
+  const unauthRes = await detUnauth.refreshProvider(grokUnauth)
+  assert.equal(unauthRes.signedIn, false)
+  assert.deepEqual(unauthRes.quota, [])
+  assert.ok(!unauthCalls.includes('usage --json'), 'unauthenticated Grok must not invoke usage --json')
 })
 
 test('parseCodexModelsCache extracts visible models and fast tier', () => {

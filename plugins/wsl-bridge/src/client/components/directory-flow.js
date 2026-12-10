@@ -4,7 +4,17 @@ import { colorForDistro } from '../features/icon-styler.js'
 import CSS from '../styles/wsl-bridge.css'
 import { FolderSvg, WslIcon } from './icons.js'
 
-export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick, openWorkbenchFor, t }) {
+export function WslDirectoryFlow({
+  open,
+  busy,
+  onPicked,
+  onCancel,
+  onError,
+  nativePick,
+  openWslWorkspace,
+  forceWslTab = false,
+  t,
+}) {
   const store = useSharedState()
   const data = store.data
   const settings = data?.settings ?? {}
@@ -17,7 +27,6 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
   const [curPath, setCurPath] = React.useState('~')
   const [parentPath, setParentPath] = React.useState(null)
   const [homePath, setHomePath] = React.useState('~')
-  const [uncPreview, setUncPreview] = React.useState('')
   const [entries, setEntries] = React.useState([])
   const [showHidden, setShowHidden] = React.useState(false)
   const [loadingDir, setLoadingDir] = React.useState(false)
@@ -26,7 +35,6 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
   const [newFolderName, setNewFolderName] = React.useState('')
   const [submitting, setSubmitting] = React.useState(false)
   const [pickingNative, setPickingNative] = React.useState(false)
-  const [openHostAfter, setOpenHostAfter] = React.useState(false)
   const [probing, setProbing] = React.useState(false)
   const [deploying, setDeploying] = React.useState(false)
 
@@ -41,12 +49,16 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
         path: targetPath || '~',
         showHidden: hidden,
       })
-      setCurPath(res.path)
-      setPathInput(res.path)
-      setParentPath(res.parent ?? null)
-      setHomePath(res.home ?? '~')
-      setUncPreview(res.uncPath ?? '')
-      setEntries(Array.isArray(res.entries) ? res.entries : [])
+      if (res.ok === false) {
+        setDirError(res.error || 'Directory not accessible')
+        setEntries([])
+      } else {
+        setCurPath(res.path)
+        setPathInput(res.path)
+        setParentPath(res.parent ?? null)
+        setHomePath(res.home ?? '~')
+        setEntries(Array.isArray(res.entries) ? res.entries : [])
+      }
     } catch (error) {
       setDirError(error instanceof Error ? error.message : String(error))
       setEntries([])
@@ -71,7 +83,7 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
   }, [])
 
   React.useEffect(() => {
-    if (!open) return
+    if (!open) return undefined
     let alive = true
     setSubmitting(false)
     setPickingNative(false)
@@ -79,17 +91,18 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
     setNewFolderName('')
     setDirError(null)
     setLoadingDistros(true)
-    setOpenHostAfter(settings.autoOpenHostOnAdd === true)
     void (async () => {
       const fresh = await refreshState()
       if (!alive) return
       setLoadingDistros(false)
       const freshSettings = fresh?.settings ?? settings
-      const nextTab = freshSettings.defaultPickerTab === 'windows'
-        ? 'windows'
-        : freshSettings.defaultPickerTab === 'wsl'
-          ? 'wsl'
-          : (freshSettings.lastPickerTab === 'windows' ? 'windows' : 'wsl')
+      const nextTab = forceWslTab
+        ? 'wsl'
+        : freshSettings.defaultPickerTab === 'windows'
+          ? 'windows'
+          : freshSettings.defaultPickerTab === 'wsl'
+            ? 'wsl'
+            : (freshSettings.lastPickerTab === 'windows' ? 'windows' : 'wsl')
       setTab(nextTab)
       const list = (fresh?.distros ?? []).filter((d) => !d.hidden)
       const chosen = freshSettings.lastDistro && list.some((d) => d.name === freshSettings.lastDistro)
@@ -107,10 +120,10 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
       }
     })()
     return () => { alive = false }
-  }, [open])
+  }, [open, forceWslTab])
 
   React.useEffect(() => {
-    if (!open) return
+    if (!open) return undefined
     const onKey = (event) => {
       if (event.key === 'Escape' && !busy && !submitting && !pickingNative) {
         event.preventDefault()
@@ -186,6 +199,10 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
     }
   }
 
+  /**
+   * Register the WSL directory natively inside the distro's Linux DSH Host (no
+   * Windows 9P UNC registration), close the modal, and focus the unified WSL view.
+   */
   const handleAddWsl = async () => {
     if (!distro || submitting || busy) return
     if (!distroReady) {
@@ -196,16 +213,24 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
     setDirError(null)
     try {
       const targetPath = pathInput.trim() || curPath || '~'
-      const prepared = await api('POST', {
-        action: 'prepare-workspace',
+      const res = await api('POST', {
+        action: 'add-wsl-workspace',
         distro,
         linuxPath: targetPath,
       })
-      if (prepared.state) setSharedState({ data: prepared.state })
+      if (res.state) setSharedState({ data: res.state })
+      if (!res.ok) {
+        setSubmitting(false)
+        setDirError(res.error || 'Failed to add WSL workspace.')
+        return
+      }
       setSubmitting(false)
-      onPicked(prepared.uncPath)
-      if (openHostAfter && typeof openWorkbenchFor === 'function') {
-        openWorkbenchFor(distro, { autoStart: true })
+      onCancel()
+      if (typeof openWslWorkspace === 'function') {
+        openWslWorkspace(distro, {
+          workspaceId: res.workspace?.workspaceId ?? null,
+          path: res.workspace?.path ?? targetPath,
+        })
       }
     } catch (error) {
       setSubmitting(false)
@@ -372,15 +397,8 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
                   }),
                   h('span', { key: 'lb' }, t('wslShowHidden')),
                 ]),
-                h('label', { key: 'openhost', className: 'wslb-check', style: { fontSize: '12px' } }, [
-                  h('input', {
-                    key: 'cb', type: 'checkbox', checked: openHostAfter,
-                    onChange: (e) => setOpenHostAfter(e.target.checked),
-                  }),
-                  h('span', { key: 'lb' }, t('wslOpenHostAfter')),
-                ]),
+                h('span', { key: 'native-hint', className: 'wslb-unc' }, t('wslNativeRunHint', { distro: distro ?? 'WSL', path: pathInput || curPath })),
               ]),
-              uncPreview ? h('div', { key: 'unc', className: 'wslb-unc' }, t('wslUncPreview', { path: uncPreview })) : null,
             ],
       ]
 
@@ -394,22 +412,24 @@ export function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nati
     h('div', { className: 'wslb-modal', key: 'modal', role: 'dialog', 'aria-modal': true }, [
       h('div', { className: 'wslb-modal-head', key: 'head' }, [
         h('h2', { className: 'wslb-modal-title', key: 't' }, t('addTitle')),
-        h('div', { className: 'wslb-seg', key: 'seg' }, [
-          h('button', {
-            key: 'win',
-            type: 'button',
-            className: 'wslb-seg-btn',
-            'data-active': String(tab === 'windows'),
-            onClick: () => setTab('windows'),
-          }, t('modeWindows')),
-          h('button', {
-            key: 'wsl',
-            type: 'button',
-            className: 'wslb-seg-btn',
-            'data-active': String(tab === 'wsl'),
-            onClick: () => setTab('wsl'),
-          }, t('modeWsl')),
-        ]),
+        !forceWslTab
+          ? h('div', { className: 'wslb-seg', key: 'seg' }, [
+            h('button', {
+              key: 'win',
+              type: 'button',
+              className: 'wslb-seg-btn',
+              'data-active': String(tab === 'windows'),
+              onClick: () => setTab('windows'),
+            }, t('modeWindows')),
+            h('button', {
+              key: 'wsl',
+              type: 'button',
+              className: 'wslb-seg-btn',
+              'data-active': String(tab === 'wsl'),
+              onClick: () => setTab('wsl'),
+            }, t('modeWsl')),
+          ])
+          : null,
       ]),
 
       tab === 'windows'

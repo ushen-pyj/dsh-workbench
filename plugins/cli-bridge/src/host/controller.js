@@ -1,7 +1,7 @@
 import { CURRENT_WSL_DISTRO } from './constants.js'
-import { displayLoginCommand, installCommandFor, updateCommandFor } from './process.js'
+import { displayLoginCommand, installCommandFor, isDefaultModel } from './process.js'
 import { quickDetect } from './providers.js'
-import { writeState } from './state.js'
+import { sanitizeHiddenModelsList } from './state.js'
 
 export function createStateController(rt) {
   const {
@@ -9,6 +9,8 @@ export function createStateController(rt) {
     providers,
     byRoute,
     state,
+    saveState,
+    hiddenModelsOf,
     sessionStore,
     probeCache,
     inFlightActions,
@@ -63,6 +65,7 @@ export function createStateController(rt) {
         connected: isWslConnected(distro, provider.id),
         models: wslModelsOf(distro, provider),
         availableModels: wslAvailableModelsOf(distro, provider),
+        hiddenModels: hiddenModelsOf(route),
         quota: Array.isArray(info?.quota) ? info.quota : null,
         quotaUpdatedAt: typeof info?.quotaUpdatedAt === 'number' ? info.quotaUpdatedAt : null,
         supportsQuota: services.detection.providerSupportsQuota(provider),
@@ -114,6 +117,7 @@ export function createStateController(rt) {
         connected: isConnected(provider.route),
         models: modelsOf(provider),
         availableModels: availableModelsOf(provider),
+        hiddenModels: hiddenModelsOf(provider.route),
         quota: Array.isArray(cached?.quota) ? cached.quota : null,
         quotaUpdatedAt: typeof cached?.quotaUpdatedAt === 'number' ? cached.quotaUpdatedAt : null,
         supportsQuota: services.detection.providerSupportsQuota(provider),
@@ -175,7 +179,7 @@ export function createStateController(rt) {
       forgetModels(route)
       sessionStore.invalidateAllForVendor(provider.id, null)
     }
-    const saved = writeState(state)
+    const saved = saveState()
     announceModels()
     return { ok: true, saved, state: fullStateSnapshot() }
   }
@@ -193,7 +197,7 @@ export function createStateController(rt) {
       forgetModels(wslRouteFor(distro, provider.id))
       sessionStore.invalidateAllForVendor(provider.id, distro)
     }
-    const saved = writeState(state)
+    const saved = saveState()
     services.stream.registerWslRoutes()
     announceModels()
     // Sync to the WSL distro's own ~/.dsh/dsh-workbench/cli-bridge.json so its Linux DSH Host stays aligned.
@@ -223,11 +227,159 @@ export function createStateController(rt) {
     const resolvedRoute = distro !== null ? wslRouteFor(distro, provider.id) : provider.route
     state.fastMode = state.fastMode ?? {}
     state.fastMode[resolvedRoute] = enabled
-    const saved = writeState(state)
+    const saved = saveState()
     if (distro !== null) {
       await services.wslEnv.syncWslRemoteState(distro).catch(() => {})
     }
     return { ok: true, saved, route: resolvedRoute, fastMode: enabled, state: fullStateSnapshot() }
+  }
+
+  function resolveVisibilityTarget(route, explicitDistro = null) {
+    const cleanDistro = typeof explicitDistro === 'string' && explicitDistro.trim() !== ''
+      ? explicitDistro.trim()
+      : null
+    const target = resolveRoute(route)
+    const distro = target?.distro ?? cleanDistro
+    let provider = target?.provider ?? null
+    if (provider === null && distro !== null) {
+      provider = providers.find((p) => p.route === route || p.id === route) ?? null
+    }
+    if (provider === null) {
+      return { ok: false, error: `Unknown provider "${String(route)}".` }
+    }
+    if (distro !== null && !services.wslEnv.validWslDistro(distro)) {
+      return { ok: false, error: `Unknown WSL distro "${String(distro)}".` }
+    }
+    const resolvedRoute = distro !== null ? wslRouteFor(distro, provider.id) : provider.route
+    return { ok: true, resolvedRoute, provider, distro }
+  }
+
+  async function setModelVisibility(route, modelId, visible, explicitDistro = null) {
+    if (typeof visible !== 'boolean') {
+      return { ok: false, error: 'visible must be a boolean' }
+    }
+    const cleanModelId = typeof modelId === 'string' ? modelId.trim() : ''
+    if (cleanModelId === '' || isDefaultModel(cleanModelId)) {
+      return { ok: false, error: 'modelId must be a non-empty model identifier' }
+    }
+    const resolved = resolveVisibilityTarget(route, explicitDistro)
+    if (!resolved.ok) return resolved
+    const { resolvedRoute, distro } = resolved
+    state.hiddenModels = state.hiddenModels ?? {}
+    const current = new Set(sanitizeHiddenModelsList(state.hiddenModels[resolvedRoute]))
+    if (visible) current.delete(cleanModelId)
+    else current.add(cleanModelId)
+    if (current.size === 0) delete state.hiddenModels[resolvedRoute]
+    else state.hiddenModels[resolvedRoute] = [...current]
+    const saved = saveState()
+    try {
+      ctx.emit('llm/models-updated', resolvedRoute)
+    } catch {
+      /* events are best-effort; the picker also refreshes on reload */
+    }
+    if (distro !== null) {
+      await services.wslEnv.syncWslRemoteState(distro).catch(() => {})
+    }
+    return {
+      ok: true,
+      saved,
+      route: resolvedRoute,
+      modelId: cleanModelId,
+      visible,
+      hiddenModels: hiddenModelsOf(resolvedRoute),
+      state: fullStateSnapshot(),
+    }
+  }
+
+  async function setModelsVisibility({ route = null, distro: explicitDistro = null, modelIds = null, visible, targets = null } = {}) {
+    if (typeof visible !== 'boolean') {
+      return { ok: false, error: 'visible must be a boolean' }
+    }
+    const entries = []
+    if (Array.isArray(targets)) {
+      for (const item of targets) {
+        if (item === null || typeof item !== 'object') {
+          return { ok: false, error: 'Each visibility target must be an object' }
+        }
+        const resolved = resolveVisibilityTarget(item.route, item.distro ?? null)
+        if (!resolved.ok) return resolved
+        entries.push({
+          ...resolved,
+          modelIds: Array.isArray(item.modelIds) ? item.modelIds : null,
+        })
+      }
+    } else if (route !== null && route !== undefined && route !== '') {
+      const resolved = resolveVisibilityTarget(route, explicitDistro)
+      if (!resolved.ok) return resolved
+      entries.push({
+        ...resolved,
+        modelIds: Array.isArray(modelIds) ? modelIds : null,
+      })
+    } else {
+      for (const provider of providers) {
+        if (isConnected(provider.route)) {
+          entries.push({ resolvedRoute: provider.route, provider, distro: null, modelIds: null })
+        }
+      }
+      for (const item of rt.getCachedWslDistros()) {
+        for (const provider of providers) {
+          if (isWslConnected(item.name, provider.id)) {
+            entries.push({
+              resolvedRoute: wslRouteFor(item.name, provider.id),
+              provider,
+              distro: item.name,
+              modelIds: null,
+            })
+          }
+        }
+      }
+    }
+
+    state.hiddenModels = state.hiddenModels ?? {}
+    const touchedRoutes = []
+    const touchedDistros = new Set()
+    for (const entry of entries) {
+      const { resolvedRoute, provider, distro: entryDistro, modelIds: entryModelIds } = entry
+      const current = new Set(sanitizeHiddenModelsList(state.hiddenModels[resolvedRoute]))
+      if (visible) {
+        if (Array.isArray(entryModelIds)) {
+          for (const id of sanitizeHiddenModelsList(entryModelIds)) current.delete(id)
+        } else {
+          current.clear()
+        }
+      } else {
+        const ids = Array.isArray(entryModelIds)
+          ? sanitizeHiddenModelsList(entryModelIds)
+          : sanitizeHiddenModelsList(
+            (entryDistro !== null ? wslAvailableModelsOf(entryDistro, provider) : availableModelsOf(provider))
+              .map((model) => model.id),
+          )
+        for (const id of ids) current.add(id)
+      }
+      if (current.size === 0) delete state.hiddenModels[resolvedRoute]
+      else state.hiddenModels[resolvedRoute] = [...current]
+      if (!touchedRoutes.includes(resolvedRoute)) touchedRoutes.push(resolvedRoute)
+      if (entryDistro !== null) touchedDistros.add(entryDistro)
+    }
+
+    const saved = saveState()
+    for (const touchedRoute of touchedRoutes) {
+      try {
+        ctx.emit('llm/models-updated', touchedRoute)
+      } catch {
+        /* events are best-effort; the picker also refreshes on reload */
+      }
+    }
+    if (touchedDistros.size > 0) {
+      await Promise.all([...touchedDistros].map((d) => services.wslEnv.syncWslRemoteState(d).catch(() => {})))
+    }
+    return {
+      ok: true,
+      saved,
+      routes: touchedRoutes,
+      visible,
+      state: fullStateSnapshot(),
+    }
   }
 
   return {
@@ -238,5 +390,7 @@ export function createStateController(rt) {
     setConnected,
     setWslConnected,
     setFastMode,
+    setModelVisibility,
+    setModelsVisibility,
   }
 }

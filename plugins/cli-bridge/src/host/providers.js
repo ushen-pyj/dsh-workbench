@@ -216,7 +216,10 @@ export const BUILTIN = [
     docs: 'https://docs.grok.com/build/cli/reference',
     credentialPaths: ['.grok/auth.json', '.grok/credentials.json', '.grok/session.json', '.config/grok/auth.json'],
     envCredentials: ['XAI_API_KEY'],
+    probeArgs: ['whoami', '--format', 'json'],
     discoverArgs: ['models'],
+    /** `grok usage --json` prints the account's plan usage limit as JSON. */
+    quotaArgs: ['usage', '--json'],
     /** Primary transport: `grok agent stdio` ACP JSON-RPC over stdio (no argv length limit). */
     acp: true,
     acpAuth: true,
@@ -290,6 +293,9 @@ export function buildProviders(config) {
       loginArgs: Array.isArray(extra.loginArgs)
         ? extra.loginArgs.filter((arg) => typeof arg === 'string')
         : (base.loginArgs ?? []),
+      probeArgs: Array.isArray(extra.probeArgs)
+        ? extra.probeArgs.filter((arg) => typeof arg === 'string' && arg !== '')
+        : base.probeArgs,
       npmPackage: typeof extra.npmPackage === 'string' && extra.npmPackage.trim() !== '' ? extra.npmPackage.trim() : base.npmPackage,
       command: typeof extra.command === 'string' && extra.command !== '' ? extra.command : undefined,
       extraArgs: Array.isArray(extra.extraArgs) ? extra.extraArgs.filter((arg) => typeof arg === 'string') : [],
@@ -319,6 +325,13 @@ export function buildProviders(config) {
  * Cheap detection: filesystem reads only. `listModels()` runs on every model
  * picker refresh, so it must never spawn a process.
  */
+export function hasEnvCredential(provider) {
+  return Array.isArray(provider?.envCredentials) && provider.envCredentials.some((name) => {
+    const val = provider.env?.[name] ?? process.env[name]
+    return typeof val === 'string' && val.trim() !== ''
+  })
+}
+
 export function quickDetect(provider) {
   const binPath = provider.command !== undefined ? provider.command : whichSync(provider.bin, pathDirs())
   const home = homedir()
@@ -337,6 +350,9 @@ export function quickDetect(provider) {
 
 export const BROKEN_STUB_RE = /binary is not installed|not installed at|cannot execute binary/i
 
+const UNAUTH_STRICT_RE = /not (?:signed|logged) in|not authenticated|\bunauthenticated\b|please (?:sign|log) ?in|log ?in (?:required|first|to continue)|sign in required|authentication required|unauthorized|no account/i
+const UNAUTH_FAILURE_RE = /not (?:signed|logged) in|not authenticated|\bunauthenticated\b|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i
+
 export function parseSignInProbe(probe) {
   const rawOut = cleanOutput(probe.out ?? '').trim()
   if (rawOut.startsWith('{')) {
@@ -344,10 +360,28 @@ export function parseSignInProbe(probe) {
       const parsed = JSON.parse(rawOut)
       if (typeof parsed?.loggedIn === 'boolean') return parsed.loggedIn
       if (typeof parsed?.authenticated === 'boolean') return parsed.authenticated
+      if (typeof parsed?.isAuthenticated === 'boolean') return parsed.isAuthenticated
+      if (typeof parsed?.status === 'string') {
+        const status = parsed.status.trim().toLowerCase()
+        if (status === 'unauthenticated' || status === 'logged_out' || status === 'signed_out') return false
+        if (status === 'authenticated' || status === 'logged_in' || status === 'signed_in') return true
+      }
     } catch {
       /* not JSON */
     }
   }
-  const text = cleanOutput(`${probe.out}\n${probe.err}`)
-  return probe.ok && !/not (?:signed|logged) in|sign in|log ?in required|unauthorized|no account|"loggedIn"\s*:\s*false/i.test(text)
+  const text = cleanOutput(`${probe.out ?? ''}\n${probe.err ?? ''}`)
+  return probe.ok && !/not (?:signed|logged) in|not authenticated|\bunauthenticated\b|sign in|please log ?in|log ?in (?:required|first|to continue)|unauthorized|no account|authentication required|"(?:loggedIn|authenticated|isAuthenticated)"\s*:\s*false/i.test(text)
+}
+
+export function inferSignInFromDiscover(discoverRun, discovered) {
+  if (discoverRun === null || discoverRun === undefined) return null
+  const discoverText = cleanOutput(`${discoverRun.out ?? ''}\n${discoverRun.err ?? ''}`)
+  if (UNAUTH_STRICT_RE.test(discoverText)) return false
+  if (!discoverRun.ok && UNAUTH_FAILURE_RE.test(discoverText)) return false
+  const concrete = Array.isArray(discovered)
+    ? discovered.filter((model) => !isDefaultModel(model?.id))
+    : []
+  if (discoverRun.ok && concrete.length > 0) return true
+  return null
 }

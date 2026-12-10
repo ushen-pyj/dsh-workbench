@@ -39,3 +39,70 @@ export function FolderSvg({ color, size = 15 }) {
     }),
   ])
 }
+
+export function SpinnerSvg({ size = 14, className = 'wslb-spinner' }) {
+  return h('svg', {
+    className,
+    viewBox: '0 0 16 16',
+    width: size,
+    height: size,
+    fill: 'none',
+    'aria-hidden': true,
+  }, [
+    h('circle', {
+      key: 't',
+      className: 'wslb-spinner-track',
+      cx: 8,
+      cy: 8,
+      r: 6,
+      strokeWidth: 1.8,
+    }),
+    h('path', {
+      key: 'a',
+      className: 'wslb-spinner-arc',
+      d: 'M8 2a6 6 0 0 1 6 6',
+      strokeWidth: 1.8,
+      strokeLinecap: 'round',
+    }),
+  ])
+}
+
+export function WslLoader({ size = 56, iconSize = 24 }) {
+  return h('div', {
+    className: 'wslb-loader-badge',
+    style: { width: `${size}px`, height: `${size}px` },
+    role: 'status',
+    'aria-hidden': true,
+  }, [
+    h('svg', {
+      key: 'ring',
+      className: 'wslb-loader-ring',
+      viewBox: '0 0 48 48',
+      width: size,
+      height: size,
+      fill: 'none',
+    }, [
+      h('circle', {
+        key: 'track',
+        className: 'wslb-loader-track',
+        cx: 24,
+        cy: 24,
+        r: 21,
+        strokeWidth: 2.2,
+      }),
+      h('circle', {
+        key: 'arc',
+        className: 'wslb-loader-arc',
+        cx: 24,
+        cy: 24,
+        r: 21,
+        strokeWidth: 2.4,
+        strokeLinecap: 'round',
+        strokeDasharray: '42 96',
+      }),
+    ]),
+    h('span', { key: 'ic', className: 'wslb-loader-icon' }, [
+      h(WslIcon, { key: 'w', size: iconSize }),
+    ]),
+  ])
+}

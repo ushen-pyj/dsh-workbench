@@ -163,3 +163,103 @@ test('local updateProvider clears busyAction in returned state', async () => {
   const snap = res.state.providers.find((p) => p.id === 'grok')
   assert.equal(snap.busyAction, null, 'local updateProvider must return busyAction=null')
 })
+
+test('probeWslDistro marks installed but unauthenticated Grok as signedIn=false and status=found', async () => {
+  if (process.platform !== 'win32') return
+
+  const rt = createTestHarness({
+    runWslCapture: async (args) => {
+      if (args.includes('sh') && args.includes('-s')) {
+        return {
+          ok: true,
+          out: [
+            'HOME=/home/ushen',
+            'PROV=claude\t\t',
+            'PROV=codex\t\t',
+            'PROV=antigravity\t\t',
+            'PROV=grok\t/home/ushen/.grok/bin/grok\t',
+          ].join('\n'),
+          err: '',
+        }
+      }
+      if (args.includes('--version')) return { ok: true, out: 'grok 2.0.15\n', err: '' }
+      if (args.includes('whoami')) {
+        return {
+          ok: true,
+          out: JSON.stringify({ status: 'unauthenticated', isAuthenticated: false, message: 'Not logged in' }),
+          err: '',
+        }
+      }
+      if (args.includes('models')) {
+        return {
+          ok: true,
+          out: 'You are not authenticated.\n\nDefault model: default\n\nAvailable models:\n  * default (default)\n',
+          err: '',
+        }
+      }
+      return { ok: false, out: '', err: '' }
+    },
+  })
+
+  await rt.services.wslEnv.probeWslDistro('Ubuntu')
+  const grokSnap = rt.services.controller.snapshotWslDistro('Ubuntu').find((p) => p.id === 'grok')
+  assert.ok(grokSnap)
+  assert.equal(grokSnap.probed, true)
+  assert.equal(grokSnap.signedIn, false)
+  assert.equal(grokSnap.status, 'found')
+  assert.deepEqual(grokSnap.discovered, [])
+  assert.deepEqual(grokSnap.quota, [])
+  assert.equal(grokSnap.supportsQuota, true)
+})
+
+test('probeWslDistro fetches Grok JSON quota when authenticated in WSL', async () => {
+  if (process.platform !== 'win32') return
+
+  const rt = createTestHarness({
+    runWslCapture: async (args) => {
+      if (args.includes('sh') && args.includes('-s')) {
+        return {
+          ok: true,
+          out: [
+            'HOME=/home/ushen',
+            'PROV=claude\t\t',
+            'PROV=codex\t\t',
+            'PROV=antigravity\t\t',
+            'PROV=grok\t/home/ushen/.grok/bin/grok\t/home/ushen/.grok/auth.json',
+          ].join('\n'),
+          err: '',
+        }
+      }
+      if (args.includes('--version')) return { ok: true, out: 'grok 2.0.15\n', err: '' }
+      if (args.includes('whoami')) {
+        return { ok: true, out: JSON.stringify({ status: 'authenticated', isAuthenticated: true }), err: '' }
+      }
+      if (args.includes('models')) {
+        return { ok: true, out: 'Available models:\n  * grok-4.7 (default)\n', err: '' }
+      }
+      if (args.includes('usage') && args.includes('--json')) {
+        return {
+          ok: true,
+          out: JSON.stringify({
+            status: 'ok',
+            plan: 'Premium',
+            period: 'weekly',
+            usedPercent: 25,
+            resetsAt: '2026-12-14T03:28:21Z',
+          }),
+          err: '',
+        }
+      }
+      return { ok: false, out: '', err: '' }
+    },
+  })
+
+  await rt.services.wslEnv.probeWslDistro('Ubuntu')
+  const grokSnap = rt.services.controller.snapshotWslDistro('Ubuntu').find((p) => p.id === 'grok')
+  assert.ok(grokSnap)
+  assert.equal(grokSnap.signedIn, true)
+  assert.equal(grokSnap.supportsQuota, true)
+  assert.equal(grokSnap.quota.length, 1)
+  assert.equal(grokSnap.quota[0].label, 'Weekly limit')
+  assert.equal(grokSnap.quota[0].percent, 75)
+})

@@ -14,6 +14,7 @@ import {
   MAX_TRACKED_SESSIONS,
   MODELS_CACHE_FILE,
   ROUTE_PREFIX,
+  STATE_FILE,
 } from './constants.js'
 import {
   collapseEffortVariantModels,
@@ -31,14 +32,24 @@ import {
   readState,
   sameCachedModels,
   sanitizeCachedModels,
+  sanitizeHiddenModelsList,
   writeModelCache,
+  writeState,
 } from './state.js'
 
 export function createRuntimeContext(ctx, config) {
   const cfg = config !== null && typeof config === 'object' ? config : {}
   const providers = buildProviders(cfg)
   const byRoute = new Map(providers.map((provider) => [provider.route, provider]))
-  const state = readState()
+  const stateFile = cfg.stateFile === null
+    ? null
+    : (typeof cfg.stateFile === 'string' && cfg.stateFile.trim() !== ''
+      ? cfg.stateFile
+      : STATE_FILE)
+  const state = stateFile !== null
+    ? readState(stateFile)
+    : { connected: {}, wslConnected: {}, fastMode: {}, hiddenModels: {} }
+  const saveState = () => (stateFile !== null ? writeState(state, stateFile) : true)
   const modelCacheFile = cfg.modelCacheFile === null
     ? null
     : (typeof cfg.modelCacheFile === 'string' && cfg.modelCacheFile.trim() !== ''
@@ -91,7 +102,7 @@ export function createRuntimeContext(ctx, config) {
   const preserveToolLedger = cfg.preserveToolLedger !== false
   const acpIdleTtlMs = Number.isFinite(cfg.acpIdleTtlMs) && cfg.acpIdleTtlMs >= 0 ? cfg.acpIdleTtlMs : DEFAULT_ACP_IDLE_TTL_MS
   const maxAcpPoolSize = Number.isFinite(cfg.maxAcpPoolSize) && cfg.maxAcpPoolSize >= 1 ? Math.floor(cfg.maxAcpPoolSize) : DEFAULT_MAX_ACP_POOL_SIZE
-  const timeoutMs = Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : DEFAULT_TIMEOUT_MS
+  const timeoutMs = Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_TIMEOUT_MS
   const maxPromptChars = Number.isFinite(cfg.maxPromptChars) ? cfg.maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
   const contextWindow = Number.isFinite(cfg.contextWindow) ? cfg.contextWindow : DEFAULT_CONTEXT_WINDOW
   const maxTokens = Number.isFinite(cfg.maxOutputTokens) ? cfg.maxOutputTokens : DEFAULT_MAX_TOKENS
@@ -166,6 +177,16 @@ export function createRuntimeContext(ctx, config) {
   const inFlightActions = new Map()
 
   const isConnected = (route) => state.connected[route] === true
+
+  function hiddenModelsOf(route) {
+    return sanitizeHiddenModelsList(state.hiddenModels?.[route])
+  }
+
+  function isModelHidden(route, modelId) {
+    if (typeof modelId !== 'string' || modelId.trim() === '') return false
+    const list = state.hiddenModels?.[route]
+    return Array.isArray(list) && list.includes(modelId.trim())
+  }
 
   function spawnEnv(provider) {
     const env = envWithDiscoveredPath({ ...process.env })
@@ -339,18 +360,20 @@ export function createRuntimeContext(ctx, config) {
     return provider.supportsImages === true ? ['text', 'image'] : ['text']
   }
 
-  /** Advertised models for one provider: connected routes only. */
+  /** Advertised models for one provider: connected routes only, excluding user-hidden models. */
   function modelsOf(provider) {
     if (!isConnected(provider.route)) return []
     // A CLI the probe explicitly found signed out, broken, or missing cannot run a turn.
     const cached = probeCache.get(provider.id)
     if (cached?.signedIn === false || cached?.broken === true || cached?.missing === true) return []
-    return rememberModels(provider.route, availableModelsOf(provider)).map((model) => ({
-      provider: provider.route,
-      id: model.id,
-      name: model.name,
-      inputModalities: modalitiesOf(provider),
-    }))
+    return rememberModels(provider.route, availableModelsOf(provider))
+      .filter((model) => !isModelHidden(provider.route, model.id))
+      .map((model) => ({
+        provider: provider.route,
+        id: model.id,
+        name: model.name,
+        inputModalities: modalitiesOf(provider),
+      }))
   }
 
   function buildModelInfo(route, provider, availableModels, modelId) {
@@ -526,12 +549,14 @@ export function createRuntimeContext(ctx, config) {
     const info = wslProbeCache.get(distro)?.providers?.[provider.id]
     if (info?.signedIn === false || info?.broken === true || info?.binPath === null) return []
     const route = wslRouteFor(distro, provider.id)
-    return rememberModels(route, wslAvailableModelsOf(distro, provider)).map((model) => ({
-      provider: route,
-      id: model.id,
-      name: model.name,
-      inputModalities: modalitiesOf(provider),
-    }))
+    return rememberModels(route, wslAvailableModelsOf(distro, provider))
+      .filter((model) => !isModelHidden(route, model.id))
+      .map((model) => ({
+        provider: route,
+        id: model.id,
+        name: model.name,
+        inputModalities: modalitiesOf(provider),
+      }))
   }
 
   function wslModelInfo(distro, provider, modelId) {
@@ -555,6 +580,9 @@ export function createRuntimeContext(ctx, config) {
     providers,
     byRoute,
     state,
+    saveState,
+    hiddenModelsOf,
+    isModelHidden,
     includeSystemPrompt,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,

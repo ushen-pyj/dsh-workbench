@@ -123,6 +123,19 @@ export function findFreePort(preferred) {
   })()
 }
 
+/**
+ * Extract the authenticated launch URL printed by `dsh --profile web`
+ * (e.g. `dsh web: http://127.0.0.1:17820/?token=...`) from one line of output.
+ */
+export function extractAuthenticatedUrl(text, port) {
+  if (typeof text !== 'string' || text === '') return null
+  const clean = cleanOutput(text)
+  const portPart = Number.isInteger(port) ? String(port) : '\\d+'
+  const re = new RegExp(`https?://(?:127\\.0\\.0\\.1|localhost):${portPart}/?\\?[^\\s"'<>]*\\btoken=[A-Za-z0-9_-]+`, 'i')
+  const match = re.exec(clean)
+  return match ? match[0] : null
+}
+
 /** Check if an HTTP loopback URL responds (any non-network-error HTTP response). */
 export function probeHttp(url, timeoutMs = 1500) {
   return new Promise((resolveWait) => {
@@ -138,6 +151,52 @@ export function probeHttp(url, timeoutMs = 1500) {
     })
     req.on('timeout', () => { req.destroy(); finish(false, 0) })
     req.on('error', () => finish(false, 0))
+  })
+}
+
+/**
+ * Exchange a `dsh web` launch-token URL (`http://127.0.0.1:<port>/?token=...`)
+ * for its signed `dsh-auth-*` browser session cookie server-side without
+ * following the `303 Location: ./` redirect.
+ */
+export function exchangeLaunchCookie(authUrl, timeoutMs = 4000) {
+  return new Promise((resolveWait) => {
+    if (typeof authUrl !== 'string' || authUrl === '') {
+      resolveWait({ ok: false, status: 0, cookie: null })
+      return
+    }
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      resolveWait(result)
+    }
+    let req
+    try {
+      req = http.get(authUrl, { timeout: timeoutMs }, (res) => {
+        res.resume()
+        const rawSetCookie = res.headers['set-cookie']
+        const entries = Array.isArray(rawSetCookie)
+          ? rawSetCookie
+          : (typeof rawSetCookie === 'string' ? [rawSetCookie] : [])
+        let cookie = null
+        for (const item of entries) {
+          const end = item.indexOf(';')
+          const pair = (end < 0 ? item : item.slice(0, end)).trim()
+          if (pair !== '' && pair.includes('=')) {
+            cookie = pair
+            if (pair.startsWith('dsh-auth-')) break
+          }
+        }
+        const status = res.statusCode ?? 0
+        finish({ ok: (status === 303 || status === 302) && cookie !== null, status, cookie })
+      })
+    } catch {
+      finish({ ok: false, status: 0, cookie: null })
+      return
+    }
+    req.on('timeout', () => { req.destroy(); finish({ ok: false, status: 0, cookie: null }) })
+    req.on('error', () => finish({ ok: false, status: 0, cookie: null }))
   })
 }
 

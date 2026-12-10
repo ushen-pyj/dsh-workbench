@@ -35,6 +35,7 @@ export function syncQuotaFromState(hostState) {
         || nextRows.length > 0
         || provider.id === 'codex'
         || provider.id === 'antigravity'
+        || provider.id === 'grok'
       nextByRoute[provider.route] = {
         id: provider.id,
         name: provider.name,

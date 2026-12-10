@@ -140,7 +140,7 @@ function loadSettingsSection(relPath, fetchImpl) {
 
   const section = slots.find((s) => s.meta.name === 'settings.section')
   assert.ok(section, `settings.section not registered for ${relPath}`)
-  return { Page: section.comp, React, render, reset, code }
+  return { Page: section.comp, slots, React, render, reset, code }
 }
 
 test('cli-bridge ProviderCard hides binPath, collapses details by default, and expands on click', () => {
@@ -229,6 +229,145 @@ test('cli-bridge ProviderCard hides binPath, collapses details by default, and e
   const bodyNodes = collectNodes(expandedTree, (n) => n.props?.className === 'clib-card-body')
   assert.equal(bodyNodes.length, 1, 'details body should render after click')
   assert.equal(collectNodes(bodyNodes[0], (n) => typeof n.type === 'function' && n.props?.defaultOpen === true).length, 1, 'ModelPicker should open when card expands')
+
+  // Every installed but not-logged-in provider (connected or not) must show the signedOut pill and login button.
+  for (const sample of [
+    { id: 'claude', name: 'Claude Code', loginHint: 'claude auth login', connected: false, signedIn: false, status: 'found' },
+    { id: 'codex', name: 'Codex', loginHint: 'codex login', connected: false, signedIn: false, status: 'found' },
+    { id: 'antigravity', name: 'Antigravity', loginHint: 'agy', connected: true, signedIn: false, status: 'found' },
+    { id: 'grok', name: 'Grok Build', loginHint: 'grok login', connected: true, signedIn: false, status: 'found' },
+    { id: 'grok', name: 'Grok Build', loginHint: 'grok login', connected: false, signedIn: null, status: 'found' },
+  ]) {
+    reset()
+    const tree = render(() => ProviderCard({
+      ...cardEl.props,
+      connected: sample.connected,
+      provider: {
+        ...provider,
+        id: sample.id,
+        route: `dsh-workbench-${sample.id}`,
+        name: sample.name,
+        loginHint: sample.loginHint,
+        connected: sample.connected,
+        signedIn: sample.signedIn,
+        status: sample.status,
+        probed: true,
+      },
+    }))
+    const loginBtns = collectNodes(tree, (n) => n.type === 'button' && n.props?.key === 'login')
+    const signedOutPills = collectNodes(tree, (n) => n.props?.className === 'clib-pill' && n.props?.['data-tone'] === 'warn')
+    assert.equal(loginBtns.length, 1, `${sample.id} (connected=${sample.connected}, signedIn=${sample.signedIn}) must render login button`)
+    assert.equal(signedOutPills.length, 1, `${sample.id} (connected=${sample.connected}, signedIn=${sample.signedIn}) must render signedOut pill`)
+  }
+})
+
+test('cli-bridge ComposerQuotaButton renders quota chip for selected Grok model', async () => {
+  const grokState = {
+    env: { platform: 'win32', wslDistro: null },
+    providers: [
+      {
+        id: 'grok',
+        route: 'dsh-workbench-grok',
+        name: 'Grok Build',
+        supportsQuota: true,
+        probed: true,
+        signedIn: true,
+        status: 'ready',
+        quota: [
+          {
+            scope: 'Premium',
+            label: 'Weekly limit',
+            percent: 66.8,
+            resetAt: '2026-12-14T03:28:21Z',
+          },
+        ],
+        quotaUpdatedAt: Date.now(),
+      },
+    ],
+    wslDistros: [],
+    wslProviders: {},
+  }
+  const { slots, render, reset } = loadSettingsSection('plugins/cli-bridge/client.js', async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, nonce: 'test-nonce', state: grokState }),
+  }))
+
+  const quotaSlot = slots.find((s) => s.meta.name === 'conversation.input.right' && s.meta.id === 'dsh-workbench-cli-quota')
+  assert.ok(quotaSlot, 'dsh-workbench-cli-quota slot must be registered')
+
+  // First render triggers ensureBridgeStateLoaded via useEffect in real React; call effect manually by
+  // rendering Settings/Quota or capturing useEffect. Here we load the bundle with an immediate-effect React.
+  const wrapped = render(() => quotaSlot.comp({
+    sessionId: 'sess-1',
+    useProjection: () => ({ next: { provider: 'dsh-workbench-grok', model: 'grok-4.7' } }),
+  }))
+  assert.ok(wrapped, 'ComposerQuotaButton wrapper should render')
+
+  // Trigger GET sync by exercising the quota store through a tiny bundle fetch test:
+  const code = readFileSync(resolve('plugins/cli-bridge/client.js'), 'utf8')
+  const effects = []
+  let spec = null
+  const { React: EffReact, render: effRender, reset: effReset } = createStatefulReact()
+  EffReact.useEffect = (fn) => { effects.push(fn) }
+  const sandbox = {
+    window: { __ModuleLoader__: { load(next) { spec = next } } },
+    globalThis: {},
+    document: {
+      head: { appendChild: () => {} },
+      body: {},
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove: () => {}, parentNode: null }),
+      querySelectorAll: () => [],
+    },
+    navigator: { platform: 'Win32' },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, nonce: 'n', state: grokState }),
+    }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(code, sandbox, { filename: 'plugins/cli-bridge/client.js' })
+  const effSlots = []
+  spec.factory((name) => {
+    if (name === 'react') return EffReact
+    if (name === 'react-dom') return { createPortal: (n) => n }
+    throw new Error(`Unexpected module: ${name}`)
+  }).apply({
+    effect: (fn) => { fn() },
+    locale: { register: () => () => {}, bind: () => (k) => k, getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
+    slots: {
+      inject: (_n, fn) => fn(),
+      register: (meta, comp) => { effSlots.push({ meta, comp }); return () => {} },
+    },
+    inject: () => {},
+    get: () => undefined,
+  })
+  const btnSlot = effSlots.find((s) => s.meta.id === 'dsh-workbench-cli-quota')
+  const outer = effRender(() => btnSlot.comp({
+    sessionId: 'sess-1',
+    useProjection: () => ({ next: { provider: 'dsh-workbench-grok', model: 'grok-4.7' } }),
+  }))
+  effReset()
+  effRender(() => outer.type(outer.props))
+  for (const fn of effects) fn()
+  await new Promise((r) => setTimeout(r, 20))
+
+  effReset()
+  const rendered = effRender(() => outer.type(outer.props))
+  const chips = collectNodes(rendered, (n) => n.props?.className === 'clib-quota-chip')
+  assert.equal(chips.length, 1, 'selected Grok model should render one weekly quota chip')
+  const chipText = collectText(chips[0]).join(' ')
+  assert.ok(chipText.includes('67%'), `expected 67% remaining quota in chip, got: ${chipText}`)
 })
 
 test('wsl-bridge WslSettingsPage collapses distro env details by default and expands on click', async () => {

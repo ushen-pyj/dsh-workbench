@@ -24,6 +24,9 @@ import { installCommandFor, isDefaultModel, pathDirs, runCli, shSingleQuote, whi
 import { buildDeltaPrompt, buildPrompt, estimateMessagesChars, hashText } from './prompt.js'
 import { quickDetect } from './providers.js'
 
+// agy sends this warning as assistant text and still returns ACP end_turn.
+const AGY_NETWORK_WARNING = /(?:^|\r?\n)[ \t]*⚠\uFE0F?[ \t]+(There was a network issue connecting to the server, please try again\.)\s*$/i
+
 export function createStreamService(rt) {
   const {
     ctx,
@@ -613,6 +616,7 @@ export function createStreamService(rt) {
         }
       }
 
+      let retainedAcpSession = false
       try {
         if (tempDir !== undefined) mkdirSync(tempDir, { recursive: true })
         const savedImages = []
@@ -681,76 +685,111 @@ export function createStreamService(rt) {
 
           // ACP first (both Windows local and WSL): token-level text, live tool calls,
           // model/mode switching, permission answers and cached-read usage all come from one session.
-          for await (const event of activeAcpSession.runTurn({
-            prompt,
-            model: effectiveModel,
-            timeoutMs,
-            signal: options.signal,
-            permissionMode,
-            keepAlive: allowNative,
-          })) {
-            if (event.kind === 'acp-session') {
-              if (typeof event.sessionId === 'string' && event.sessionId !== '') {
-                capturedNativeSessionId = event.sessionId
-              }
-              continue
-            }
-            if (event.kind === 'acp-text') {
-              acpProduced = true
-              for (const chunk of emitText(cleanOutput(event.text))) yield chunk
-              continue
-            }
-            if (event.kind === 'acp-tool-start') {
-              acpProduced = true
-              for (const chunk of beginTool(event.id, event.text)) yield chunk
-              continue
-            }
-            if (event.kind === 'acp-tool-end') {
-              acpProduced = true
-              for (const chunk of endTool(event.id, event.text)) yield chunk
-              continue
-            }
-            if (event.kind === 'acp-note') {
-              acpProduced = true
-              for (const chunk of emitProcess(event.text)) yield chunk
-              continue
-            }
-            if (event.kind === 'acp-usage') {
-              cliUsage = event.usage ?? cliUsage
-              continue
-            }
-            if (event.kind === 'idle') continue
-            if (event.kind === 'abort') {
-              aborted = true
-              continue
-            }
-            if (event.kind === 'timeout') {
-              failure = {
-                message: `${provider.vendor} did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped. It may already have changed files in the workspace; raise config.timeoutMs to give it longer.`,
-                code: 'CLI_TIMEOUT',
-              }
-              continue
-            }
-            if (event.kind === 'error') {
-              const message = event.error instanceof Error ? event.error.message : String(event.error)
-              failure = { message: `Could not start ${provider.vendor}: ${message}`, code: 'CLI_START_FAILED' }
-              continue
-            }
-            if (event.kind === 'exit') {
-              if (typeof event.sessionId === 'string' && event.sessionId !== '') {
-                capturedNativeSessionId = event.sessionId
-              }
-              if (event.failure !== undefined) {
-                failure = event.failure
-              } else if (!aborted && event.code !== 0) {
-                const stderrText = cleanOutput(event.stderr ?? '').trim()
-                failure = {
-                  message: `${provider.vendor} ACP session exited with ${event.signalName ?? `code ${event.code}`}.${stderrText === '' ? '' : `\n${stderrText.slice(-1500)}`}`,
-                  code: 'CLI_FAILED',
+          // If the CLI finishes an ACP turn cleanly after executing tool/thinking steps without
+          // emitting a final text reply (e.g. an internal step-cap pause), automatically nudge the
+          // still-alive session so the turn completes seamlessly instead of discarding progress.
+          const MAX_EMPTY_REPLY_CONTINUES = 2
+          const CONTINUE_PROMPT = 'Continue and complete any remaining work, then provide your final reply to the user.'
+          let acpPrompt = prompt
+          let emptyReplyContinues = 0
+          while (true) {
+            for await (const event of activeAcpSession.runTurn({
+              prompt: acpPrompt,
+              model: effectiveModel,
+              timeoutMs,
+              signal: options.signal,
+              permissionMode,
+              keepAlive: true,
+            })) {
+              if (event.kind === 'acp-session') {
+                if (typeof event.sessionId === 'string' && event.sessionId !== '') {
+                  capturedNativeSessionId = event.sessionId
                 }
+                continue
               }
+              if (event.kind === 'acp-text') {
+                acpProduced = true
+                for (const chunk of emitText(cleanOutput(event.text))) yield chunk
+                continue
+              }
+              if (event.kind === 'acp-tool-start') {
+                acpProduced = true
+                for (const chunk of beginTool(event.id, event.text)) yield chunk
+                continue
+              }
+              if (event.kind === 'acp-tool-end') {
+                acpProduced = true
+                for (const chunk of endTool(event.id, event.text)) yield chunk
+                continue
+              }
+              if (event.kind === 'acp-note') {
+                acpProduced = true
+                for (const chunk of emitProcess(event.text)) yield chunk
+                continue
+              }
+              if (event.kind === 'acp-usage') {
+                cliUsage = event.usage ?? cliUsage
+                continue
+              }
+              if (event.kind === 'idle') continue
+              if (event.kind === 'abort') {
+                aborted = true
+                continue
+              }
+              if (event.kind === 'timeout') {
+                failure = {
+                  message: `${provider.vendor} did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped. It may already have changed files in the workspace; raise config.timeoutMs to give it longer.`,
+                  code: 'CLI_TIMEOUT',
+                }
+                continue
+              }
+              if (event.kind === 'error') {
+                const message = event.error instanceof Error ? event.error.message : String(event.error)
+                failure = { message: `Could not start ${provider.vendor}: ${message}`, code: 'CLI_START_FAILED' }
+                continue
+              }
+              if (event.kind === 'exit') {
+                if (typeof event.sessionId === 'string' && event.sessionId !== '') {
+                  capturedNativeSessionId = event.sessionId
+                }
+                if (event.failure !== undefined) {
+                  failure = event.failure
+                } else if (!aborted && event.code !== 0) {
+                  const stderrText = cleanOutput(event.stderr ?? '').trim()
+                  failure = {
+                    message: `${provider.vendor} ACP session exited with ${event.signalName ?? `code ${event.code}`}.${stderrText === '' ? '' : `\n${stderrText.slice(-1500)}`}`,
+                    code: 'CLI_FAILED',
+                  }
+                }
+                continue
+              }
+            }
+
+            if (failure === undefined && provider.id === 'antigravity') {
+              const networkWarning = AGY_NETWORK_WARNING.exec(text)
+              if (networkWarning !== null) {
+                failure = { message: networkWarning[1], code: 'CLI_NETWORK_ERROR' }
+              }
+            }
+
+            if (
+              !aborted
+              && failure === undefined
+              && acpProduced
+              && text.trim() === ''
+              && activeAcpSession.isAlive()
+              && emptyReplyContinues < MAX_EMPTY_REPLY_CONTINUES
+            ) {
+              emptyReplyContinues += 1
+              for (const chunk of emitProcess(`⋯ ${provider.vendor} paused before replying, continuing (${emptyReplyContinues}/${MAX_EMPTY_REPLY_CONTINUES})...`)) yield chunk
+              acpPrompt = CONTINUE_PROMPT
               continue
             }
+            break
+          }
+          if (!allowNative && activeAcpSession !== null) {
+            acpPool.release(activeAcpSession)
+            activeAcpSession = null
           }
 
           // Reused ACP session died or rejected model switch before emitting anything:
@@ -956,16 +995,22 @@ export function createStreamService(rt) {
             type: 'finish',
             reason: {
               kind: 'error',
-              failure: {
-                message: `${provider.vendor} returned no output. Check that the CLI is signed in (${provider.loginHint}).`,
-                code: 'CLI_NO_OUTPUT',
-              },
+              failure: emittedAnyOutput
+                ? {
+                  message: `${provider.vendor} finished the turn without a final text reply.`,
+                  code: 'CLI_EMPTY_REPLY',
+                }
+                : {
+                  message: `${provider.vendor} returned no output. Check that the CLI is signed in (${provider.loginHint}).`,
+                  code: 'CLI_NO_OUTPUT',
+                },
             },
           }
           return
         }
 
         if (dshSessionId !== null) {
+          const keepAcp = allowNative && usedTransport === 'acp' ? activeAcpSession : null
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
@@ -978,10 +1023,12 @@ export function createStreamService(rt) {
             assistantText: text,
             transport: usedTransport,
             nativeSessionId: allowNative ? capturedNativeSessionId : null,
-            acpSession: allowNative && usedTransport === 'acp' ? activeAcpSession : null,
+            acpSession: keepAcp,
           })
+          retainedAcpSession = keepAcp !== null
         } else if (activeAcpSession !== null) {
           acpPool.release(activeAcpSession)
+          activeAcpSession = null
         }
 
         if (services.detection.providerSupportsQuota(provider)) {
@@ -992,6 +1039,9 @@ export function createStreamService(rt) {
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
       } finally {
+        if (activeAcpSession !== null && !retainedAcpSession) {
+          acpPool.release(activeAcpSession)
+        }
         removeTempDir(tempDir)
       }
     }

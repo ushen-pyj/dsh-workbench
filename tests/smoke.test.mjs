@@ -17,6 +17,9 @@ function createStubHostCtx() {
       registeredRoutes.push(spec)
       return () => {}
     },
+    registerUpgrade() {
+      return () => {}
+    },
   }
   const skills = {
     registerProvider(factory) {
@@ -25,7 +28,14 @@ function createStubHostCtx() {
       return () => {}
     },
   }
-  const services = { webServer, skills }
+  const shell = {
+    execute: async () => ({}),
+    executeArgv: async () => ({}),
+  }
+  const subprocess = {
+    spawnTerminal: () => ({}),
+  }
+  const services = { webServer, skills, shell, subprocess }
 
   const ctx = {
     llm: {
@@ -53,6 +63,8 @@ function createStubHostCtx() {
 
   return {
     ctx,
+    shell,
+    subprocess,
     registeredAdapters,
     registeredRoutes,
     registeredSkillProviders,
@@ -161,7 +173,7 @@ test('cli-bridge local spawn env builds without undefined references', async () 
   }
 })
 
-test('wsl-bridge host bundle exports contract and mounts cleanly', async () => {
+test('wsl-bridge host bundle exports contract, mounts cleanly, and does not monkey-patch Windows shell', async () => {
   const mod = await import('../plugins/wsl-bridge/index.js')
   assert.deepEqual(mod.inject, [])
   assert.equal(typeof mod.apply, 'function')
@@ -169,8 +181,15 @@ test('wsl-bridge host bundle exports contract and mounts cleanly', async () => {
   assert.equal(typeof mod.toWslUncPath, 'function')
 
   const host = createStubHostCtx()
+  const origExecute = host.shell.execute
+  const origSpawnTerminal = host.subprocess.spawnTerminal
   mod.apply(host.ctx, { modelCacheFile: null })
   assert.ok(host.registeredRoutes.some((r) => r.path === '/plugin/dsh-workbench/wsl-bridge'))
+  if (process.platform === 'win32') {
+    assert.ok(host.registeredRoutes.some((r) => r.kind === 'prefix' && r.path === '/plugin/dsh-workbench/wsl-bridge/guest'))
+  }
+  assert.equal(host.shell.execute, origExecute, 'wsl-bridge must not wrap Windows ctx.shell.execute')
+  assert.equal(host.subprocess.spawnTerminal, origSpawnTerminal, 'wsl-bridge must not wrap Windows ctx.subprocess.spawnTerminal')
   host.disposeAll()
 })
 
@@ -202,13 +221,14 @@ test('wsl-bridge client bundle loads and registers slots', () => {
   assert.equal(typeof plugin.apply, 'function')
 
   const registeredSlots = []
+  const registeredMenus = []
   const context = {
     effect: (fn) => { fn() },
     locale: { getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
     workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
     uiWorkspace: { pickDirectory: async () => null },
     layout: { selectPanel: () => {} },
-    contextMenus: { register: () => () => {} },
+    contextMenus: { register: (entry) => { registeredMenus.push(entry); return () => {} } },
     slots: {
       inject: (_name, fn) => {
         const res = fn()
@@ -223,5 +243,12 @@ test('wsl-bridge client bundle loads and registers slots', () => {
   assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-wsl-bridge'))
   assert.ok(!registeredSlots.some((s) => s.name === 'sidebar.panellist'), 'WSL workbench must not add a sidebar panel')
   assert.ok(registeredSlots.some((s) => s.name === 'main' && s.key === 'dsh-workbench-wsl-bridge'))
+  assert.ok(registeredSlots.some((s) => s.name === 'shell.overlay' && s.id === 'dsh-workbench-wsl-bridge-overlay'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.hero.workspace' && s.priority === -100))
   assert.ok(registeredSlots.some((s) => s.name === 'sidebar.workspaces.directoryFlow' && s.priority === -100))
+  assert.ok(registeredSlots.some((s) => s.name === 'workspace.picker.directoryFlow' && s.priority === -100))
+  const wslMenu = registeredMenus.find((m) => m.target === 'wsl-workspace')
+  assert.ok(wslMenu !== undefined, 'wsl-workspace right-click context menu must be registered')
+  const items = wslMenu.resolve({ distro: 'Ubuntu', workspaceId: 'ws-1', path: '/home/dev/app', title: 'app' })
+  assert.ok(items.some((it) => it.id === 'delete-wsl-workspace' && it.danger === true && it.icon?.key === 'workspace.delete'))
 })

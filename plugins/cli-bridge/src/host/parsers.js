@@ -119,10 +119,10 @@ export function parseModelList(text) {
       for (const item of list) {
         if (typeof item === 'string' && item.trim() !== '') {
           const id = item.trim()
-          if (!seen.has(id)) { seen.add(id); out.push({ id, name: id }) }
+          if (!isDefaultModel(id) && !seen.has(id)) { seen.add(id); out.push({ id, name: id }) }
         } else if (item !== null && typeof item === 'object') {
           const id = String(item.id ?? item.model ?? item.slug ?? '').trim()
-          if (id === '' || seen.has(id)) continue
+          if (id === '' || isDefaultModel(id) || seen.has(id)) continue
           seen.add(id)
           const name = String(item.name ?? item.display_name ?? item.label ?? id).trim() || id
           out.push({ id, name })
@@ -139,11 +139,12 @@ export function parseModelList(text) {
     const trimmed = line.replace(/^[\s*•\-]+/, '').trim()
     if (trimmed === '' || /^[-─═|+]+$/.test(trimmed)) continue
     if (/^(usage|error|fetching|loading|available models?|models?|model\s+id|id\s+name|default\s+model|sign ?in|not (?:logged|signed) in)/i.test(trimmed)) continue
+    if (/^(?:you are\b|not authenticated\b|unauthenticated\b|please (?:sign|log) ?in\b|authentication required\b|log ?in required\b|sign in required\b)/i.test(trimmed)) continue
     const match = /^(\S+)(?:\s{2,}(.*))?$/.exec(trimmed) ?? /^(\S+)\s+(.*)$/.exec(trimmed)
     if (match === null) continue
     const id = match[1].replace(/,$/, '')
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id)) continue
-    if (seen.has(id)) continue
+    if (isDefaultModel(id) || seen.has(id)) continue
     seen.add(id)
     const label = (match[2] ?? '').replace(/^\(default\)\s*/i, '').trim()
     models.push({ id, name: label || id })
@@ -536,13 +537,123 @@ export function parseMcpInventory(text) {
   return rows
 }
 
+function normalizeQuotaResetAt(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed !== '' && Number.isFinite(Date.parse(trimmed))) return trimmed
+    return null
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e12 ? raw : raw * 1000
+    try {
+      const iso = new Date(ms).toISOString()
+      return typeof iso === 'string' && iso !== '' ? iso : null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function formatQuotaPeriodLabel(period, fallback = 'Plan limit') {
+  if (typeof period !== 'string' || period.trim() === '') return fallback
+  const raw = period.trim()
+  const lower = raw.toLowerCase()
+  if (/^(?:5[\s_-]*h(?:our)?s?|five[\s_-]*hours?)$/.test(lower)) return '5-hour limit'
+  if (/^(?:daily|day|1[\s_-]*d(?:ay)?|24[\s_-]*h(?:our)?s?)$/.test(lower)) return 'Daily limit'
+  if (/^(?:weekly|week|7[\s_-]*d(?:ay)?s?)$/.test(lower)) return 'Weekly limit'
+  if (/^(?:monthly|month|(?:28|29|30|31)[\s_-]*d(?:ay)?s?)$/.test(lower)) return 'Monthly limit'
+  const hourMatch = /^(\d+)[\s_-]*h(?:our)?s?$/.exec(lower)
+  if (hourMatch !== null) return `${hourMatch[1]}-hour limit`
+  const dayMatch = /^(\d+)[\s_-]*d(?:ay)?s?$/.exec(lower)
+  if (dayMatch !== null) return `${dayMatch[1]}-day limit`
+  return raw
+}
+
+function parseFinitePercent(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = Number(raw)
+  return Number.isFinite(num) ? num : null
+}
+
+function extractJsonQuotaRow(item, defaultScope) {
+  if (item === null || typeof item !== 'object') return null
+  const remaining = parseFinitePercent(
+    item.remainingPercent ?? item.remaining_percent ?? item.percentRemaining ?? item.percent_remaining,
+  )
+  const used = parseFinitePercent(
+    item.usedPercent ?? item.used_percent ?? item.percentUsed ?? item.percent_used,
+  )
+  let percent
+  if (remaining !== null) percent = Math.max(0, Math.min(100, remaining))
+  else if (used !== null) percent = Math.max(0, Math.min(100, 100 - used))
+  else return null
+  const scope = typeof item.scope === 'string' && item.scope.trim() !== ''
+    ? item.scope.trim()
+    : defaultScope
+  const rawLabel = typeof item.label === 'string' && item.label.trim() !== ''
+    ? item.label
+    : (item.period ?? item.window ?? '')
+  const label = formatQuotaPeriodLabel(rawLabel, 'Plan limit')
+  const resetAt = normalizeQuotaResetAt(item.resetsAt ?? item.resetAt ?? item.resets_at ?? item.reset_at)
+  return { scope, label, percent, resetAt }
+}
+
+function parseQuotaJson(parsed) {
+  if (parsed === null || typeof parsed !== 'object') return []
+  if (!Array.isArray(parsed) && typeof parsed.status === 'string') {
+    const status = parsed.status.trim().toLowerCase()
+    if (status !== '' && status !== 'ok' && status !== 'ready' && status !== 'active') return []
+  }
+  const defaultScope = !Array.isArray(parsed) && typeof parsed.plan === 'string' && parsed.plan.trim() !== ''
+    ? parsed.plan.trim()
+    : 'Plan'
+  const quota = []
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      const row = extractJsonQuotaRow(item, 'Plan')
+      if (row !== null) quota.push(row)
+    }
+    return quota
+  }
+  const list = Array.isArray(parsed.limits)
+    ? parsed.limits
+    : Array.isArray(parsed.windows)
+      ? parsed.windows
+      : Array.isArray(parsed.quotas)
+        ? parsed.quotas
+        : null
+  if (list !== null) {
+    for (const item of list) {
+      const row = extractJsonQuotaRow(item, defaultScope)
+      if (row !== null) quota.push(row)
+    }
+  }
+  const direct = extractJsonQuotaRow(parsed, defaultScope)
+  if (direct !== null) quota.push(direct)
+  return quota
+}
+
 /**
- * Parse `agy usage` output: `<scope>\t<limit label>\t<percent>%\t<ISO reset>`.
- * The trailing reset stamp is absent for a limit that has not started yet.
+ * Parse CLI usage output into `{ scope, label, percent, resetAt }[]` rows where
+ * `percent` is the remaining percentage (0..100).
+ *
+ * Supports:
+ * - JSON output such as `grok usage --json` (`{ status, plan, period, usedPercent, resetsAt }`)
+ * - Tab-separated output such as `agy usage` (`<scope>\t<limit label>\t<percent>%\t<ISO reset>`)
  */
 export function parseQuota(text) {
+  const cleaned = cleanOutput(text).trim()
+  if (cleaned === '') return []
+  if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+    try {
+      return parseQuotaJson(JSON.parse(cleaned))
+    } catch {
+      /* fall through to line parser */
+    }
+  }
   const quota = []
-  for (const line of cleanOutput(text).split('\n')) {
+  for (const line of cleaned.split('\n')) {
     const trimmed = line.trim()
     if (trimmed === '') continue
     const fields = trimmed.split('\t').map((field) => field.trim())

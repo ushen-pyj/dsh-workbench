@@ -156,9 +156,10 @@ Supported out of the box:
   the cache-hit percentage. Occupancy is a reference figure for the Harness
   request, not a copy of the CLI's own billing counters.
 - **Long turns are allowed to finish.** A vendor CLI is a full agent, so one
-  request can run for many minutes; the default hard limit is 30 minutes, and in
-  fallback mode Antigravity is additionally given `--print-timeout` just under it
-  so it ends its own turn cleanly instead of being killed.
+  request can run for as long as needed; per-turn timeout is disabled by default
+  (`timeoutMs: 0`), and stopping a turn in DSH immediately kills the subprocess.
+  If a positive `timeoutMs` is explicitly configured, fallback mode also passes
+  `--print-timeout` just under it for Antigravity.
 - **The prompt goes in on stdin** for Antigravity. A real session transcript
   reaches tens of kilobytes, which overflows the Windows command-line limit when
   passed through `argv`; stdin has no such limit.
@@ -195,7 +196,7 @@ The plugin row in `cordis.patch.yml` accepts (all optional):
 - id: dsh-workbench-cli-bridge
   name: '@dsh-workbench/cli-bridge'
   config:
-    timeoutMs: 1800000         # per-request CLI timeout (30 min)
+    timeoutMs: 0               # per-request CLI timeout in ms (0 = no timeout)
     maxPromptChars: 120000     # transcript characters sent to the CLI
     contextWindow: 200000      # advertised context window
     maxOutputTokens: 32000     # advertised output cap

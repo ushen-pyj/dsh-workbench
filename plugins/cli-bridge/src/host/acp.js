@@ -674,13 +674,20 @@ export function createAcpSession({
         }
         return
       }
-      if (closed !== null && startedAlreadyReady && !done) {
+      if (closed !== null && !done) {
+        const stderrText = stderr.trim()
+        const exitDetail = closed.signalName
+          ? `signal ${closed.signalName}`
+          : (typeof closed.code === 'number' ? `code ${closed.code}` : 'unexpected EOF')
         yield {
           kind: 'exit',
           code: closed.code ?? 1,
           signalName: closed.signalName,
           stderr,
-          failure: { message: `${binPath} ACP session closed unexpectedly.`, code: 'ACP_SESSION_DEAD' },
+          failure: {
+            message: `${binPath} ACP session closed before completing the turn (${exitDetail}).${stderrText === '' ? '' : `\n${stderrText.slice(-1500)}`}`,
+            code: 'ACP_SESSION_DEAD',
+          },
         }
         return
       }

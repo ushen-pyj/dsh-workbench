@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { cleanOutput, LINUX_CLEAN_PATH_SH, toWslMountPath } from '../../../../shared/wsl.js'
+import { collectWindowsSettingsPayload } from './settings-sync.js'
 import {
+  buildGuestProxyPath,
   CLI_BRIDGE_DIR,
   DEFAULT_DSH_VERSION,
   DEFAULT_NODE_VERSION,
@@ -11,19 +13,45 @@ import {
   defaultColorForDistro,
   DSH_HOME,
   MAX_LOG_LINES,
+  normalizeCachedWorkspace,
   normalizeHexColor,
+  normalizeLinuxPath,
   PLUGIN_DIR,
   resolveColor,
   ROUTE_PATH,
+  workspaceTitleFromPath,
   writeState,
 } from './state.js'
-import { findFreePort, nodeSupportsDsh, parseDistroList, postLoopbackJson, probeHttp, runWsl } from './wsl-exec.js'
+import {
+  exchangeLaunchCookie,
+  extractAuthenticatedUrl,
+  findFreePort,
+  nodeSupportsDsh,
+  parseDistroList,
+  postLoopbackJson,
+  probeHttp,
+  runWsl,
+} from './wsl-exec.js'
 
-export function createHostManager({ cfg, state, isWindowsController, isGuest, guestDistro }) {
+export function createHostManager({ ctx = null, cfg, state, isWindowsController, isGuest, guestDistro }) {
   let cachedDistros = []
   const probeByDistro = new Map()
   const hostsByDistro = new Map()
   const setupInFlight = new Map()
+  const startInFlight = new Map()
+  const hostChangeListeners = new Set()
+
+  function onHostChange(listener) {
+    if (typeof listener !== 'function') return () => {}
+    hostChangeListeners.add(listener)
+    return () => { hostChangeListeners.delete(listener) }
+  }
+
+  function notifyHostChange(distro, running) {
+    for (const listener of hostChangeListeners) {
+      try { listener(distro, running) } catch { /* ignore */ }
+    }
+  }
 
   function getOrCreateHostEntry(distro) {
     let entry = hostsByDistro.get(distro)
@@ -32,10 +60,14 @@ export function createHostManager({ cfg, state, isWindowsController, isGuest, gu
         status: 'stopped', // 'stopped' | 'deploying' | 'starting' | 'running' | 'error'
         port: null,
         url: null,
+        authUrl: null,
+        authCookie: null,
         pid: null,
         token: null,
         child: null,
         startedAt: null,
+        lastActivityAt: null,
+        hasRunningSessions: false,
         lastError: null,
         logs: [],
       }
@@ -46,7 +78,9 @@ export function createHostManager({ cfg, state, isWindowsController, isGuest, gu
 
   function appendLog(distro, line) {
     const entry = getOrCreateHostEntry(distro)
-    const clean = cleanOutput(line).replace(/\n+$/, '')
+    const clean = cleanOutput(line)
+      .replace(/(\btoken=)[A-Za-z0-9_-]+/gi, '$1***')
+      .replace(/\n+$/, '')
     if (clean === '') return
     const stamp = new Date().toISOString().slice(11, 19)
     for (const part of clean.split('\n')) {
@@ -54,6 +88,134 @@ export function createHostManager({ cfg, state, isWindowsController, isGuest, gu
     }
     if (entry.logs.length > MAX_LOG_LINES) {
       entry.logs.splice(0, entry.logs.length - MAX_LOG_LINES)
+    }
+  }
+
+  function isHostRunning(distro) {
+    const host = hostsByDistro.get(distro)
+    return host !== undefined && host.status === 'running' && Number.isInteger(host.port) && host.token !== null
+  }
+
+  function touchActivity(distro, hasRunningSessions) {
+    const host = hostsByDistro.get(distro)
+    if (host === undefined) return
+    host.lastActivityAt = Date.now()
+    if (typeof hasRunningSessions === 'boolean') {
+      host.hasRunningSessions = hasRunningSessions
+    }
+  }
+
+  async function callGuest(distro, payload, timeoutMs = 10_000, { allowStarting = false } = {}) {
+    const host = hostsByDistro.get(distro)
+    const statusOk = host !== undefined && (host.status === 'running' || (allowStarting && host.status === 'starting'))
+    if (!statusOk || !Number.isInteger(host.port) || host.token === null) {
+      return { ok: false, skipped: true, status: 0, body: null }
+    }
+    touchActivity(distro)
+    return postLoopbackJson(
+      host.port,
+      ROUTE_PATH,
+      payload,
+      { 'x-dsh-workbench-wsl-token': host.token },
+      timeoutMs,
+    )
+  }
+
+  /** Push Windows DSH settings (theme, locale, chat display, permissions, default model, etc.) into a WSL Host. */
+  async function syncDshSettingsToGuest(distro, { allowStarting = false } = {}) {
+    if (!isWindowsController || state.syncDshSettings === false) {
+      return { ok: true, skipped: true, applied: [] }
+    }
+    const payload = collectWindowsSettingsPayload(ctx, distro)
+    if (!payload.available) {
+      return { ok: true, skipped: true, applied: [] }
+    }
+    const res = await callGuest(
+      distro,
+      { action: 'guest-sync-settings', sections: payload.sections },
+      10_000,
+      { allowStarting },
+    )
+    if (!res.ok || res.body?.ok !== true) {
+      return { ok: false, skipped: res.skipped === true, applied: [], error: res.body?.error ?? null }
+    }
+    const applied = Array.isArray(res.body.applied) ? res.body.applied : []
+    if (applied.length > 0) {
+      appendLog(distro, `Synced DSH settings from Windows (${applied.join(', ')})`)
+    }
+    return {
+      ok: true,
+      applied,
+      skipped: Array.isArray(res.body.skipped) ? res.body.skipped : [],
+      errors: Array.isArray(res.body.errors) ? res.body.errors : [],
+    }
+  }
+
+  /** Push current Windows DSH settings into every running WSL Linux DSH Host. */
+  async function syncDshSettingsToAllRunning() {
+    if (!isWindowsController || state.syncDshSettings === false) return { ok: true, results: {} }
+    const results = {}
+    const targets = [...hostsByDistro.entries()]
+      .filter(([, host]) => host.status === 'running')
+      .map(([distro]) => distro)
+    await Promise.all(targets.map(async (distro) => {
+      results[distro] = await syncDshSettingsToGuest(distro).catch((error) => ({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    }))
+    return { ok: true, results }
+  }
+
+  /**
+   * Ensure the Windows Host holds a valid `dsh-auth-*` browser session cookie
+   * for proxying requests into the distro's Linux DSH Host server-side.
+   */
+  async function ensureGuestCookie(distro, { forceRefresh = false } = {}) {
+    const host = hostsByDistro.get(distro)
+    if (host === undefined || !Number.isInteger(host.port)) return null
+    if (!forceRefresh && typeof host.authCookie === 'string' && host.authCookie !== '') {
+      return host.authCookie
+    }
+    if (forceRefresh || host.authUrl === null || !host.authUrl.includes('token=')) {
+      if (host.token !== null) {
+        const authRes = await postLoopbackJson(
+          host.port,
+          ROUTE_PATH,
+          { action: 'guest-auth-url' },
+          { 'x-dsh-workbench-wsl-token': host.token },
+          3000,
+        )
+        if (authRes.ok && typeof authRes.body?.authUrl === 'string' && authRes.body.authUrl.includes('token=')) {
+          host.authUrl = authRes.body.authUrl
+        }
+      }
+    }
+    if (typeof host.authUrl === 'string' && host.authUrl.includes('token=')) {
+      const exchanged = await exchangeLaunchCookie(host.authUrl, 4000)
+      if (exchanged.ok && exchanged.cookie !== null) {
+        host.authCookie = exchanged.cookie
+        return host.authCookie
+      }
+    }
+    return host.authCookie
+  }
+
+  /** Resolve upstream loopback connection info for the Windows-side reverse proxy. */
+  async function getProxyTarget(distro) {
+    const host = hostsByDistro.get(distro)
+    if (host === undefined || host.status !== 'running' || !Number.isInteger(host.port)) {
+      return null
+    }
+    touchActivity(distro)
+    if (host.authCookie === null && (host.authUrl !== null || host.token !== null)) {
+      await ensureGuestCookie(distro).catch(() => null)
+    }
+    return {
+      distro,
+      port: host.port,
+      origin: `http://127.0.0.1:${host.port}`,
+      authCookie: host.authCookie,
     }
   }
 
@@ -79,6 +241,70 @@ export function createHostManager({ cfg, state, isWindowsController, isGuest, gu
       throw new Error(`Unknown WSL distro "${distro}".`)
     }
     return found
+  }
+
+  function upsertCachedWorkspace(distro, rawWorkspace) {
+    const normalized = normalizeCachedWorkspace(rawWorkspace)
+    if (normalized === null) return null
+    const list = Array.isArray(state.wslWorkspaces[distro]) ? [...state.wslWorkspaces[distro]] : []
+    const idx = list.findIndex((item) =>
+      (normalized.workspaceId !== null && item.workspaceId === normalized.workspaceId)
+      || item.path === normalized.path,
+    )
+    if (idx >= 0) {
+      const prev = list[idx]
+      list[idx] = {
+        ...prev,
+        ...normalized,
+        workspaceId: normalized.workspaceId ?? prev.workspaceId,
+        sessions: normalized.sessions.length > 0 ? normalized.sessions : prev.sessions,
+      }
+    } else {
+      list.push(normalized)
+    }
+    state.wslWorkspaces[distro] = list
+    writeState(state)
+    return list[idx >= 0 ? idx : list.length - 1]
+  }
+
+  function replaceCachedWorkspaces(distro, rawWorkspaces, { hasRunningSessions } = {}) {
+    if (typeof distro !== 'string' || distro.trim() === '' || !Array.isArray(rawWorkspaces)) return false
+    const prevList = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : []
+    const nextList = []
+    for (const raw of rawWorkspaces) {
+      const normalized = normalizeCachedWorkspace(raw)
+      if (normalized === null) continue
+      const prev = prevList.find((item) =>
+        (normalized.workspaceId !== null && item.workspaceId === normalized.workspaceId)
+        || item.path === normalized.path,
+      )
+      nextList.push({
+        ...normalized,
+        sessions: normalized.sessions.length > 0 || Array.isArray(raw.sessions)
+          ? normalized.sessions
+          : (prev?.sessions ?? []),
+      })
+    }
+    state.wslWorkspaces[distro] = nextList
+    touchActivity(distro, hasRunningSessions)
+    writeState(state)
+    return true
+  }
+
+  function removeCachedWorkspace(distro, { workspaceId = null, path = null } = {}) {
+    const list = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : []
+    if (list.length === 0) return false
+    const normPath = typeof path === 'string' && path.trim() !== '' ? normalizeLinuxPath(path) : null
+    const next = list.filter((item) => {
+      if (workspaceId !== null && item.workspaceId === workspaceId) return false
+      if (normPath !== null && item.path === normPath) return false
+      return true
+    })
+    if (next.length === list.length) return false
+    if (next.length === 0) delete state.wslWorkspaces[distro]
+    else state.wslWorkspaces[distro] = next
+    writeState(state)
+    return true
   }
 
   /** Probe Linux Node, DSH binary, installed plugins, and Linux CLIs inside one distro. */
@@ -313,6 +539,14 @@ npm install --no-audit --no-fund "@deepseek-ai/dsh@${dshVer}"
           const copyPlugin = (srcPath, name) => [
             `rm -rf "$HOME/.dsh-wsl/plugins/${name}" && mkdir -p "$HOME/.dsh-wsl/plugins/${name}"`,
             `for _item in package.json index.js client.js cordis.patch.yml icon.svg README.md locale docs; do [ -e ${JSON.stringify(srcPath)}/"$_item" ] && cp -R ${JSON.stringify(srcPath)}/"$_item" "$HOME/.dsh-wsl/plugins/${name}/"; done`,
+            `_nm="$HOME/.dsh/profiles/web/node_modules/@dsh-workbench/${name}"`,
+            'if [ -d "$_nm" ]; then',
+            '  _target=$(readlink -f "$_nm" 2>/dev/null || echo "$_nm")',
+            `  _src_real=$(readlink -f "$HOME/.dsh-wsl/plugins/${name}" 2>/dev/null || echo "$HOME/.dsh-wsl/plugins/${name}")`,
+            '  if [ "$_target" != "$_src_real" ]; then',
+            `    for _item in package.json index.js client.js cordis.patch.yml icon.svg README.md locale docs; do [ -e "$HOME/.dsh-wsl/plugins/${name}/$_item" ] && rm -rf "$_target/$_item" && cp -R "$HOME/.dsh-wsl/plugins/${name}/$_item" "$_target/"; done`,
+            '  fi',
+            'fi',
           ].join('\n')
 
           const syncCmds = [
@@ -353,7 +587,9 @@ fi
 
         const refreshed = await inspectDistro(distro)
         if (!syncPluginsOnly) {
-          host.status = prevStatus === 'running' ? 'running' : 'stopped'
+          host.status = prevStatus === 'running'
+            ? 'running'
+            : (prevStatus === 'starting' ? 'starting' : 'stopped')
           appendLog(distro, '=== Deployment complete ===')
         }
         return { ok: true, probe: refreshed }
@@ -376,143 +612,315 @@ fi
 
   /** Register a Linux directory as a Workspace inside the running WSL Linux DSH Host. */
   async function registerRemoteWorkspace(distro, linuxPath) {
-    const host = hostsByDistro.get(distro)
-    if (host === undefined || host.status !== 'running' || !Number.isInteger(host.port) || host.token === null) {
-      return { ok: false, skipped: true }
+    return callGuest(distro, { action: 'guest-create-workspace', path: linuxPath }, 10_000)
+  }
+
+  /** Delete a Workspace inside the running WSL Linux DSH Host. */
+  async function deleteRemoteWorkspace(distro, workspaceId) {
+    if (typeof workspaceId !== 'string' || workspaceId.trim() === '') return { ok: false, skipped: true }
+    return callGuest(distro, { action: 'guest-delete-workspace', workspaceId }, 10_000)
+  }
+
+  /** Pull the authoritative workspace list from a running WSL Linux DSH Host into local cache. */
+  async function syncWorkspacesFromGuest(distro) {
+    const res = await callGuest(distro, { action: 'guest-list-workspaces' }, 10_000)
+    if (!res.ok || !Array.isArray(res.body?.workspaces)) return { ok: false }
+    const prevList = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : []
+    const merged = res.body.workspaces
+      .map((item) => {
+        const normalized = normalizeCachedWorkspace(item)
+        if (normalized === null) return null
+        const prev = prevList.find((p) =>
+          (normalized.workspaceId !== null && p.workspaceId === normalized.workspaceId)
+          || p.path === normalized.path,
+        )
+        return {
+          ...normalized,
+          sessions: normalized.sessions.length > 0 ? normalized.sessions : (prev?.sessions ?? []),
+        }
+      })
+      .filter(Boolean)
+    state.wslWorkspaces[distro] = merged
+    writeState(state)
+    return { ok: true, workspaces: merged }
+  }
+
+  /**
+   * Add a WSL workspace natively inside the distro's Linux DSH Host (no Windows 9P UNC registration).
+   * Starts the distro's Linux DSH Host on demand if it is currently stopped.
+   */
+  async function addWslWorkspace(distro, rawLinuxPath) {
+    await assertValidDistro(distro)
+    const linuxPath = normalizeLinuxPath(rawLinuxPath)
+    if (!isHostRunning(distro)) {
+      const started = await startHost(distro)
+      if (!started.ok) {
+        return { ok: false, error: started.error ?? `Failed to start Linux DSH Host for "${distro}".` }
+      }
     }
-    return postLoopbackJson(
-      host.port,
-      ROUTE_PATH,
-      { action: 'guest-create-workspace', path: linuxPath },
-      { 'x-dsh-workbench-wsl-token': host.token },
-      10_000,
-    )
+    const remote = await registerRemoteWorkspace(distro, linuxPath)
+    if (!remote.ok || remote.body?.ok !== true) {
+      return { ok: false, error: remote.body?.error ?? `Failed to create workspace "${linuxPath}" inside "${distro}".` }
+    }
+    const created = remote.body.workspace ?? { workspaceId: null, path: linuxPath, title: workspaceTitleFromPath(linuxPath) }
+    const saved = upsertCachedWorkspace(distro, {
+      workspaceId: created.workspaceId ?? null,
+      path: created.path ?? linuxPath,
+      title: created.title ?? workspaceTitleFromPath(created.path ?? linuxPath),
+    })
+    state.lastDistro = distro
+    state.lastPickerTab = 'wsl'
+    state.lastPathByDistro[distro] = saved?.path ?? linuxPath
+    writeState(state)
+    return { ok: true, distro, workspace: saved, host: serializeHost(distro) }
+  }
+
+  /** Remove a WSL workspace from the Linux DSH Host (when running) and the local sidebar cache. */
+  async function removeWslWorkspace(distro, { workspaceId = null, path = null } = {}) {
+    await assertValidDistro(distro)
+    let targetId = typeof workspaceId === 'string' && workspaceId.trim() !== '' ? workspaceId.trim() : null
+    if (targetId === null && typeof path === 'string' && path.trim() !== '') {
+      const normPath = normalizeLinuxPath(path)
+      const cached = (state.wslWorkspaces[distro] ?? []).find((item) => item.path === normPath)
+      if (typeof cached?.workspaceId === 'string' && cached.workspaceId !== '') {
+        targetId = cached.workspaceId
+      }
+    }
+    if (isHostRunning(distro) && targetId !== null) {
+      await deleteRemoteWorkspace(distro, targetId).catch(() => {})
+    }
+    removeCachedWorkspace(distro, { workspaceId: targetId, path })
+    return { ok: true }
   }
 
   /** Start the native Linux DSH Host inside a WSL distro. */
   async function startHost(distro) {
+    const existing = startInFlight.get(distro)
+    if (existing !== undefined) return existing
     await assertValidDistro(distro)
+    const inFlight = startInFlight.get(distro)
+    if (inFlight !== undefined) return inFlight
+
     const host = getOrCreateHostEntry(distro)
     if (host.status === 'running' && host.url !== null) {
       const alive = await probeHttp(`${host.url}/`)
-      if (alive.ok) return { ok: true, host: serializeHost(distro) }
+      if (alive.ok) {
+        if (alive.status === 401 && (host.authUrl === null || host.authCookie === null)) {
+          await ensureGuestCookie(distro, { forceRefresh: host.authCookie === null })
+        }
+        notifyHostChange(distro, true)
+        touchActivity(distro)
+        return { ok: true, host: serializeHost(distro) }
+      }
     }
-    if (host.status === 'starting' || host.status === 'deploying') {
+    if (host.status === 'deploying') {
       return { ok: false, error: `WSL Host for "${distro}" is already ${host.status}.` }
     }
 
-    let probe = await inspectDistro(distro)
-    if (!probe.dshReady) {
-      const deployed = await setupDistro(distro)
-      if (!deployed.ok) return { ok: false, error: deployed.error ?? 'Failed to deploy Linux DSH Host.' }
-      probe = deployed.probe
-    } else {
-      await syncGuestConfig(distro).catch(() => {})
-      if (probe.hasWslBridge || probe.hasCliBridge) {
-        await setupDistro(distro, { syncPluginsOnly: true }).catch(() => {})
-      }
-    }
-
-    const existingPref = state.portByDistro[distro]
-    const usedPorts = new Set([...hostsByDistro.values()].map((item) => item.port).filter(Boolean))
-    let desired = Number.isInteger(existingPref) ? existingPref : (cfg.portBase ?? DEFAULT_PORT_BASE)
-    while (usedPorts.has(desired)) desired += 1
-    const port = await findFreePort(desired)
-    state.portByDistro[distro] = port
-    writeState(state)
-
-    const token = randomBytes(16).toString('hex')
-    const color = resolveColor(state, distro)
-
     host.status = 'starting'
-    host.port = port
-    host.url = `http://127.0.0.1:${port}`
-    host.token = token
     host.lastError = null
-    appendLog(distro, `Starting Linux DSH Host on http://127.0.0.1:${port} ...`)
+    appendLog(distro, `Preparing Linux DSH Host in WSL "${distro}" ...`)
 
-    const launchScript = [
-      LINUX_CLEAN_PATH_SH,
-      `export DSH_WORKBENCH_WSL_DISTRO=${JSON.stringify(distro)}`,
-      `export DSH_WORKBENCH_WSL_TOKEN=${JSON.stringify(token)}`,
-      `export DSH_WORKBENCH_WSL_COLOR=${JSON.stringify(color)}`,
-      `export DSH_WORKBENCH_WSL_BADGE=${state.showDistroBadge ? '1' : '0'}`,
-      'DSH_BIN="$HOME/.dsh-wsl/runtime/node_modules/.bin/dsh"',
-      '[ -x "$DSH_BIN" ] || DSH_BIN=$(command -v dsh)',
-      `exec "$DSH_BIN" --profile web --no-open --host 127.0.0.1 --port ${port}`,
-    ].join('\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-
-    let child
-    try {
-      child = spawn('wsl.exe', ['-d', distro, '--', 'bash', '-s'], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: { ...process.env, WSL_UTF8: '1' },
-      })
-      child.stdin.on('error', () => {})
-      child.stdin.end(launchScript, 'utf8')
-    } catch (error) {
-      host.status = 'error'
-      host.lastError = error instanceof Error ? error.message : String(error)
-      appendLog(distro, `Failed to spawn WSL Host: ${host.lastError}`)
-      return { ok: false, error: host.lastError }
-    }
-
-    host.child = child
-    host.pid = child.pid ?? null
-    host.startedAt = Date.now()
-
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => appendLog(distro, chunk))
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (chunk) => appendLog(distro, chunk))
-    child.on('error', (error) => {
-      if (host.child !== child) return
-      host.status = 'error'
-      host.lastError = error.message
-      host.child = null
-      host.pid = null
-      appendLog(distro, `Process error: ${error.message}`)
-    })
-    child.on('close', (code, signal) => {
-      if (host.child !== child) return
-      const wasStarting = host.status === 'starting'
-      host.child = null
-      host.pid = null
-      if (host.status !== 'stopped') {
-        host.status = code === 0 ? 'stopped' : 'error'
-        if (code !== 0) {
-          host.lastError = `Linux DSH Host exited (${signal ?? `code ${code}`})`
-        } else if (wasStarting) {
-          host.lastError = 'Linux DSH Host exited before becoming ready'
+    const job = (async () => {
+      try {
+        let probe = await inspectDistro(distro)
+        if (host.status === 'stopped') {
+          return { ok: false, error: 'Linux DSH Host startup was cancelled.' }
         }
-      }
-      appendLog(distro, `Linux DSH Host exited (${signal ?? `code ${code}`})`)
-    })
-
-    const deadline = Date.now() + 45_000
-    while (Date.now() < deadline) {
-      if (host.child !== child || host.status === 'error' || host.status === 'stopped') {
-        return { ok: false, error: host.lastError ?? 'Linux DSH Host exited during startup.' }
-      }
-      const check = await probeHttp(`${host.url}/`, 1200)
-      if (check.ok) {
-        host.status = 'running'
-        appendLog(distro, `Linux DSH Host is ready at ${host.url}`)
-        for (const ws of Object.values(state.workspaces)) {
-          if (ws?.distro === distro && typeof ws.linuxPath === 'string') {
-            void registerRemoteWorkspace(distro, ws.linuxPath).catch(() => {})
+        if (!probe.dshReady) {
+          const deployed = await setupDistro(distro)
+          if (!deployed.ok) return { ok: false, error: deployed.error ?? 'Failed to deploy Linux DSH Host.' }
+          probe = deployed.probe
+          if (host.status === 'stopped') {
+            return { ok: false, error: 'Linux DSH Host startup was cancelled.' }
+          }
+          host.status = 'starting'
+        } else {
+          await syncGuestConfig(distro).catch(() => {})
+          if (probe.hasWslBridge || probe.hasCliBridge) {
+            await setupDistro(distro, { syncPluginsOnly: true }).catch(() => {})
           }
         }
-        return { ok: true, host: serializeHost(distro) }
-      }
-      await new Promise((r) => setTimeout(r, 600))
-    }
+        if (host.status === 'stopped') {
+          return { ok: false, error: 'Linux DSH Host startup was cancelled.' }
+        }
 
-    host.status = 'error'
-    host.lastError = 'Timed out waiting for Linux DSH Host to listen.'
-    appendLog(distro, `ERROR: ${host.lastError}`)
-    return { ok: false, error: host.lastError }
+        const existingPref = state.portByDistro[distro]
+        const usedPorts = new Set([...hostsByDistro.values()].map((item) => item.port).filter(Boolean))
+        let desired = Number.isInteger(existingPref) ? existingPref : (cfg.portBase ?? DEFAULT_PORT_BASE)
+        while (usedPorts.has(desired)) desired += 1
+        const port = await findFreePort(desired)
+        state.portByDistro[distro] = port
+        writeState(state)
+
+        const token = randomBytes(16).toString('hex')
+        const color = resolveColor(state, distro)
+
+        host.status = 'starting'
+        host.port = port
+        host.url = `http://127.0.0.1:${port}`
+        host.authUrl = null
+        host.authCookie = null
+        host.token = token
+        host.lastError = null
+        host.hasRunningSessions = false
+        appendLog(distro, `Starting Linux DSH Host on http://127.0.0.1:${port} ...`)
+
+        const launchScript = [
+          LINUX_CLEAN_PATH_SH,
+          `export DSH_WORKBENCH_WSL_DISTRO=${JSON.stringify(distro)}`,
+          `export DSH_WORKBENCH_WSL_TOKEN=${JSON.stringify(token)}`,
+          `export DSH_WORKBENCH_WSL_COLOR=${JSON.stringify(color)}`,
+          `export DSH_WORKBENCH_WSL_BADGE=${state.showDistroBadge ? '1' : '0'}`,
+          'DSH_BIN="$HOME/.dsh-wsl/runtime/node_modules/.bin/dsh"',
+          '[ -x "$DSH_BIN" ] || DSH_BIN=$(command -v dsh)',
+          `exec "$DSH_BIN" --profile web --no-open --host 127.0.0.1 --port ${port}`,
+        ].join('\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+
+        let child
+        try {
+          child = spawn('wsl.exe', ['-d', distro, '--', 'bash', '-s'], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            env: { ...process.env, WSL_UTF8: '1' },
+          })
+          child.stdin.on('error', () => {})
+          child.stdin.end(launchScript, 'utf8')
+        } catch (error) {
+          host.status = 'error'
+          host.lastError = error instanceof Error ? error.message : String(error)
+          appendLog(distro, `Failed to spawn WSL Host: ${host.lastError}`)
+          return { ok: false, error: host.lastError }
+        }
+
+        host.child = child
+        host.pid = child.pid ?? null
+        host.startedAt = Date.now()
+        host.lastActivityAt = host.startedAt
+
+        let stdoutLineBuf = ''
+        let stderrLineBuf = ''
+        const scanAuthOutput = (chunk, isStderr) => {
+          if (host.authUrl !== null) return
+          let buf = (isStderr ? stderrLineBuf : stdoutLineBuf) + chunk
+          const lines = buf.split(/\r?\n/)
+          buf = lines.pop() ?? ''
+          if (isStderr) stderrLineBuf = buf
+          else stdoutLineBuf = buf
+          for (const line of lines) {
+            const found = extractAuthenticatedUrl(line, port)
+            if (found !== null) {
+              host.authUrl = found
+              break
+            }
+          }
+        }
+
+        child.stdout.setEncoding('utf8')
+        child.stdout.on('data', (chunk) => {
+          scanAuthOutput(chunk, false)
+          appendLog(distro, chunk)
+        })
+        child.stderr.setEncoding('utf8')
+        child.stderr.on('data', (chunk) => {
+          scanAuthOutput(chunk, true)
+          appendLog(distro, chunk)
+        })
+        child.on('error', (error) => {
+          if (host.child !== child) return
+          host.status = 'error'
+          host.lastError = error.message
+          host.authCookie = null
+          host.child = null
+          host.pid = null
+          host.hasRunningSessions = false
+          notifyHostChange(distro, false)
+          appendLog(distro, `Process error: ${error.message}`)
+        })
+        child.on('close', (code, signal) => {
+          if (host.child !== child) return
+          const wasStarting = host.status === 'starting'
+          host.authCookie = null
+          host.child = null
+          host.pid = null
+          host.hasRunningSessions = false
+          if (host.status !== 'stopped') {
+            host.status = code === 0 ? 'stopped' : 'error'
+            if (code !== 0) {
+              host.lastError = `Linux DSH Host exited (${signal ?? `code ${code}`})`
+            } else if (wasStarting) {
+              host.lastError = 'Linux DSH Host exited before becoming ready'
+            }
+          }
+          notifyHostChange(distro, false)
+          appendLog(distro, `Linux DSH Host exited (${signal ?? `code ${code}`})`)
+        })
+
+        const deadline = Date.now() + 45_000
+        while (Date.now() < deadline) {
+          if (host.child !== child || host.status === 'error' || host.status === 'stopped') {
+            return { ok: false, error: host.lastError ?? 'Linux DSH Host exited during startup.' }
+          }
+          const check = await probeHttp(`${host.url}/`, 1200)
+          if (check.ok) {
+            if (host.authUrl === null) {
+              const authRes = await postLoopbackJson(
+                port,
+                ROUTE_PATH,
+                { action: 'guest-auth-url' },
+                { 'x-dsh-workbench-wsl-token': token },
+                1500,
+              )
+              if (authRes.ok && typeof authRes.body?.authUrl === 'string' && authRes.body.authUrl.includes('token=')) {
+                host.authUrl = authRes.body.authUrl
+              }
+            }
+            // If `dsh web` enforces browser authentication (401), wait until its launch-token URL is captured.
+            if (check.status !== 401 || host.authUrl !== null) {
+              if (host.authUrl !== null) {
+                const exchanged = await exchangeLaunchCookie(host.authUrl, 4000)
+                if (exchanged.ok && exchanged.cookie !== null) {
+                  host.authCookie = exchanged.cookie
+                }
+              }
+              await syncDshSettingsToGuest(distro, { allowStarting: true }).catch(() => {})
+              host.status = 'running'
+              host.lastActivityAt = Date.now()
+              notifyHostChange(distro, true)
+              appendLog(distro, `Linux DSH Host is ready at ${host.url}`)
+              // Ensure any cached workspaces without a remote id are registered, then sync authoritative list.
+              const cached = Array.isArray(state.wslWorkspaces[distro]) ? [...state.wslWorkspaces[distro]] : []
+              for (const ws of cached) {
+                if (ws.workspaceId === null && typeof ws.path === 'string') {
+                  await registerRemoteWorkspace(distro, ws.path).catch(() => {})
+                }
+              }
+              await syncWorkspacesFromGuest(distro).catch(() => {})
+              return { ok: true, host: serializeHost(distro) }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 600))
+        }
+
+        host.status = 'error'
+        host.lastError = 'Timed out waiting for Linux DSH Host to listen.'
+        appendLog(distro, `ERROR: ${host.lastError}`)
+        return { ok: false, error: host.lastError }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (host.status !== 'stopped') {
+          host.status = 'error'
+          host.lastError = message
+        }
+        appendLog(distro, `ERROR: ${message}`)
+        return { ok: false, error: message }
+      } finally {
+        startInFlight.delete(distro)
+      }
+    })()
+
+    startInFlight.set(distro, job)
+    return job
   }
 
   /** Stop a running Linux DSH Host cleanly. */
@@ -522,9 +930,13 @@ fi
     const child = host.child
     const port = host.port
     host.status = 'stopped'
+    host.authUrl = null
+    host.authCookie = null
     host.child = null
     host.pid = null
     host.startedAt = null
+    host.hasRunningSessions = false
+    notifyHostChange(distro, false)
     if (child !== null) {
       try { child.kill() } catch { /* ignore */ }
     }
@@ -540,6 +952,22 @@ fi
     return startHost(distro)
   }
 
+  /** Stop idle WSL Hosts when idleSleepMinutes > 0 and no sessions are running. */
+  async function checkIdleHosts() {
+    if (!isWindowsController) return
+    const limitMinutes = Number(state.idleSleepMinutes)
+    if (!Number.isFinite(limitMinutes) || limitMinutes <= 0) return
+    const cutoff = Date.now() - limitMinutes * 60_000
+    for (const [distro, host] of hostsByDistro.entries()) {
+      if (host.status !== 'running' || host.hasRunningSessions) continue
+      const last = host.lastActivityAt ?? host.startedAt ?? 0
+      if (last > 0 && last < cutoff) {
+        appendLog(distro, `Auto-sleeping idle Linux DSH Host after ${limitMinutes}m of inactivity.`)
+        await stopHost(distro).catch(() => {})
+      }
+    }
+  }
+
   function serializeHost(distro) {
     const entry = hostsByDistro.get(distro)
     if (entry === undefined) {
@@ -547,8 +975,12 @@ fi
         status: 'stopped',
         port: state.portByDistro[distro] ?? null,
         url: null,
+        authUrl: null,
+        proxyPath: null,
         pid: null,
         startedAt: null,
+        lastActivityAt: null,
+        hasRunningSessions: false,
         lastError: null,
         logs: [],
       }
@@ -557,8 +989,12 @@ fi
       status: entry.status,
       port: entry.port,
       url: entry.status === 'running' ? entry.url : null,
+      authUrl: entry.status === 'running' ? (entry.authUrl ?? entry.url) : null,
+      proxyPath: entry.status === 'running' ? buildGuestProxyPath(distro) : null,
       pid: entry.pid,
       startedAt: entry.startedAt,
+      lastActivityAt: entry.lastActivityAt,
+      hasRunningSessions: entry.hasRunningSessions === true,
       lastError: entry.lastError,
       logs: entry.logs.slice(-120),
     }
@@ -583,6 +1019,7 @@ fi
           showDistroBadge: envBadge,
         },
         distros: [],
+        wslWorkspaces: {},
       }
     }
 
@@ -616,11 +1053,13 @@ fi
         hiddenDistros: state.hiddenDistros,
         syncCliBridge: state.syncCliBridge,
         syncCredentials: state.syncCredentials,
-        autoOpenHostOnAdd: state.autoOpenHostOnAdd,
+        syncDshSettings: state.syncDshSettings,
+        idleSleepMinutes: state.idleSleepMinutes,
         dshVersion: state.dshVersion,
         nodeVersion: state.nodeVersion,
       },
       distros,
+      wslWorkspaces: state.wslWorkspaces,
     }
   }
 
@@ -644,9 +1083,14 @@ fi
     if (['remember', 'wsl', 'windows'].includes(patch.defaultPickerTab)) state.defaultPickerTab = patch.defaultPickerTab
     if (patch.lastPickerTab === 'wsl' || patch.lastPickerTab === 'windows') state.lastPickerTab = patch.lastPickerTab
     if (typeof patch.lastDistro === 'string' && patch.lastDistro !== '') state.lastDistro = patch.lastDistro
+    const prevSyncDsh = state.syncDshSettings
     if (typeof patch.syncCliBridge === 'boolean') state.syncCliBridge = patch.syncCliBridge
     if (typeof patch.syncCredentials === 'boolean') state.syncCredentials = patch.syncCredentials
-    if (typeof patch.autoOpenHostOnAdd === 'boolean') state.autoOpenHostOnAdd = patch.autoOpenHostOnAdd
+    if (typeof patch.syncDshSettings === 'boolean') state.syncDshSettings = patch.syncDshSettings
+    if (patch.idleSleepMinutes !== undefined) {
+      const n = Number(patch.idleSleepMinutes)
+      if (Number.isFinite(n) && n >= 0 && n <= 1440) state.idleSleepMinutes = Math.round(n)
+    }
     if (typeof patch.dshVersion === 'string' && patch.dshVersion.trim() !== '') state.dshVersion = patch.dshVersion.trim()
     if (typeof patch.nodeVersion === 'string' && patch.nodeVersion.trim() !== '') state.nodeVersion = patch.nodeVersion.trim()
     if (Array.isArray(patch.hiddenDistros)) {
@@ -657,21 +1101,40 @@ fi
       for (const [distro, host] of hostsByDistro.entries()) {
         if (host.status === 'running') void syncGuestConfig(distro).catch(() => {})
       }
+      if (state.syncDshSettings && !prevSyncDsh) {
+        void syncDshSettingsToAllRunning().catch(() => {})
+      }
     }
   }
 
   return {
     getCachedDistros: () => cachedDistros,
     hostsByDistro,
+    onHostChange,
+    ensureGuestCookie,
+    getProxyTarget,
+    isHostRunning,
+    callGuest,
+    touchActivity,
     listDistros,
     assertValidDistro,
     inspectDistro,
     syncGuestConfig,
+    syncDshSettingsToGuest,
+    syncDshSettingsToAllRunning,
     setupDistro,
     startHost,
     stopHost,
     restartHost,
+    checkIdleHosts,
     registerRemoteWorkspace,
+    deleteRemoteWorkspace,
+    syncWorkspacesFromGuest,
+    upsertCachedWorkspace,
+    replaceCachedWorkspaces,
+    removeCachedWorkspace,
+    addWslWorkspace,
+    removeWslWorkspace,
     serializeHost,
     snapshot,
     updateSettings,

@@ -1,7 +1,16 @@
 import { React, h } from '../../../../../shared/client/react.js'
-import { api, PRESET_COLORS, refreshState, setSharedState, useSharedState } from '../api.js'
+import {
+  api,
+  effectiveHostStatus,
+  PRESET_COLORS,
+  refreshState,
+  setDistroConnecting,
+  setSharedState,
+  useSharedState,
+} from '../api.js'
 import { colorForDistro } from '../features/icon-styler.js'
 import CSS from '../styles/wsl-bridge.css'
+import { SpinnerSvg } from './icons.js'
 
 export function WslSettingsPage({ t, openWorkbenchFor }) {
   const store = useSharedState()
@@ -22,7 +31,10 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
     })()
   }, [])
 
-  const anyBusy = (data?.distros ?? []).some((d) => d.host?.status === 'deploying' || d.host?.status === 'starting')
+  const anyBusy = (data?.distros ?? []).some((d) => {
+    const status = effectiveHostStatus(d, store.connectingByDistro?.[d.name])
+    return status === 'deploying' || status === 'starting'
+  }) || Object.keys(store.connectingByDistro ?? {}).length > 0
   React.useEffect(() => {
     if (!anyBusy) return
     const id = setInterval(() => { void refreshState() }, 1200)
@@ -41,6 +53,10 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
   const runDistroAction = async (distro, action) => {
     setBusyDistro(`${distro}:${action}`)
     setActionError(null)
+    const isStartLike = action === 'start-host' || action === 'setup-host' || action === 'restart-host'
+    if (isStartLike) {
+      setDistroConnecting(distro, action === 'setup-host' ? 'deploying' : 'starting')
+    }
     try {
       const res = await api('POST', { action, distro })
       if (res.state) setSharedState({ data: res.state })
@@ -49,6 +65,7 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
       setActionError(error instanceof Error ? error.message : String(error))
       await refreshState()
     } finally {
+      if (isStartLike) setDistroConnecting(distro, null)
       setBusyDistro(null)
     }
   }
@@ -141,13 +158,14 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
         ? h('div', { className: 'wslb-card', key: 'empty' }, h('div', { className: 'wslb-desc' }, t('distrosEmpty')))
         : distros.map((item) => {
           const host = item.host ?? { status: 'stopped', url: null, logs: [] }
+          const hostStatus = effectiveHostStatus(item, store.connectingByDistro?.[item.name])
           const probe = item.probe ?? null
           const accent = colorForDistro(data, item.name)
           const hasDetails = probe !== null
           const isExpanded = openDistros[item.name] === true
           const detailsId = `wslb-details-${item.name}`
           const logsVisible = openLogs[item.name] === true
-          const isBusy = busyDistro?.startsWith(`${item.name}:`) || host.status === 'deploying' || host.status === 'starting'
+          const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === 'deploying' || hostStatus === 'starting'
 
           const toggleDistro = () => {
             if (!hasDetails) return
@@ -166,9 +184,9 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
             deploying: t('hostDeploying'),
             stopped: probe?.dshReady ? t('hostStopped') : t('hostNotDeployed'),
             error: t('hostError'),
-          }[host.status] ?? t('hostStopped')
+          }[hostStatus] ?? t('hostStopped')
 
-          const hostTone = host.status === 'running' ? 'ok' : host.status === 'error' ? 'err' : (host.status === 'starting' || host.status === 'deploying' ? 'warn' : undefined)
+          const hostTone = hostStatus === 'running' ? 'ok' : hostStatus === 'error' ? 'err' : (hostStatus === 'starting' || hostStatus === 'deploying' ? 'warn' : undefined)
 
           return h('div', {
             key: item.name,
@@ -195,7 +213,12 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                   item.isDefault ? h('span', { key: 'def', className: 'wslb-pill' }, t('defaultBadge')) : null,
                   h('span', { key: 'ver', className: 'wslb-pill' }, `WSL${item.version}`),
                   h('span', { key: 'wst', className: 'wslb-pill', 'data-tone': item.running ? 'ok' : undefined }, item.running ? t('statusRunning') : t('statusStopped')),
-                  h('span', { key: 'hst', className: 'wslb-pill', 'data-tone': hostTone }, hostLabel),
+                  h('span', { key: 'hst', className: 'wslb-pill', 'data-tone': hostTone }, [
+                    hostStatus === 'starting' || hostStatus === 'deploying'
+                      ? h(SpinnerSvg, { key: 'sp', size: 10 })
+                      : null,
+                    h('span', { key: 'tx' }, hostLabel),
+                  ]),
                 ]),
                 h('div', { className: 'wslb-row-right', key: 'r' }, [
                   host.status === 'running'
@@ -206,7 +229,7 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                       }, t('btnOpenEmbedded')),
                       h('button', {
                         key: 'tab', type: 'button', className: 'wslb-btn',
-                        onClick: () => window.open(host.url, '_blank', 'noopener'),
+                        onClick: () => window.open(host.authUrl || host.url, '_blank', 'noopener'),
                       }, t('btnOpenTab')),
                       h('button', {
                         key: 'restart', type: 'button', className: 'wslb-btn', disabled: isBusy,
@@ -367,6 +390,30 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
             onClick: () => void patchSettings({ defaultPickerTab: 'windows' }),
           }, t('tabWindows')),
         ]),
+      ]),
+      h('div', { className: 'wslb-row', key: 'idle' }, [
+        h('span', { key: 'l', style: { fontSize: '13px' } }, t('idleSleepLabel')),
+        h('div', { className: 'wslb-seg', key: 'seg' }, [
+          ...[
+            [0, t('idleSleepOff')],
+            [15, t('idleSleep15m')],
+            [30, t('idleSleep30m')],
+            [60, t('idleSleep60m')],
+          ].map(([mins, label]) => h('button', {
+            key: String(mins),
+            type: 'button',
+            className: 'wslb-seg-btn',
+            'data-active': String((settings.idleSleepMinutes ?? 0) === mins),
+            onClick: () => void patchSettings({ idleSleepMinutes: mins }),
+          }, label)),
+        ]),
+      ]),
+      h('label', { className: 'wslb-check', key: 'syncdsh' }, [
+        h('input', {
+          key: 'cb', type: 'checkbox', checked: settings.syncDshSettings !== false,
+          onChange: (e) => void patchSettings({ syncDshSettings: e.target.checked }),
+        }),
+        h('span', { key: 'lb' }, t('syncDshSettingsLabel')),
       ]),
       h('label', { className: 'wslb-check', key: 'synccli' }, [
         h('input', {

@@ -16,10 +16,25 @@ export function createNonceTransport({
 
   let requestNonce = typeof bootInfo.nonce === 'string' ? bootInfo.nonce : null
 
+  function resolveEndpointUrl() {
+    if (
+      typeof routePath === 'string'
+      && routePath.startsWith('/')
+      && typeof document !== 'undefined'
+      && typeof document?.baseURI === 'string'
+      && document.baseURI !== ''
+    ) {
+      try {
+        return new URL(routePath.replace(/^\/+/, ''), document.baseURI).href
+      } catch { /* fall back to literal routePath */ }
+    }
+    return routePath
+  }
+
   async function send(method, payload, nonce) {
     const headers = { [headerName]: nonce ?? '', accept: 'application/json' }
     if (method === 'POST') headers['content-type'] = 'application/json'
-    return fetch(routePath, {
+    return fetch(resolveEndpointUrl(), {
       method,
       headers,
       credentials: 'same-origin',

@@ -155,7 +155,7 @@ var ROUTE_PREFIX = "dsh-workbench-";
 var STATE_FILE = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "dsh-workbench", "cli-bridge.json");
 var MODELS_CACHE_FILE = join(process.env.DSH_HOME ?? join(homedir(), ".dsh"), "dsh-workbench", "cli-bridge-models-cache.json");
 var ROUTE_PATH = "/plugin/dsh-workbench/cli-bridge";
-var DEFAULT_TIMEOUT_MS = 30 * 6e4;
+var DEFAULT_TIMEOUT_MS = 0;
 var INSTALL_TIMEOUT_MS = 5 * 6e4;
 var DEFAULT_CONTEXT_WINDOW = 2e5;
 var DEFAULT_MAX_TOKENS = 32e3;
@@ -1920,13 +1920,19 @@ function createAcpSession({
         };
         return;
       }
-      if (closed !== null && startedAlreadyReady && !done) {
+      if (closed !== null && !done) {
+        const stderrText = stderr.trim();
+        const exitDetail = closed.signalName ? `signal ${closed.signalName}` : typeof closed.code === "number" ? `code ${closed.code}` : "unexpected EOF";
         yield {
           kind: "exit",
           code: closed.code ?? 1,
           signalName: closed.signalName,
           stderr,
-          failure: { message: `${binPath} ACP session closed unexpectedly.`, code: "ACP_SESSION_DEAD" }
+          failure: {
+            message: `${binPath} ACP session closed before completing the turn (${exitDetail}).${stderrText === "" ? "" : `
+${stderrText.slice(-1500)}`}`,
+            code: "ACP_SESSION_DEAD"
+          }
         };
         return;
       }
@@ -2196,7 +2202,10 @@ var BUILTIN = [
     docs: "https://docs.grok.com/build/cli/reference",
     credentialPaths: [".grok/auth.json", ".grok/credentials.json", ".grok/session.json", ".config/grok/auth.json"],
     envCredentials: ["XAI_API_KEY"],
+    probeArgs: ["whoami", "--format", "json"],
     discoverArgs: ["models"],
+    /** `grok usage --json` prints the account's plan usage limit as JSON. */
+    quotaArgs: ["usage", "--json"],
     /** Primary transport: `grok agent stdio` ACP JSON-RPC over stdio (no argv length limit). */
     acp: true,
     acpAuth: true,
@@ -2261,6 +2270,7 @@ function buildProviders(config) {
       customUpdate: typeof extra.update === "string" && extra.update.trim() !== "" || typeof extra.updateUnix === "string" && extra.updateUnix.trim() !== "",
       updateArgs: Array.isArray(extra.updateArgs) ? extra.updateArgs.filter((arg) => typeof arg === "string" && arg !== "") : base.updateArgs,
       loginArgs: Array.isArray(extra.loginArgs) ? extra.loginArgs.filter((arg) => typeof arg === "string") : base.loginArgs ?? [],
+      probeArgs: Array.isArray(extra.probeArgs) ? extra.probeArgs.filter((arg) => typeof arg === "string" && arg !== "") : base.probeArgs,
       npmPackage: typeof extra.npmPackage === "string" && extra.npmPackage.trim() !== "" ? extra.npmPackage.trim() : base.npmPackage,
       command: typeof extra.command === "string" && extra.command !== "" ? extra.command : void 0,
       extraArgs: Array.isArray(extra.extraArgs) ? extra.extraArgs.filter((arg) => typeof arg === "string") : [],
@@ -2281,6 +2291,12 @@ function buildProviders(config) {
     };
   });
 }
+function hasEnvCredential(provider) {
+  return Array.isArray(provider?.envCredentials) && provider.envCredentials.some((name) => {
+    const val = provider.env?.[name] ?? process.env[name];
+    return typeof val === "string" && val.trim() !== "";
+  });
+}
 function quickDetect(provider) {
   const binPath = provider.command !== void 0 ? provider.command : whichSync(provider.bin, pathDirs());
   const home = homedir4();
@@ -2295,6 +2311,8 @@ function quickDetect(provider) {
   return { binPath: binPath ?? null, credentialPath: credentialPath ?? null };
 }
 var BROKEN_STUB_RE = /binary is not installed|not installed at|cannot execute binary/i;
+var UNAUTH_STRICT_RE = /not (?:signed|logged) in|not authenticated|\bunauthenticated\b|please (?:sign|log) ?in|log ?in (?:required|first|to continue)|sign in required|authentication required|unauthorized|no account/i;
+var UNAUTH_FAILURE_RE = /not (?:signed|logged) in|not authenticated|\bunauthenticated\b|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i;
 function parseSignInProbe(probe) {
   const rawOut = cleanOutput(probe.out ?? "").trim();
   if (rawOut.startsWith("{")) {
@@ -2302,21 +2320,59 @@ function parseSignInProbe(probe) {
       const parsed = JSON.parse(rawOut);
       if (typeof parsed?.loggedIn === "boolean") return parsed.loggedIn;
       if (typeof parsed?.authenticated === "boolean") return parsed.authenticated;
+      if (typeof parsed?.isAuthenticated === "boolean") return parsed.isAuthenticated;
+      if (typeof parsed?.status === "string") {
+        const status = parsed.status.trim().toLowerCase();
+        if (status === "unauthenticated" || status === "logged_out" || status === "signed_out") return false;
+        if (status === "authenticated" || status === "logged_in" || status === "signed_in") return true;
+      }
     } catch {
     }
   }
-  const text = cleanOutput(`${probe.out}
-${probe.err}`);
-  return probe.ok && !/not (?:signed|logged) in|sign in|log ?in required|unauthorized|no account|"loggedIn"\s*:\s*false/i.test(text);
+  const text = cleanOutput(`${probe.out ?? ""}
+${probe.err ?? ""}`);
+  return probe.ok && !/not (?:signed|logged) in|not authenticated|\bunauthenticated\b|sign in|please log ?in|log ?in (?:required|first|to continue)|unauthorized|no account|authentication required|"(?:loggedIn|authenticated|isAuthenticated)"\s*:\s*false/i.test(text);
+}
+function inferSignInFromDiscover(discoverRun, discovered) {
+  if (discoverRun === null || discoverRun === void 0) return null;
+  const discoverText = cleanOutput(`${discoverRun.out ?? ""}
+${discoverRun.err ?? ""}`);
+  if (UNAUTH_STRICT_RE.test(discoverText)) return false;
+  if (!discoverRun.ok && UNAUTH_FAILURE_RE.test(discoverText)) return false;
+  const concrete = Array.isArray(discovered) ? discovered.filter((model) => !isDefaultModel(model?.id)) : [];
+  if (discoverRun.ok && concrete.length > 0) return true;
+  return null;
 }
 
 // plugins/cli-bridge/src/host/state.js
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join as join5 } from "node:path";
-function readState() {
+function sanitizeHiddenModelsList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (id === "" || isDefaultModel(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+function readState(filePath = STATE_FILE) {
   const knownIds = new Set(BUILTIN.map((provider) => provider.id));
   const knownRoutes = new Set(BUILTIN.map((provider) => `${ROUTE_PREFIX}${provider.id}`));
   const fastCapableIds = new Set(BUILTIN.filter((provider) => provider.supportsFastMode === true).map((provider) => provider.id));
+  const isKnownOrWslRoute = (route) => {
+    if (typeof route !== "string" || !route.startsWith(ROUTE_PREFIX)) return false;
+    if (knownRoutes.has(route)) return true;
+    if (!route.startsWith(`${ROUTE_PREFIX}wsl-`)) return false;
+    for (const id of knownIds) {
+      if (route.endsWith(`-${id}`)) return true;
+    }
+    return false;
+  };
   const isFastRoute = (route) => {
     if (typeof route !== "string" || !route.startsWith(ROUTE_PREFIX)) return false;
     for (const id of fastCapableIds) {
@@ -2325,8 +2381,8 @@ function readState() {
     }
     return false;
   };
-  const raw = readJson(STATE_FILE);
-  const state = { connected: {}, wslConnected: {}, fastMode: {} };
+  const raw = readJson(filePath);
+  const state = { connected: {}, wslConnected: {}, fastMode: {}, hiddenModels: {} };
   const connected = raw?.connected;
   if (connected !== null && typeof connected === "object") {
     for (const [route, value] of Object.entries(connected)) {
@@ -2350,12 +2406,20 @@ function readState() {
       if (typeof value === "boolean" && isFastRoute(route)) state.fastMode[route] = value;
     }
   }
+  const hiddenModels = raw?.hiddenModels;
+  if (hiddenModels !== null && typeof hiddenModels === "object") {
+    for (const [route, list] of Object.entries(hiddenModels)) {
+      if (!isKnownOrWslRoute(route)) continue;
+      const clean = sanitizeHiddenModelsList(list);
+      if (clean.length > 0) state.hiddenModels[route] = clean;
+    }
+  }
   return state;
 }
-function writeState(state) {
+function writeState(state, filePath = STATE_FILE) {
   try {
-    mkdirSync(join5(STATE_FILE, ".."), { recursive: true });
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+    mkdirSync(join5(filePath, ".."), { recursive: true });
+    writeFileSync(filePath, JSON.stringify(state, null, 2), "utf8");
     return true;
   } catch {
     return false;
@@ -2475,6 +2539,8 @@ function createStateController(rt) {
     providers,
     byRoute,
     state,
+    saveState,
+    hiddenModelsOf,
     sessionStore,
     probeCache,
     inFlightActions,
@@ -2522,6 +2588,7 @@ function createStateController(rt) {
         connected: isWslConnected(distro, provider.id),
         models: wslModelsOf(distro, provider),
         availableModels: wslAvailableModelsOf(distro, provider),
+        hiddenModels: hiddenModelsOf(route),
         quota: Array.isArray(info?.quota) ? info.quota : null,
         quotaUpdatedAt: typeof info?.quotaUpdatedAt === "number" ? info.quotaUpdatedAt : null,
         supportsQuota: services.detection.providerSupportsQuota(provider),
@@ -2564,6 +2631,7 @@ function createStateController(rt) {
         connected: isConnected(provider.route),
         models: modelsOf(provider),
         availableModels: availableModelsOf(provider),
+        hiddenModels: hiddenModelsOf(provider.route),
         quota: Array.isArray(cached?.quota) ? cached.quota : null,
         quotaUpdatedAt: typeof cached?.quotaUpdatedAt === "number" ? cached.quotaUpdatedAt : null,
         supportsQuota: services.detection.providerSupportsQuota(provider),
@@ -2620,7 +2688,7 @@ function createStateController(rt) {
       forgetModels(route);
       sessionStore.invalidateAllForVendor(provider.id, null);
     }
-    const saved = writeState(state);
+    const saved = saveState();
     announceModels();
     return { ok: true, saved, state: fullStateSnapshot() };
   }
@@ -2637,7 +2705,7 @@ function createStateController(rt) {
       forgetModels(wslRouteFor(distro, provider.id));
       sessionStore.invalidateAllForVendor(provider.id, distro);
     }
-    const saved = writeState(state);
+    const saved = saveState();
     services.stream.registerWslRoutes();
     announceModels();
     await services.wslEnv.syncWslRemoteState(distro).catch(() => {
@@ -2666,12 +2734,150 @@ function createStateController(rt) {
     const resolvedRoute = distro !== null ? wslRouteFor(distro, provider.id) : provider.route;
     state.fastMode = state.fastMode ?? {};
     state.fastMode[resolvedRoute] = enabled;
-    const saved = writeState(state);
+    const saved = saveState();
     if (distro !== null) {
       await services.wslEnv.syncWslRemoteState(distro).catch(() => {
       });
     }
     return { ok: true, saved, route: resolvedRoute, fastMode: enabled, state: fullStateSnapshot() };
+  }
+  function resolveVisibilityTarget(route, explicitDistro = null) {
+    const cleanDistro = typeof explicitDistro === "string" && explicitDistro.trim() !== "" ? explicitDistro.trim() : null;
+    const target = resolveRoute(route);
+    const distro = target?.distro ?? cleanDistro;
+    let provider = target?.provider ?? null;
+    if (provider === null && distro !== null) {
+      provider = providers.find((p) => p.route === route || p.id === route) ?? null;
+    }
+    if (provider === null) {
+      return { ok: false, error: `Unknown provider "${String(route)}".` };
+    }
+    if (distro !== null && !services.wslEnv.validWslDistro(distro)) {
+      return { ok: false, error: `Unknown WSL distro "${String(distro)}".` };
+    }
+    const resolvedRoute = distro !== null ? wslRouteFor(distro, provider.id) : provider.route;
+    return { ok: true, resolvedRoute, provider, distro };
+  }
+  async function setModelVisibility(route, modelId, visible, explicitDistro = null) {
+    if (typeof visible !== "boolean") {
+      return { ok: false, error: "visible must be a boolean" };
+    }
+    const cleanModelId = typeof modelId === "string" ? modelId.trim() : "";
+    if (cleanModelId === "" || isDefaultModel(cleanModelId)) {
+      return { ok: false, error: "modelId must be a non-empty model identifier" };
+    }
+    const resolved = resolveVisibilityTarget(route, explicitDistro);
+    if (!resolved.ok) return resolved;
+    const { resolvedRoute, distro } = resolved;
+    state.hiddenModels = state.hiddenModels ?? {};
+    const current = new Set(sanitizeHiddenModelsList(state.hiddenModels[resolvedRoute]));
+    if (visible) current.delete(cleanModelId);
+    else current.add(cleanModelId);
+    if (current.size === 0) delete state.hiddenModels[resolvedRoute];
+    else state.hiddenModels[resolvedRoute] = [...current];
+    const saved = saveState();
+    try {
+      ctx.emit("llm/models-updated", resolvedRoute);
+    } catch {
+    }
+    if (distro !== null) {
+      await services.wslEnv.syncWslRemoteState(distro).catch(() => {
+      });
+    }
+    return {
+      ok: true,
+      saved,
+      route: resolvedRoute,
+      modelId: cleanModelId,
+      visible,
+      hiddenModels: hiddenModelsOf(resolvedRoute),
+      state: fullStateSnapshot()
+    };
+  }
+  async function setModelsVisibility({ route = null, distro: explicitDistro = null, modelIds = null, visible, targets = null } = {}) {
+    if (typeof visible !== "boolean") {
+      return { ok: false, error: "visible must be a boolean" };
+    }
+    const entries = [];
+    if (Array.isArray(targets)) {
+      for (const item of targets) {
+        if (item === null || typeof item !== "object") {
+          return { ok: false, error: "Each visibility target must be an object" };
+        }
+        const resolved = resolveVisibilityTarget(item.route, item.distro ?? null);
+        if (!resolved.ok) return resolved;
+        entries.push({
+          ...resolved,
+          modelIds: Array.isArray(item.modelIds) ? item.modelIds : null
+        });
+      }
+    } else if (route !== null && route !== void 0 && route !== "") {
+      const resolved = resolveVisibilityTarget(route, explicitDistro);
+      if (!resolved.ok) return resolved;
+      entries.push({
+        ...resolved,
+        modelIds: Array.isArray(modelIds) ? modelIds : null
+      });
+    } else {
+      for (const provider of providers) {
+        if (isConnected(provider.route)) {
+          entries.push({ resolvedRoute: provider.route, provider, distro: null, modelIds: null });
+        }
+      }
+      for (const item of rt.getCachedWslDistros()) {
+        for (const provider of providers) {
+          if (isWslConnected(item.name, provider.id)) {
+            entries.push({
+              resolvedRoute: wslRouteFor(item.name, provider.id),
+              provider,
+              distro: item.name,
+              modelIds: null
+            });
+          }
+        }
+      }
+    }
+    state.hiddenModels = state.hiddenModels ?? {};
+    const touchedRoutes = [];
+    const touchedDistros = /* @__PURE__ */ new Set();
+    for (const entry of entries) {
+      const { resolvedRoute, provider, distro: entryDistro, modelIds: entryModelIds } = entry;
+      const current = new Set(sanitizeHiddenModelsList(state.hiddenModels[resolvedRoute]));
+      if (visible) {
+        if (Array.isArray(entryModelIds)) {
+          for (const id of sanitizeHiddenModelsList(entryModelIds)) current.delete(id);
+        } else {
+          current.clear();
+        }
+      } else {
+        const ids = Array.isArray(entryModelIds) ? sanitizeHiddenModelsList(entryModelIds) : sanitizeHiddenModelsList(
+          (entryDistro !== null ? wslAvailableModelsOf(entryDistro, provider) : availableModelsOf(provider)).map((model) => model.id)
+        );
+        for (const id of ids) current.add(id);
+      }
+      if (current.size === 0) delete state.hiddenModels[resolvedRoute];
+      else state.hiddenModels[resolvedRoute] = [...current];
+      if (!touchedRoutes.includes(resolvedRoute)) touchedRoutes.push(resolvedRoute);
+      if (entryDistro !== null) touchedDistros.add(entryDistro);
+    }
+    const saved = saveState();
+    for (const touchedRoute of touchedRoutes) {
+      try {
+        ctx.emit("llm/models-updated", touchedRoute);
+      } catch {
+      }
+    }
+    if (touchedDistros.size > 0) {
+      await Promise.all([...touchedDistros].map((d) => services.wslEnv.syncWslRemoteState(d).catch(() => {
+      })));
+    }
+    return {
+      ok: true,
+      saved,
+      routes: touchedRoutes,
+      visible,
+      state: fullStateSnapshot()
+    };
   }
   return {
     snapshotWslDistro,
@@ -2680,7 +2886,9 @@ function createStateController(rt) {
     announceModels,
     setConnected,
     setWslConnected,
-    setFastMode
+    setFastMode,
+    setModelVisibility,
+    setModelsVisibility
   };
 }
 
@@ -2788,13 +2996,13 @@ function parseModelList(text) {
       for (const item of list) {
         if (typeof item === "string" && item.trim() !== "") {
           const id = item.trim();
-          if (!seen2.has(id)) {
+          if (!isDefaultModel(id) && !seen2.has(id)) {
             seen2.add(id);
             out.push({ id, name: id });
           }
         } else if (item !== null && typeof item === "object") {
           const id = String(item.id ?? item.model ?? item.slug ?? "").trim();
-          if (id === "" || seen2.has(id)) continue;
+          if (id === "" || isDefaultModel(id) || seen2.has(id)) continue;
           seen2.add(id);
           const name = String(item.name ?? item.display_name ?? item.label ?? id).trim() || id;
           out.push({ id, name });
@@ -2810,11 +3018,12 @@ function parseModelList(text) {
     const trimmed = line.replace(/^[\s*•\-]+/, "").trim();
     if (trimmed === "" || /^[-─═|+]+$/.test(trimmed)) continue;
     if (/^(usage|error|fetching|loading|available models?|models?|model\s+id|id\s+name|default\s+model|sign ?in|not (?:logged|signed) in)/i.test(trimmed)) continue;
+    if (/^(?:you are\b|not authenticated\b|unauthenticated\b|please (?:sign|log) ?in\b|authentication required\b|log ?in required\b|sign in required\b)/i.test(trimmed)) continue;
     const match = /^(\S+)(?:\s{2,}(.*))?$/.exec(trimmed) ?? /^(\S+)\s+(.*)$/.exec(trimmed);
     if (match === null) continue;
     const id = match[1].replace(/,$/, "");
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(id)) continue;
-    if (seen.has(id)) continue;
+    if (isDefaultModel(id) || seen.has(id)) continue;
     seen.add(id);
     const label = (match[2] ?? "").replace(/^\(default\)\s*/i, "").trim();
     models.push({ id, name: label || id });
@@ -3139,9 +3348,97 @@ function parseMcpInventory(text) {
   }
   return rows;
 }
-function parseQuota(text) {
+function normalizeQuotaResetAt(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed !== "" && Number.isFinite(Date.parse(trimmed))) return trimmed;
+    return null;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e12 ? raw : raw * 1e3;
+    try {
+      const iso = new Date(ms).toISOString();
+      return typeof iso === "string" && iso !== "" ? iso : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+function formatQuotaPeriodLabel(period, fallback = "Plan limit") {
+  if (typeof period !== "string" || period.trim() === "") return fallback;
+  const raw = period.trim();
+  const lower = raw.toLowerCase();
+  if (/^(?:5[\s_-]*h(?:our)?s?|five[\s_-]*hours?)$/.test(lower)) return "5-hour limit";
+  if (/^(?:daily|day|1[\s_-]*d(?:ay)?|24[\s_-]*h(?:our)?s?)$/.test(lower)) return "Daily limit";
+  if (/^(?:weekly|week|7[\s_-]*d(?:ay)?s?)$/.test(lower)) return "Weekly limit";
+  if (/^(?:monthly|month|(?:28|29|30|31)[\s_-]*d(?:ay)?s?)$/.test(lower)) return "Monthly limit";
+  const hourMatch = /^(\d+)[\s_-]*h(?:our)?s?$/.exec(lower);
+  if (hourMatch !== null) return `${hourMatch[1]}-hour limit`;
+  const dayMatch = /^(\d+)[\s_-]*d(?:ay)?s?$/.exec(lower);
+  if (dayMatch !== null) return `${dayMatch[1]}-day limit`;
+  return raw;
+}
+function parseFinitePercent(raw) {
+  if (raw === void 0 || raw === null || raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+function extractJsonQuotaRow(item, defaultScope) {
+  if (item === null || typeof item !== "object") return null;
+  const remaining = parseFinitePercent(
+    item.remainingPercent ?? item.remaining_percent ?? item.percentRemaining ?? item.percent_remaining
+  );
+  const used = parseFinitePercent(
+    item.usedPercent ?? item.used_percent ?? item.percentUsed ?? item.percent_used
+  );
+  let percent;
+  if (remaining !== null) percent = Math.max(0, Math.min(100, remaining));
+  else if (used !== null) percent = Math.max(0, Math.min(100, 100 - used));
+  else return null;
+  const scope = typeof item.scope === "string" && item.scope.trim() !== "" ? item.scope.trim() : defaultScope;
+  const rawLabel = typeof item.label === "string" && item.label.trim() !== "" ? item.label : item.period ?? item.window ?? "";
+  const label = formatQuotaPeriodLabel(rawLabel, "Plan limit");
+  const resetAt = normalizeQuotaResetAt(item.resetsAt ?? item.resetAt ?? item.resets_at ?? item.reset_at);
+  return { scope, label, percent, resetAt };
+}
+function parseQuotaJson(parsed) {
+  if (parsed === null || typeof parsed !== "object") return [];
+  if (!Array.isArray(parsed) && typeof parsed.status === "string") {
+    const status = parsed.status.trim().toLowerCase();
+    if (status !== "" && status !== "ok" && status !== "ready" && status !== "active") return [];
+  }
+  const defaultScope = !Array.isArray(parsed) && typeof parsed.plan === "string" && parsed.plan.trim() !== "" ? parsed.plan.trim() : "Plan";
   const quota = [];
-  for (const line of cleanOutput(text).split("\n")) {
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      const row = extractJsonQuotaRow(item, "Plan");
+      if (row !== null) quota.push(row);
+    }
+    return quota;
+  }
+  const list = Array.isArray(parsed.limits) ? parsed.limits : Array.isArray(parsed.windows) ? parsed.windows : Array.isArray(parsed.quotas) ? parsed.quotas : null;
+  if (list !== null) {
+    for (const item of list) {
+      const row = extractJsonQuotaRow(item, defaultScope);
+      if (row !== null) quota.push(row);
+    }
+  }
+  const direct = extractJsonQuotaRow(parsed, defaultScope);
+  if (direct !== null) quota.push(direct);
+  return quota;
+}
+function parseQuota(text) {
+  const cleaned = cleanOutput(text).trim();
+  if (cleaned === "") return [];
+  if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+    try {
+      return parseQuotaJson(JSON.parse(cleaned));
+    } catch {
+    }
+  }
+  const quota = [];
+  for (const line of cleaned.split("\n")) {
     const trimmed = line.trim();
     if (trimmed === "") continue;
     const fields = trimmed.split("	").map((field) => field.trim());
@@ -3504,19 +3801,20 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
           }
         }
         const probeRun = await probePromise;
+        const envCredential = typeof detected.credentialPath === "string" && detected.credentialPath.startsWith("env:") || hasEnvCredential(provider);
         if (probeRun !== null) {
           signedIn = parseSignInProbe(probeRun);
-        } else if (discoverRun !== null) {
-          const discoverText = cleanOutput(`${discoverRun.out}
-${discoverRun.err}`);
-          if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-            signedIn = false;
-          } else if (discoverRun.ok && discovered.length > 0) {
+          if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
             signedIn = true;
           }
+        } else if (discoverRun !== null) {
+          signedIn = inferSignInFromDiscover(discoverRun, discovered);
         }
-        if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-          const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runCapture(detected.binPath, provider.quotaArgs, 2e4, provider);
+        if (signedIn === false) {
+          discovered = [];
+        }
+        if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 && signedIn !== false) {
+          const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runCapture(detected.binPath, provider.quotaArgs, 3e4, provider);
           if (usageRun.ok) quota = parseQuota(usageRun.out);
         } else if (provider.quotaSource === "codex-app-server" && signedIn !== false) {
           quota = await fetchCodexQuota(detected.binPath, provider);
@@ -3530,14 +3828,17 @@ ${discoverRun.err}`);
     } else if (discovered.length > 0) {
       setCachedModels(provider.id, null, discovered);
     }
+    const latestCached = probeCache.get(provider.id);
+    const finalQuota = missing || broken || signedIn === false ? [] : quota.length > 0 ? quota : Array.isArray(latestCached?.quota) ? latestCached.quota : [];
+    const finalQuotaUpdatedAt = finalQuota.length > 0 ? quota.length > 0 ? Date.now() : typeof latestCached?.quotaUpdatedAt === "number" ? latestCached.quotaUpdatedAt : Date.now() : null;
     probeCache.set(provider.id, {
       discovered,
       version,
       broken,
       missing,
       signedIn,
-      quota,
-      quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+      quota: finalQuota,
+      quotaUpdatedAt: finalQuotaUpdatedAt,
       configFastMode
     });
     if (missing || broken || signedIn === false) {
@@ -3545,7 +3846,7 @@ ${discoverRun.err}`);
     } else if (!publishedEarly && (discovered.length > 0 || isConnected(provider.route))) {
       emitModelsUpdated(provider.route);
     }
-    return { provider, detected, version, broken, discovered, signedIn, quota };
+    return { provider, detected, version, broken, discovered, signedIn, quota: finalQuota };
   }
   function providerSupportsQuota(provider) {
     return Array.isArray(provider?.quotaArgs) && provider.quotaArgs.length > 0 || provider?.quotaSource === "codex-app-server";
@@ -3587,7 +3888,7 @@ ${discoverRun.err}`);
         const binPath = info?.broken ? null : info?.binPath ?? null;
         if (binPath !== null && info?.signedIn !== false) {
           if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = await services.wslEnv.runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 2e4);
+            const usageRun = await services.wslEnv.runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 3e4);
             if (usageRun.ok) quota = parseQuota(usageRun.out);
           } else if (provider.quotaSource === "codex-app-server") {
             quota = await fetchCodexQuota(binPath, provider, distro);
@@ -3606,7 +3907,7 @@ ${discoverRun.err}`);
         const binPath = cached?.broken ? null : detected.binPath;
         if (binPath !== null && cached?.signedIn !== false) {
           if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = await runCapture(binPath, provider.quotaArgs, 2e4, provider);
+            const usageRun = await runCapture(binPath, provider.quotaArgs, 3e4, provider);
             if (usageRun.ok) quota = parseQuota(usageRun.out);
           } else if (provider.quotaSource === "codex-app-server") {
             quota = await fetchCodexQuota(binPath, provider);
@@ -3971,6 +4272,27 @@ function registerHttpRoute(rt) {
             }
             if (payload?.action === "set-fast-mode") {
               const result = await services.controller.setFastMode(payload?.route, payload?.enabled, targetDistro);
+              jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce });
+              return;
+            }
+            if (payload?.action === "set-model-visibility") {
+              const result = await services.controller.setModelVisibility(
+                payload?.route,
+                payload?.modelId,
+                payload?.visible,
+                targetDistro
+              );
+              jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce });
+              return;
+            }
+            if (payload?.action === "set-models-visibility") {
+              const result = await services.controller.setModelsVisibility({
+                route: payload?.route ?? null,
+                distro: targetDistro,
+                modelIds: Array.isArray(payload?.modelIds) ? payload.modelIds : null,
+                visible: payload?.visible,
+                targets: Array.isArray(payload?.targets) ? payload.targets : null
+              });
               jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce });
               return;
             }
@@ -4727,7 +5049,9 @@ function createRuntimeContext(ctx, config) {
   const cfg = config !== null && typeof config === "object" ? config : {};
   const providers = buildProviders(cfg);
   const byRoute = new Map(providers.map((provider) => [provider.route, provider]));
-  const state = readState();
+  const stateFile = cfg.stateFile === null ? null : typeof cfg.stateFile === "string" && cfg.stateFile.trim() !== "" ? cfg.stateFile : STATE_FILE;
+  const state = stateFile !== null ? readState(stateFile) : { connected: {}, wslConnected: {}, fastMode: {}, hiddenModels: {} };
+  const saveState = () => stateFile !== null ? writeState(state, stateFile) : true;
   const modelCacheFile = cfg.modelCacheFile === null ? null : typeof cfg.modelCacheFile === "string" && cfg.modelCacheFile.trim() !== "" ? cfg.modelCacheFile : MODELS_CACHE_FILE;
   const modelCache = modelCacheFile !== null ? readModelCache(modelCacheFile) : { version: 1, local: {}, wsl: {} };
   function getCachedModels(providerId, distro = null) {
@@ -4768,7 +5092,7 @@ function createRuntimeContext(ctx, config) {
   const preserveToolLedger = cfg.preserveToolLedger !== false;
   const acpIdleTtlMs = Number.isFinite(cfg.acpIdleTtlMs) && cfg.acpIdleTtlMs >= 0 ? cfg.acpIdleTtlMs : DEFAULT_ACP_IDLE_TTL_MS;
   const maxAcpPoolSize = Number.isFinite(cfg.maxAcpPoolSize) && cfg.maxAcpPoolSize >= 1 ? Math.floor(cfg.maxAcpPoolSize) : DEFAULT_MAX_ACP_POOL_SIZE;
-  const timeoutMs = Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_TIMEOUT_MS;
   const maxPromptChars = Number.isFinite(cfg.maxPromptChars) ? cfg.maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
   const contextWindow = Number.isFinite(cfg.contextWindow) ? cfg.contextWindow : DEFAULT_CONTEXT_WINDOW;
   const maxTokens = Number.isFinite(cfg.maxOutputTokens) ? cfg.maxOutputTokens : DEFAULT_MAX_TOKENS;
@@ -4813,6 +5137,14 @@ function createRuntimeContext(ctx, config) {
   }
   const inFlightActions = /* @__PURE__ */ new Map();
   const isConnected = (route) => state.connected[route] === true;
+  function hiddenModelsOf(route) {
+    return sanitizeHiddenModelsList(state.hiddenModels?.[route]);
+  }
+  function isModelHidden(route, modelId) {
+    if (typeof modelId !== "string" || modelId.trim() === "") return false;
+    const list = state.hiddenModels?.[route];
+    return Array.isArray(list) && list.includes(modelId.trim());
+  }
   function spawnEnv(provider) {
     const env = envWithDiscoveredPath({ ...process.env });
     for (const [key, value] of Object.entries(provider?.env ?? {})) {
@@ -4957,7 +5289,7 @@ function createRuntimeContext(ctx, config) {
     if (!isConnected(provider.route)) return [];
     const cached = probeCache.get(provider.id);
     if (cached?.signedIn === false || cached?.broken === true || cached?.missing === true) return [];
-    return rememberModels(provider.route, availableModelsOf(provider)).map((model) => ({
+    return rememberModels(provider.route, availableModelsOf(provider)).filter((model) => !isModelHidden(provider.route, model.id)).map((model) => ({
       provider: provider.route,
       id: model.id,
       name: model.name,
@@ -5097,7 +5429,7 @@ function createRuntimeContext(ctx, config) {
     const info = wslProbeCache.get(distro)?.providers?.[provider.id];
     if (info?.signedIn === false || info?.broken === true || info?.binPath === null) return [];
     const route = wslRouteFor(distro, provider.id);
-    return rememberModels(route, wslAvailableModelsOf(distro, provider)).map((model) => ({
+    return rememberModels(route, wslAvailableModelsOf(distro, provider)).filter((model) => !isModelHidden(route, model.id)).map((model) => ({
       provider: route,
       id: model.id,
       name: model.name,
@@ -5122,6 +5454,9 @@ function createRuntimeContext(ctx, config) {
     providers,
     byRoute,
     state,
+    saveState,
+    hiddenModelsOf,
+    isModelHidden,
     includeSystemPrompt,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,
@@ -5709,6 +6044,7 @@ import { randomBytes as randomBytes2 } from "node:crypto";
 import { mkdirSync as mkdirSync2 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as join10 } from "node:path";
+var AGY_NETWORK_WARNING = /(?:^|\r?\n)[ \t]*⚠\uFE0F?[ \t]+(There was a network issue connecting to the server, please try again\.)\s*$/i;
 function createStreamService(rt) {
   const {
     ctx,
@@ -6220,6 +6556,7 @@ ${mark} \xB7 ${detail}`)) yield event;
           return;
         }
       }
+      let retainedAcpSession = false;
       try {
         if (tempDir !== void 0) mkdirSync2(tempDir, { recursive: true });
         const savedImages = [];
@@ -6275,77 +6612,100 @@ ${mark} \xB7 ${detail}`)) yield event;
             acpPool.register(activeAcpSession);
           }
           usedTransport = "acp";
-          for await (const event of activeAcpSession.runTurn({
-            prompt,
-            model: effectiveModel,
-            timeoutMs,
-            signal: options.signal,
-            permissionMode,
-            keepAlive: allowNative
-          })) {
-            if (event.kind === "acp-session") {
-              if (typeof event.sessionId === "string" && event.sessionId !== "") {
-                capturedNativeSessionId = event.sessionId;
+          const MAX_EMPTY_REPLY_CONTINUES = 2;
+          const CONTINUE_PROMPT = "Continue and complete any remaining work, then provide your final reply to the user.";
+          let acpPrompt = prompt;
+          let emptyReplyContinues = 0;
+          while (true) {
+            for await (const event of activeAcpSession.runTurn({
+              prompt: acpPrompt,
+              model: effectiveModel,
+              timeoutMs,
+              signal: options.signal,
+              permissionMode,
+              keepAlive: true
+            })) {
+              if (event.kind === "acp-session") {
+                if (typeof event.sessionId === "string" && event.sessionId !== "") {
+                  capturedNativeSessionId = event.sessionId;
+                }
+                continue;
               }
-              continue;
-            }
-            if (event.kind === "acp-text") {
-              acpProduced = true;
-              for (const chunk of emitText(cleanOutput(event.text))) yield chunk;
-              continue;
-            }
-            if (event.kind === "acp-tool-start") {
-              acpProduced = true;
-              for (const chunk of beginTool(event.id, event.text)) yield chunk;
-              continue;
-            }
-            if (event.kind === "acp-tool-end") {
-              acpProduced = true;
-              for (const chunk of endTool(event.id, event.text)) yield chunk;
-              continue;
-            }
-            if (event.kind === "acp-note") {
-              acpProduced = true;
-              for (const chunk of emitProcess(event.text)) yield chunk;
-              continue;
-            }
-            if (event.kind === "acp-usage") {
-              cliUsage = event.usage ?? cliUsage;
-              continue;
-            }
-            if (event.kind === "idle") continue;
-            if (event.kind === "abort") {
-              aborted = true;
-              continue;
-            }
-            if (event.kind === "timeout") {
-              failure = {
-                message: `${provider.vendor} did not finish within ${Math.round(timeoutMs / 1e3)}s and was stopped. It may already have changed files in the workspace; raise config.timeoutMs to give it longer.`,
-                code: "CLI_TIMEOUT"
-              };
-              continue;
-            }
-            if (event.kind === "error") {
-              const message = event.error instanceof Error ? event.error.message : String(event.error);
-              failure = { message: `Could not start ${provider.vendor}: ${message}`, code: "CLI_START_FAILED" };
-              continue;
-            }
-            if (event.kind === "exit") {
-              if (typeof event.sessionId === "string" && event.sessionId !== "") {
-                capturedNativeSessionId = event.sessionId;
+              if (event.kind === "acp-text") {
+                acpProduced = true;
+                for (const chunk of emitText(cleanOutput(event.text))) yield chunk;
+                continue;
               }
-              if (event.failure !== void 0) {
-                failure = event.failure;
-              } else if (!aborted && event.code !== 0) {
-                const stderrText = cleanOutput(event.stderr ?? "").trim();
+              if (event.kind === "acp-tool-start") {
+                acpProduced = true;
+                for (const chunk of beginTool(event.id, event.text)) yield chunk;
+                continue;
+              }
+              if (event.kind === "acp-tool-end") {
+                acpProduced = true;
+                for (const chunk of endTool(event.id, event.text)) yield chunk;
+                continue;
+              }
+              if (event.kind === "acp-note") {
+                acpProduced = true;
+                for (const chunk of emitProcess(event.text)) yield chunk;
+                continue;
+              }
+              if (event.kind === "acp-usage") {
+                cliUsage = event.usage ?? cliUsage;
+                continue;
+              }
+              if (event.kind === "idle") continue;
+              if (event.kind === "abort") {
+                aborted = true;
+                continue;
+              }
+              if (event.kind === "timeout") {
                 failure = {
-                  message: `${provider.vendor} ACP session exited with ${event.signalName ?? `code ${event.code}`}.${stderrText === "" ? "" : `
-${stderrText.slice(-1500)}`}`,
-                  code: "CLI_FAILED"
+                  message: `${provider.vendor} did not finish within ${Math.round(timeoutMs / 1e3)}s and was stopped. It may already have changed files in the workspace; raise config.timeoutMs to give it longer.`,
+                  code: "CLI_TIMEOUT"
                 };
+                continue;
               }
+              if (event.kind === "error") {
+                const message = event.error instanceof Error ? event.error.message : String(event.error);
+                failure = { message: `Could not start ${provider.vendor}: ${message}`, code: "CLI_START_FAILED" };
+                continue;
+              }
+              if (event.kind === "exit") {
+                if (typeof event.sessionId === "string" && event.sessionId !== "") {
+                  capturedNativeSessionId = event.sessionId;
+                }
+                if (event.failure !== void 0) {
+                  failure = event.failure;
+                } else if (!aborted && event.code !== 0) {
+                  const stderrText = cleanOutput(event.stderr ?? "").trim();
+                  failure = {
+                    message: `${provider.vendor} ACP session exited with ${event.signalName ?? `code ${event.code}`}.${stderrText === "" ? "" : `
+${stderrText.slice(-1500)}`}`,
+                    code: "CLI_FAILED"
+                  };
+                }
+                continue;
+              }
+            }
+            if (failure === void 0 && provider.id === "antigravity") {
+              const networkWarning = AGY_NETWORK_WARNING.exec(text);
+              if (networkWarning !== null) {
+                failure = { message: networkWarning[1], code: "CLI_NETWORK_ERROR" };
+              }
+            }
+            if (!aborted && failure === void 0 && acpProduced && text.trim() === "" && activeAcpSession.isAlive() && emptyReplyContinues < MAX_EMPTY_REPLY_CONTINUES) {
+              emptyReplyContinues += 1;
+              for (const chunk of emitProcess(`\u22EF ${provider.vendor} paused before replying, continuing (${emptyReplyContinues}/${MAX_EMPTY_REPLY_CONTINUES})...`)) yield chunk;
+              acpPrompt = CONTINUE_PROMPT;
               continue;
             }
+            break;
+          }
+          if (!allowNative && activeAcpSession !== null) {
+            acpPool.release(activeAcpSession);
+            activeAcpSession = null;
           }
           if (isDeltaAttempt && !emittedAnyOutput && !aborted && (failure !== void 0 || text.trim() === "")) {
             acpPool.release(activeAcpSession);
@@ -6518,7 +6878,10 @@ ${stderr.slice(-1500)}`}`,
             type: "finish",
             reason: {
               kind: "error",
-              failure: {
+              failure: emittedAnyOutput ? {
+                message: `${provider.vendor} finished the turn without a final text reply.`,
+                code: "CLI_EMPTY_REPLY"
+              } : {
                 message: `${provider.vendor} returned no output. Check that the CLI is signed in (${provider.loginHint}).`,
                 code: "CLI_NO_OUTPUT"
               }
@@ -6527,6 +6890,7 @@ ${stderr.slice(-1500)}`}`,
           return;
         }
         if (dshSessionId !== null) {
+          const keepAcp = allowNative && usedTransport === "acp" ? activeAcpSession : null;
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
@@ -6539,10 +6903,12 @@ ${stderr.slice(-1500)}`}`,
             assistantText: text,
             transport: usedTransport,
             nativeSessionId: allowNative ? capturedNativeSessionId : null,
-            acpSession: allowNative && usedTransport === "acp" ? activeAcpSession : null
+            acpSession: keepAcp
           });
+          retainedAcpSession = keepAcp !== null;
         } else if (activeAcpSession !== null) {
           acpPool.release(activeAcpSession);
+          activeAcpSession = null;
         }
         if (services.detection.providerSupportsQuota(provider)) {
           const completedRoute = wslDistro !== null ? wslRouteFor(wslDistro, provider.id) : provider.route;
@@ -6552,6 +6918,9 @@ ${stderr.slice(-1500)}`}`,
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       } finally {
+        if (activeAcpSession !== null && !retainedAcpSession) {
+          acpPool.release(activeAcpSession);
+        }
         removeTempDir(tempDir);
       }
     }
@@ -6696,6 +7065,7 @@ function createWslEnvService(rt, deps = {}) {
     providers,
     byRoute,
     state,
+    saveState,
     timeoutMs,
     contextWindow,
     inFlightActions,
@@ -6807,7 +7177,19 @@ function createWslEnvService(rt, deps = {}) {
         fastModeMap[provider.route] = state.fastMode[wslRoute];
       }
     }
-    const payload = Object.keys(fastModeMap).length > 0 ? { connected: connectedMap, fastMode: fastModeMap } : { connected: connectedMap };
+    const hiddenModelsMap = {};
+    for (const provider of providers) {
+      const wslRoute = wslRouteFor(distro, provider.id);
+      const list = sanitizeHiddenModelsList(state.hiddenModels?.[wslRoute]);
+      if (list.length > 0) {
+        hiddenModelsMap[provider.route] = list;
+      }
+    }
+    const payload = {
+      connected: connectedMap,
+      ...Object.keys(fastModeMap).length > 0 ? { fastMode: fastModeMap } : {},
+      ...Object.keys(hiddenModelsMap).length > 0 ? { hiddenModels: hiddenModelsMap } : {}
+    };
     const script = 'mkdir -p "$HOME/.dsh/dsh-workbench" && cat > "$HOME/.dsh/dsh-workbench/cli-bridge.json"';
     await runWslCapture(["-d", distro, "--", "sh", "-c", script], 8e3, JSON.stringify(payload, null, 2));
   }
@@ -6888,8 +7270,19 @@ function createWslEnvService(rt, deps = {}) {
               }
             }
           }
+          if (remoteState?.hiddenModels !== null && typeof remoteState?.hiddenModels === "object") {
+            state.hiddenModels = state.hiddenModels ?? {};
+            for (const provider of providers) {
+              const wslRoute = wslRouteFor(distro, provider.id);
+              const clean = sanitizeHiddenModelsList(remoteState.hiddenModels[provider.route]);
+              if (clean.length > 0 && state.hiddenModels[wslRoute] === void 0) {
+                state.hiddenModels[wslRoute] = clean;
+                changed = true;
+              }
+            }
+          }
           if (changed) {
-            writeState(state);
+            saveState();
             services.stream.registerWslRoutes();
           }
         } catch {
@@ -6956,25 +7349,29 @@ ${verRun.err}`);
             }
           }
           const probeRun = await probePromise;
+          const envCredential = typeof base.credentialPath === "string" && base.credentialPath.startsWith("env:");
           if (probeRun !== null) {
             signedIn = parseSignInProbe(probeRun);
-          } else if (discoverRun !== null) {
-            const discoverText = cleanOutput(`${discoverRun.out}
-${discoverRun.err}`);
-            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-              signedIn = false;
-            } else if (discoverRun.ok && discovered.length > 0) {
+            if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
               signedIn = true;
             }
+          } else if (discoverRun !== null) {
+            signedIn = inferSignInFromDiscover(discoverRun, discovered);
           }
-          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 2e4);
+          if (signedIn === false) {
+            discovered = [];
+          }
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 && signedIn !== false) {
+            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 3e4);
             if (usageRun.ok) quota = parseQuota(usageRun.out);
           } else if (provider.quotaSource === "codex-app-server" && signedIn !== false) {
             quota = await services.detection.fetchCodexQuota(binPath, provider, distro);
           }
         }
       }
+      const latestInfo = resultMap[provider.id];
+      const finalQuota = binPath === null || broken || signedIn === false ? [] : quota.length > 0 ? quota : Array.isArray(latestInfo?.quota) ? latestInfo.quota : [];
+      const finalQuotaUpdatedAt = finalQuota.length > 0 ? quota.length > 0 ? Date.now() : typeof latestInfo?.quotaUpdatedAt === "number" ? latestInfo.quotaUpdatedAt : Date.now() : null;
       resultMap[provider.id] = {
         binPath,
         credentialPath: base.credentialPath,
@@ -6982,8 +7379,8 @@ ${discoverRun.err}`);
         broken,
         discovered,
         signedIn,
-        quota,
-        quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+        quota: finalQuota,
+        quotaUpdatedAt: finalQuotaUpdatedAt,
         configFastMode: provider.id === "codex" ? wslCodexConfigFastMode : null
       };
       if (binPath === null || broken || signedIn === false) {
@@ -7012,12 +7409,14 @@ ${discoverRun.err}`);
     }
     const bins = provider.bin.map((b) => JSON.stringify(b)).join(" ");
     const creds = (provider.credentialPaths ?? []).map((c) => JSON.stringify(c)).join(" ");
+    const envCreds = (provider.envCredentials ?? []).map((e) => JSON.stringify(e)).join(" ");
     const lines = [
       WSL_CLEAN_PATH_SH,
       'b=""',
       `for n in ${bins}; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then b="$p"; break; fi; done`,
       'c=""',
       `for rel in ${creds}; do if [ -e "$HOME/$rel" ]; then c="$HOME/$rel"; break; fi; done`,
+      ...envCreds ? [`if [ -z "$c" ]; then for ev in ${envCreds}; do eval "_val=\\$$ev"; if [ -n "$_val" ]; then c="env:$ev"; break; fi; done; fi`] : [],
       'printf "PROV=%s\\t%s\\n" "$b" "$c"'
     ];
     if (provider.id === "codex") {
@@ -7077,29 +7476,31 @@ ${verRun.err}`);
           probeRun = await runWslCapture(["-d", distro, "--", binPath, ...provider.probeArgs], 2e4);
           signedIn = parseSignInProbe(probeRun);
         }
-        if (signedIn !== false) {
+        const envCredential = typeof credentialPath === "string" && credentialPath.startsWith("env:");
+        if (signedIn !== false || envCredential) {
           let discoverRun = null;
           if (provider.discoverArgs !== void 0) {
             discoverRun = await runWslCapture(["-d", distro, "--", binPath, ...provider.discoverArgs], 15e3);
             if (discoverRun.ok) discovered = parseModelList(discoverRun.out);
           }
-          if (provider.probeArgs === void 0 && discoverRun !== null) {
-            const discoverText = cleanOutput(`${discoverRun.out}
-${discoverRun.err}`);
-            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-              signedIn = false;
-            } else if (discoverRun.ok && discovered.length > 0) {
-              signedIn = true;
+          if (provider.probeArgs === void 0) {
+            signedIn = inferSignInFromDiscover(discoverRun, discovered);
+          } else if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
+            signedIn = true;
+          }
+          if (signedIn === false) {
+            discovered = [];
+          }
+          if (signedIn !== false) {
+            if (discovered.length === 0 && provider.id === "codex" && wslCodexModels.length > 0) {
+              discovered = wslCodexModels;
             }
-          }
-          if (discovered.length === 0 && provider.id === "codex" && wslCodexModels.length > 0) {
-            discovered = wslCodexModels;
-          }
-          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 2e4);
-            if (usageRun.ok) quota = parseQuota(usageRun.out);
-          } else if (provider.quotaSource === "codex-app-server" && signedIn !== false) {
-            quota = await services.detection.fetchCodexQuota(binPath, provider, distro);
+            if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+              const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs) ? probeRun : await runWslCapture(["-d", distro, "--", binPath, ...provider.quotaArgs], 3e4);
+              if (usageRun.ok) quota = parseQuota(usageRun.out);
+            } else if (provider.quotaSource === "codex-app-server" && signedIn !== false) {
+              quota = await services.detection.fetchCodexQuota(binPath, provider, distro);
+            }
           }
         }
       }

@@ -1,20 +1,126 @@
-import { toWslUncPath } from '../../../../shared/wsl.js'
+import { mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { runWsl } from './wsl-exec.js'
 
-export function createLinuxFs({ assertValidDistro, listDistros }) {
-  /** Wake a stopped WSL distro before accessing its 9P UNC path. */
-  async function wakeDistro(distro) {
-    await assertValidDistro(distro)
-    const res = await runWsl(['-d', distro, '--', 'true'], { timeoutMs: 20_000 })
-    if (!res.ok) throw new Error(res.err || `Failed to start WSL distro "${distro}".`)
-    await listDistros()
-    return true
+/** Native Linux filesystem directory listing used directly inside the WSL Guest Host. */
+export function listLocalLinuxDir(rawPath, showHidden = false) {
+  const home = homedir()
+  const raw = typeof rawPath === 'string' ? rawPath.trim() : ''
+  let target
+  if (raw === '' || raw === '~') target = home
+  else if (raw.startsWith('~/')) target = join(home, raw.slice(2))
+  else target = raw
+  target = resolve(target)
+
+  let st
+  try {
+    st = statSync(target)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : `Not accessible: ${target}`, home }
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, error: `Not a directory: ${target}`, home }
   }
 
-  /** Browse subdirectories inside a WSL distro safely via positional argv. */
+  let dirEntries
+  try {
+    dirEntries = readdirSync(target, { withFileTypes: true })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error), home }
+  }
+
+  const entries = []
+  let truncated = false
+  for (const dirent of dirEntries) {
+    const name = dirent.name
+    if (!showHidden && name.startsWith('.')) continue
+    const full = join(target, name)
+    let isDir = dirent.isDirectory()
+    const isSymlink = dirent.isSymbolicLink()
+    if (!isDir && isSymlink) {
+      try {
+        isDir = statSync(full).isDirectory()
+      } catch {
+        continue
+      }
+    }
+    if (!isDir) continue
+    entries.push({
+      name,
+      path: full,
+      isSymlink,
+      hidden: name.startsWith('.'),
+    })
+    if (entries.length >= 500) {
+      truncated = true
+      break
+    }
+  }
+
+  entries.sort((a, b) => Number(a.hidden) - Number(b.hidden) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+  const parent = target === '/' ? null : dirname(target)
+  return {
+    ok: true,
+    path: target,
+    parent,
+    home,
+    truncated,
+    entries,
+  }
+}
+
+/** Native Linux folder creation used directly inside the WSL Guest Host. */
+export function createLocalLinuxDir(parentPath, folderName) {
+  const cleanName = String(folderName ?? '').trim()
+  if (cleanName === '' || cleanName === '.' || cleanName === '..' || /[/\\\0]/.test(cleanName)) {
+    throw new Error('Invalid folder name.')
+  }
+  const home = homedir()
+  const rawBase = typeof parentPath === 'string' ? parentPath.trim() : ''
+  const base = rawBase === '' || rawBase === '~'
+    ? home
+    : (rawBase.startsWith('~/') ? join(home, rawBase.slice(2)) : rawBase)
+  const target = resolve(base, cleanName)
+  mkdirSync(target, { recursive: true })
+  let canonical = target
+  try {
+    canonical = realpathSync(target)
+  } catch {
+    /* keep resolved target */
+  }
+  return { path: canonical }
+}
+
+export function createLinuxFs({ assertValidDistro, callGuest, isHostRunning }) {
+  /** Browse subdirectories inside a WSL distro — prefers running Guest Host HTTP over wsl.exe. */
   async function listLinuxDir(distro, rawPath, showHidden = false) {
     await assertValidDistro(distro)
     const targetArg = typeof rawPath === 'string' && rawPath.trim() !== '' ? rawPath.trim() : '~'
+
+    if (typeof isHostRunning === 'function' && isHostRunning(distro) && typeof callGuest === 'function') {
+      const remote = await callGuest(distro, {
+        action: 'guest-list-dir',
+        path: targetArg,
+        showHidden: showHidden === true,
+      }, 10_000)
+      if (remote.ok && remote.body !== null && typeof remote.body === 'object') {
+        if (remote.body.ok === true) {
+          return {
+            ok: true,
+            distro,
+            path: remote.body.path,
+            parent: remote.body.parent ?? null,
+            home: remote.body.home ?? '~',
+            truncated: remote.body.truncated === true,
+            entries: Array.isArray(remote.body.entries) ? remote.body.entries : [],
+            viaGuestHost: true,
+          }
+        }
+        return { ok: false, error: remote.body.error || 'Directory not accessible', home: remote.body.home }
+      }
+    }
+
     const pyScript = `
 import os, json, sys
 raw = sys.argv[1]
@@ -108,7 +214,7 @@ done
             home: parsed.home,
             truncated: parsed.truncated === true,
             entries: parsed.entries,
-            uncPath: toWslUncPath(distro, parsed.path),
+            viaGuestHost: false,
           }
         }
         return { ok: false, error: parsed.error || 'Directory not accessible', home: parsed.home }
@@ -148,11 +254,11 @@ done
       home,
       truncated: false,
       entries,
-      uncPath: toWslUncPath(distro, curPath),
+      viaGuestHost: false,
     }
   }
 
-  /** Create a new folder inside a WSL distro. */
+  /** Create a new folder inside a WSL distro — prefers running Guest Host HTTP over wsl.exe. */
   async function createLinuxDir(distro, parentPath, folderName) {
     await assertValidDistro(distro)
     const cleanName = String(folderName ?? '').trim()
@@ -160,12 +266,24 @@ done
       throw new Error('Invalid folder name.')
     }
     const base = typeof parentPath === 'string' && parentPath.trim() !== '' ? parentPath.trim() : '~'
+
+    if (typeof isHostRunning === 'function' && isHostRunning(distro) && typeof callGuest === 'function') {
+      const remote = await callGuest(distro, {
+        action: 'guest-mkdir',
+        parentPath: base,
+        name: cleanName,
+      }, 10_000)
+      if (remote.ok && remote.body?.ok === true && typeof remote.body.path === 'string') {
+        return { path: remote.body.path, viaGuestHost: true }
+      }
+    }
+
     const sh = 'base="$1"; name="$2"; [ "$base" = "~" ] && base="$HOME"; target="${base%/}/$name"; mkdir -p -- "$target" && cd "$target" && pwd -P'
     const res = await runWsl(['-d', distro, '--', 'sh', '-s', '--', base, cleanName], { timeoutMs: 10_000, stdinText: sh })
     if (!res.ok) throw new Error(res.err || 'Failed to create directory.')
     const createdPath = res.out.trim().split('\n').pop() ?? `${base.replace(/\/+$/, '')}/${cleanName}`
-    return { path: createdPath, uncPath: toWslUncPath(distro, createdPath) }
+    return { path: createdPath, viaGuestHost: false }
   }
 
-  return { wakeDistro, listLinuxDir, createLinuxDir }
+  return { listLinuxDir, createLinuxDir }
 }

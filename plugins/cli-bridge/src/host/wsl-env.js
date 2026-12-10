@@ -33,8 +33,8 @@ import {
   UNKNOWN_UPDATE_CMD_RE,
   whichSync,
 } from './process.js'
-import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
-import { writeState } from './state.js'
+import { BROKEN_STUB_RE, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
+import { sanitizeHiddenModelsList } from './state.js'
 
 /**
  * Build the POSIX `sh -c` command that launches a vendor CLI interactively
@@ -63,6 +63,7 @@ export function createWslEnvService(rt, deps = {}) {
     providers,
     byRoute,
     state,
+    saveState,
     timeoutMs,
     contextWindow,
     inFlightActions,
@@ -160,7 +161,7 @@ export function createWslEnvService(rt, deps = {}) {
     return typeof distro === 'string' && rt.getCachedWslDistros().some((d) => d.name === distro)
   }
 
-  /** Sync connected CLI state & fast mode from Windows into WSL `$HOME/.dsh/dsh-workbench/cli-bridge.json`. */
+  /** Sync connected CLI state, fast mode, and hidden models from Windows into WSL `$HOME/.dsh/dsh-workbench/cli-bridge.json`. */
   async function syncWslRemoteState(distro) {
     if (!validWslDistro(distro)) return
     const connectedMap = {}
@@ -175,9 +176,19 @@ export function createWslEnvService(rt, deps = {}) {
         fastModeMap[provider.route] = state.fastMode[wslRoute]
       }
     }
-    const payload = Object.keys(fastModeMap).length > 0
-      ? { connected: connectedMap, fastMode: fastModeMap }
-      : { connected: connectedMap }
+    const hiddenModelsMap = {}
+    for (const provider of providers) {
+      const wslRoute = wslRouteFor(distro, provider.id)
+      const list = sanitizeHiddenModelsList(state.hiddenModels?.[wslRoute])
+      if (list.length > 0) {
+        hiddenModelsMap[provider.route] = list
+      }
+    }
+    const payload = {
+      connected: connectedMap,
+      ...(Object.keys(fastModeMap).length > 0 ? { fastMode: fastModeMap } : {}),
+      ...(Object.keys(hiddenModelsMap).length > 0 ? { hiddenModels: hiddenModelsMap } : {}),
+    }
     const script = 'mkdir -p "$HOME/.dsh/dsh-workbench" && cat > "$HOME/.dsh/dsh-workbench/cli-bridge.json"'
     await runWslCapture(['-d', distro, '--', 'sh', '-c', script], 8000, JSON.stringify(payload, null, 2))
   }
@@ -263,8 +274,19 @@ export function createWslEnvService(rt, deps = {}) {
               }
             }
           }
+          if (remoteState?.hiddenModels !== null && typeof remoteState?.hiddenModels === 'object') {
+            state.hiddenModels = state.hiddenModels ?? {}
+            for (const provider of providers) {
+              const wslRoute = wslRouteFor(distro, provider.id)
+              const clean = sanitizeHiddenModelsList(remoteState.hiddenModels[provider.route])
+              if (clean.length > 0 && state.hiddenModels[wslRoute] === undefined) {
+                state.hiddenModels[wslRoute] = clean
+                changed = true
+              }
+            }
+          }
           if (changed) {
-            writeState(state)
+            saveState()
             services.stream.registerWslRoutes()
           }
         } catch {
@@ -341,26 +363,38 @@ export function createWslEnvService(rt, deps = {}) {
           }
 
           const probeRun = await probePromise
+          const envCredential = typeof base.credentialPath === 'string' && base.credentialPath.startsWith('env:')
           if (probeRun !== null) {
             signedIn = parseSignInProbe(probeRun)
-          } else if (discoverRun !== null) {
-            const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
-            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-              signedIn = false
-            } else if (discoverRun.ok && discovered.length > 0) {
+            if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
               signedIn = true
             }
+          } else if (discoverRun !== null) {
+            signedIn = inferSignInFromDiscover(discoverRun, discovered)
           }
-          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+          if (signedIn === false) {
+            discovered = []
+          }
+          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 && signedIn !== false) {
             const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
               ? probeRun
-              : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
+              : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 30_000)
             if (usageRun.ok) quota = parseQuota(usageRun.out)
           } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
             quota = await services.detection.fetchCodexQuota(binPath, provider, distro)
           }
         }
       }
+
+      const latestInfo = resultMap[provider.id]
+      const finalQuota = (binPath === null || broken || signedIn === false)
+        ? []
+        : (quota.length > 0 ? quota : (Array.isArray(latestInfo?.quota) ? latestInfo.quota : []))
+      const finalQuotaUpdatedAt = finalQuota.length > 0
+        ? (quota.length > 0
+          ? Date.now()
+          : (typeof latestInfo?.quotaUpdatedAt === 'number' ? latestInfo.quotaUpdatedAt : Date.now()))
+        : null
 
       resultMap[provider.id] = {
         binPath,
@@ -369,8 +403,8 @@ export function createWslEnvService(rt, deps = {}) {
         broken,
         discovered,
         signedIn,
-        quota,
-        quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+        quota: finalQuota,
+        quotaUpdatedAt: finalQuotaUpdatedAt,
         configFastMode: provider.id === 'codex' ? wslCodexConfigFastMode : null,
       }
       if (binPath === null || broken || signedIn === false) {
@@ -403,12 +437,14 @@ export function createWslEnvService(rt, deps = {}) {
 
     const bins = provider.bin.map((b) => JSON.stringify(b)).join(' ')
     const creds = (provider.credentialPaths ?? []).map((c) => JSON.stringify(c)).join(' ')
+    const envCreds = (provider.envCredentials ?? []).map((e) => JSON.stringify(e)).join(' ')
     const lines = [
       WSL_CLEAN_PATH_SH,
       'b=""',
       `for n in ${bins}; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then b="$p"; break; fi; done`,
       'c=""',
       `for rel in ${creds}; do if [ -e "$HOME/$rel" ]; then c="$HOME/$rel"; break; fi; done`,
+      ...(envCreds ? [`if [ -z "$c" ]; then for ev in ${envCreds}; do eval "_val=\\$$ev"; if [ -n "$_val" ]; then c="env:$ev"; break; fi; done; fi`] : []),
       'printf "PROV=%s\\t%s\\n" "$b" "$c"',
     ]
     if (provider.id === 'codex') {
@@ -470,30 +506,33 @@ export function createWslEnvService(rt, deps = {}) {
           probeRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.probeArgs], 20_000)
           signedIn = parseSignInProbe(probeRun)
         }
-        if (signedIn !== false) {
+        const envCredential = typeof credentialPath === 'string' && credentialPath.startsWith('env:')
+        if (signedIn !== false || envCredential) {
           let discoverRun = null
           if (provider.discoverArgs !== undefined) {
             discoverRun = await runWslCapture(['-d', distro, '--', binPath, ...provider.discoverArgs], 15_000)
             if (discoverRun.ok) discovered = parseModelList(discoverRun.out)
           }
-          if (provider.probeArgs === undefined && discoverRun !== null) {
-            const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
-            if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-              signedIn = false
-            } else if (discoverRun.ok && discovered.length > 0) {
-              signedIn = true
+          if (provider.probeArgs === undefined) {
+            signedIn = inferSignInFromDiscover(discoverRun, discovered)
+          } else if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
+            signedIn = true
+          }
+          if (signedIn === false) {
+            discovered = []
+          }
+          if (signedIn !== false) {
+            if (discovered.length === 0 && provider.id === 'codex' && wslCodexModels.length > 0) {
+              discovered = wslCodexModels
             }
-          }
-          if (discovered.length === 0 && provider.id === 'codex' && wslCodexModels.length > 0) {
-            discovered = wslCodexModels
-          }
-          if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
-              ? probeRun
-              : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
-            if (usageRun.ok) quota = parseQuota(usageRun.out)
-          } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
-            quota = await services.detection.fetchCodexQuota(binPath, provider, distro)
+            if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+              const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
+                ? probeRun
+                : await runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 30_000)
+              if (usageRun.ok) quota = parseQuota(usageRun.out)
+            } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
+              quota = await services.detection.fetchCodexQuota(binPath, provider, distro)
+            }
           }
         }
       }

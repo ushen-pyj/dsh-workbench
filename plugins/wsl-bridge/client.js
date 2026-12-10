@@ -52,10 +52,19 @@ function createNonceTransport({
     return raw !== null && typeof raw === "object" ? raw : {};
   })();
   let requestNonce = typeof bootInfo2.nonce === "string" ? bootInfo2.nonce : null;
+  function resolveEndpointUrl() {
+    if (typeof routePath === "string" && routePath.startsWith("/") && typeof document !== "undefined" && typeof document?.baseURI === "string" && document.baseURI !== "") {
+      try {
+        return new URL(routePath.replace(/^\/+/, ""), document.baseURI).href;
+      } catch {
+      }
+    }
+    return routePath;
+  }
   async function send(method, payload, nonce) {
     const headers = { [headerName]: nonce ?? "", accept: "application/json" };
     if (method === "POST") headers["content-type"] = "application/json";
-    return fetch(routePath, {
+    return fetch(resolveEndpointUrl(), {
       method,
       headers,
       credentials: "same-origin",
@@ -92,6 +101,56 @@ function createNonceTransport({
   return { bootInfo: bootInfo2, send, request };
 }
 
+// plugins/wsl-bridge/src/client/protocol.js
+var EMBED_STYLE_TAG_ID = "dsh-workbench-wsl-bridge-embed";
+var MSG_SOURCE_CONTROLLER = "dsh-workbench-wsl-controller";
+var MSG_SOURCE_GUEST = "dsh-workbench-wsl-guest";
+function isLoopbackOrigin(origin) {
+  if (typeof origin !== "string") return false;
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin);
+}
+function isTrustedEmbedOrigin(origin) {
+  if (typeof origin !== "string") return false;
+  return isLoopbackOrigin(origin) || origin === "dsh-app://app";
+}
+function workspaceKey(distro, path) {
+  const norm = String(path ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return `${distro}::${norm}`;
+}
+function buildEmbedUrl(baseUrl, {
+  workspaceId,
+  path,
+  sessionId,
+  theme,
+  parentOrigin,
+  parentHostname
+} = {}) {
+  const hashParams = new URLSearchParams();
+  hashParams.set("wslb_embed", "1");
+  if (typeof parentOrigin === "string" && parentOrigin !== "" && parentOrigin !== "null") {
+    hashParams.set("wslb_parent_origin", parentOrigin);
+  }
+  if (typeof workspaceId === "string" && workspaceId !== "") hashParams.set("wslb_workspace", workspaceId);
+  if (typeof path === "string" && path !== "") hashParams.set("wslb_path", path);
+  if (typeof sessionId === "string" && sessionId !== "") hashParams.set("wslb_session", sessionId);
+  if (typeof theme === "string" && theme !== "") hashParams.set("wslb_theme", theme);
+  const hash = hashParams.toString();
+  if (typeof baseUrl === "string" && baseUrl.startsWith("/")) {
+    const cleanBase = baseUrl.split("#", 1)[0];
+    return `${cleanBase}#${hash}`;
+  }
+  try {
+    const url = new URL(baseUrl);
+    if (parentHostname === "localhost" && url.hostname === "127.0.0.1") {
+      url.hostname = "localhost";
+    }
+    url.hash = hash;
+    return url.toString();
+  } catch {
+    return `${baseUrl}#${hash}`;
+  }
+}
+
 // plugins/wsl-bridge/src/client/api.js
 var ROUTE_PATH = "/plugin/dsh-workbench/wsl-bridge";
 var PANEL_ID = "dsh-workbench-wsl-bridge";
@@ -120,7 +179,25 @@ var sharedState = {
   error: null,
   data: null,
   selectedDistro: null,
-  frameTick: 0
+  activeTarget: null,
+  // { distro, workspaceId, path, sessionId }
+  guestLiveByDistro: {},
+  // distro -> { phase, activeWorkspaceId, activeSessionId, hasRunningSessions, workspaces }
+  connectingByDistro: {},
+  // distro -> 'starting' | 'deploying'
+  connectErrorByDistro: {},
+  // distro -> string
+  warmingFrameByDistro: {},
+  // distro -> true while pre-mounted keep-alive iframe finishes initial load
+  readyFrameKeyByDistro: {},
+  // distro -> `${distro}:${port}:${tick}` once iframe posts ready/state-sync or fallback fires
+  mountedDistros: [],
+  expandedWorkspaces: {},
+  // workspaceKey -> boolean
+  frameTickByDistro: {},
+  // distro -> number (manual reload only)
+  stageLogsOpen: false,
+  wslPanelActive: false
 };
 function getSharedState() {
   return sharedState;
@@ -134,7 +211,7 @@ function notifyStore() {
   }
 }
 function setSharedState(patch) {
-  sharedState = { ...sharedState, ...patch };
+  sharedState = typeof patch === "function" ? { ...sharedState, ...patch(sharedState) } : { ...sharedState, ...patch };
   notifyStore();
 }
 function useSharedState() {
@@ -148,7 +225,128 @@ function useSharedState() {
   }, []);
   return sharedState;
 }
-async function refreshState({ deep = false } = {}) {
+var frameCommandHandler = null;
+function registerFrameCommandHandler(fn) {
+  frameCommandHandler = fn;
+  return () => {
+    if (frameCommandHandler === fn) frameCommandHandler = null;
+  };
+}
+function sendFrameCommand(distro, command) {
+  if (typeof frameCommandHandler === "function") {
+    frameCommandHandler(distro, command);
+  }
+}
+function ensureDistroMounted(distro) {
+  if (typeof distro !== "string" || distro === "") return;
+  if (sharedState.mountedDistros.includes(distro)) return;
+  setSharedState((prev) => prev.mountedDistros.includes(distro) ? {} : { mountedDistros: [...prev.mountedDistros, distro] });
+}
+function bumpFrameTick(distro) {
+  if (typeof distro !== "string" || distro === "") return;
+  setSharedState((prev) => ({
+    frameTickByDistro: {
+      ...prev.frameTickByDistro,
+      [distro]: (prev.frameTickByDistro[distro] ?? 0) + 1
+    }
+  }));
+}
+function setDistroConnecting(distro, phase) {
+  if (typeof distro !== "string" || distro === "") return;
+  setSharedState((prev) => {
+    const nextConnecting = { ...prev.connectingByDistro };
+    const nextErrors = { ...prev.connectErrorByDistro };
+    if (phase === "starting" || phase === "deploying") {
+      nextConnecting[distro] = phase;
+      delete nextErrors[distro];
+    } else {
+      delete nextConnecting[distro];
+    }
+    return {
+      connectingByDistro: nextConnecting,
+      connectErrorByDistro: nextErrors
+    };
+  });
+}
+function setDistroConnectError(distro, error) {
+  if (typeof distro !== "string" || distro === "") return;
+  setSharedState((prev) => {
+    const nextErrors = { ...prev.connectErrorByDistro };
+    if (error) nextErrors[distro] = String(error);
+    else delete nextErrors[distro];
+    return { connectErrorByDistro: nextErrors };
+  });
+}
+function effectiveHostStatus(distroInfo, connectingPhase = null) {
+  const raw = distroInfo?.host?.status ?? "stopped";
+  if (raw === "running" || raw === "deploying" || raw === "starting") return raw;
+  if (connectingPhase === "deploying" || connectingPhase === "starting") return connectingPhase;
+  return raw;
+}
+function expectedFrameKey(store, distroInfo, distro) {
+  if (!distro || distroInfo?.host?.status !== "running" || !Number.isInteger(distroInfo?.host?.port)) {
+    return null;
+  }
+  const tick = store?.frameTickByDistro?.[distro] ?? 0;
+  return `${distro}:${distroInfo.host.port}:${tick}`;
+}
+function isDistroConnecting(store, distroInfo, distro) {
+  if (!distro) return false;
+  const status = effectiveHostStatus(distroInfo, store?.connectingByDistro?.[distro]);
+  if (status === "starting" || status === "deploying") return true;
+  if (status === "running" && store?.warmingFrameByDistro?.[distro] === true) {
+    const key = expectedFrameKey(store, distroInfo, distro);
+    if (key !== null && store?.readyFrameKeyByDistro?.[distro] !== key) return true;
+  }
+  return false;
+}
+function markDistroFrameReady(distro, frameKey) {
+  if (typeof distro !== "string" || distro === "" || typeof frameKey !== "string" || frameKey === "") return;
+  setSharedState((prev) => {
+    const alreadyReady = prev.readyFrameKeyByDistro?.[distro] === frameKey;
+    const wasWarming = prev.warmingFrameByDistro?.[distro] === true;
+    if (alreadyReady && !wasWarming) return {};
+    const nextReady = { ...prev.readyFrameKeyByDistro, [distro]: frameKey };
+    const nextWarming = { ...prev.warmingFrameByDistro };
+    delete nextWarming[distro];
+    return {
+      readyFrameKeyByDistro: nextReady,
+      warmingFrameByDistro: nextWarming
+    };
+  });
+}
+function clearStoppedDistroFrameState(runningDistroSet) {
+  setSharedState((prev) => {
+    let changed = false;
+    const nextReady = {};
+    for (const [distro, key] of Object.entries(prev.readyFrameKeyByDistro ?? {})) {
+      if (runningDistroSet.has(distro)) nextReady[distro] = key;
+      else changed = true;
+    }
+    const nextWarming = {};
+    for (const [distro, flag] of Object.entries(prev.warmingFrameByDistro ?? {})) {
+      if (runningDistroSet.has(distro)) nextWarming[distro] = flag;
+      else changed = true;
+    }
+    return changed ? { readyFrameKeyByDistro: nextReady, warmingFrameByDistro: nextWarming } : {};
+  });
+}
+function distrosWithWorkspaces(data) {
+  const distros = Array.isArray(data?.distros) ? data.distros : [];
+  const distroByName = new Map(distros.map((d) => [d.name, d]));
+  const hiddenSet = new Set((data?.settings?.hiddenDistros ?? []).map((n) => String(n).toLowerCase()));
+  const out = [];
+  for (const [distro, list] of Object.entries(data?.wslWorkspaces ?? {})) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    if (hiddenSet.has(distro.toLowerCase())) continue;
+    const info = distroByName.get(distro);
+    if (info?.hidden) continue;
+    if (distros.length > 0 && info === void 0) continue;
+    out.push(distro);
+  }
+  return out;
+}
+async function refreshState({ deep = false, onBeforeCommit = null } = {}) {
   try {
     const body = deep ? await api("POST", { action: "refresh", deep: true }) : await api("GET");
     const data = body.state ?? null;
@@ -157,12 +355,21 @@ async function refreshState({ deep = false } = {}) {
     if (!selected || !visible.some((d) => d.name === selected)) {
       selected = data?.settings?.lastDistro && visible.some((d) => d.name === data.settings.lastDistro) ? data.settings.lastDistro : visible.find((d) => d.isDefault)?.name ?? visible[0]?.name ?? null;
     }
-    setSharedState({ loaded: true, error: null, data, selectedDistro: selected });
+    const extra = typeof onBeforeCommit === "function" ? onBeforeCommit(data, sharedState) ?? {} : {};
+    setSharedState({ ...extra, loaded: true, error: null, data, selectedDistro: selected });
     return data;
   } catch (error) {
     setSharedState({ loaded: true, error: error instanceof Error ? error.message : String(error) });
     return null;
   }
+}
+function workspacesForDistro(store, distro) {
+  const live = store.guestLiveByDistro?.[distro];
+  if (live !== void 0 && Array.isArray(live.workspaces)) {
+    return live.workspaces;
+  }
+  const cached = store.data?.wslWorkspaces?.[distro];
+  return Array.isArray(cached) ? cached : [];
 }
 
 // plugins/wsl-bridge/src/client/features/icon-styler.js
@@ -294,7 +501,7 @@ function installWorkspaceIconStyler(context) {
 }
 
 // plugins/wsl-bridge/src/client/styles/wsl-bridge.css
-var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.wslb-card-head[data-expandable="true"] { cursor: pointer; }\n.wslb-card-head .wslb-row { flex: 1; min-width: 0; }\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-card-head[data-expandable="true"]:hover .wslb-expand-btn,\n  .wslb-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.wslb-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.wslb-card-body {\n  display: flex; flex-direction: column; gap: 8px;\n  padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-bar {\n  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n  padding: 8px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.wslb-wb-body {\n  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; position: relative;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n.wslb-wb-drawer {\n  flex: none; border-top: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1); padding: 8px 14px;\n}\n';
+var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.wslb-card-head[data-expandable="true"] { cursor: pointer; }\n.wslb-card-head .wslb-row { flex: 1; min-width: 0; }\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-card-head[data-expandable="true"]:hover .wslb-expand-btn,\n  .wslb-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.wslb-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.wslb-card-body {\n  display: flex; flex-direction: column; gap: 8px;\n  padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel & Frameless Keep-Alive Stage */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-stage {\n  flex: 1 1 auto; width: 100%; height: 100%; min-height: 0;\n  display: flex; flex-direction: column; position: relative;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-frame-pool {\n  position: absolute; inset: 0; pointer-events: none !important; overflow: hidden;\n}\n.wslb-frame-slot {\n  position: absolute; display: flex; background: var(--dsw-alias-bg-base);\n  transition: opacity .18s ease;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n@keyframes wslb-spin {\n  from { transform: rotate(0deg); }\n  to { transform: rotate(360deg); }\n}\n.wslb-loader-badge {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-loader-ring {\n  position: absolute;\n  inset: 0;\n  width: 100%;\n  height: 100%;\n  animation: wslb-spin 1s linear infinite;\n}\n.wslb-loader-track {\n  stroke: var(--dsw-alias-border-l2);\n}\n.wslb-loader-arc {\n  stroke: var(--dsw-alias-brand-primary);\n}\n.wslb-loader-icon {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-spinner {\n  flex: none;\n  display: inline-block;\n  animation: wslb-spin 0.85s linear infinite;\n}\n.wslb-spinner-track {\n  stroke: currentColor;\n  opacity: 0.22;\n}\n.wslb-spinner-arc {\n  stroke: currentColor;\n}\n.wslb-loading-status {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 8px;\n  font-size: 13.5px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-sb-busy {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.wslb-sb-spinner {\n  flex: none;\n  display: inline-block;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n  animation: wslb-spin 0.85s linear infinite;\n}\n@media (prefers-reduced-motion: reduce) {\n  .wslb-loader-ring,\n  .wslb-spinner,\n  .wslb-sb-spinner {\n    animation-duration: 2.4s;\n  }\n}\n\n/* Unified Left-Sidebar WSL Workspaces Section */\n.wslb-sb-portal-host:empty {\n  display: none;\n}\n.wslb-sb-portal-host {\n  margin-top: 8px;\n  padding-top: 6px;\n  border-top: 0.5px solid var(--dsw-alias-border-l2);\n}\n.wslb-sb-section {\n  display: flex; flex-direction: column; gap: 2px;\n  padding: 0 6px 8px;\n}\n.wslb-sb-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 6px;\n  padding: 4px 6px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11.5px; font-weight: 500;\n  user-select: none;\n}\n.wslb-sb-head-label {\n  display: inline-flex; align-items: center; gap: 6px; min-width: 0;\n}\n.wslb-sb-head-status {\n  flex: none;\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; font-weight: 500;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n}\n.wslb-sb-list {\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-sb-ws-group {\n  display: flex; flex-direction: column; gap: 1px;\n}\n.wslb-sb-ws-row {\n  display: flex; align-items: center; gap: 5px;\n  padding: 5px 6px; border-radius: 8px; cursor: pointer;\n  color: var(--dsw-alias-label-primary);\n  font-size: 13px; line-height: 1.35;\n  transition: background .12s ease;\n  user-select: none;\n}\n@media (hover: hover) {\n  .wslb-sb-ws-row:not([data-busy="true"]):hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .wslb-sb-ws-row:not([data-busy="true"]):hover .wslb-sb-actions { opacity: 1; }\n}\n.wslb-sb-ws-row[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] * {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] > :not(.wslb-sb-busy) {\n  opacity: 0.62;\n}\n.wslb-sb-ws-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  font-weight: 500;\n}\n.wslb-sb-caret-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 16px; height: 16px; padding: 0; border: none; border-radius: 4px;\n  background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer;\n}\n.wslb-sb-caret-btn:disabled {\n  cursor: not-allowed;\n}\n.wslb-sb-caret { width: 10px; height: 10px; transition: transform .14s ease; }\n.wslb-sb-folder {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n}\n.wslb-sb-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-badge {\n  flex: none;\n  padding: 0 5px; border-radius: 999px; border: 1px solid transparent;\n  font-size: 10px; font-weight: 500; line-height: 15px;\n  max-width: 76px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-live-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n}\n.wslb-sb-error-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-error-primary);\n}\n.wslb-sb-pulse {\n  flex: none; width: 7px; height: 7px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-success-primary) 28%, transparent);\n}\n.wslb-sb-actions {\n  flex: none; display: inline-flex; align-items: center; gap: 2px;\n  opacity: 0; transition: opacity .12s ease;\n}\n.wslb-sb-icon-btn {\n  display: inline-flex; align-items: center; justify-content: center;\n  width: 20px; height: 20px; padding: 0; border: none; border-radius: 5px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n@media (hover: hover) {\n  .wslb-sb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-sb-icon-btn:disabled { opacity: 0.45; cursor: default; }\n.wslb-sb-sessions {\n  display: flex; flex-direction: column; gap: 1px;\n  padding-left: 22px;\n}\n.wslb-sb-sess-row {\n  display: flex; align-items: center; gap: 6px;\n  width: 100%; text-align: left; font: inherit;\n  padding: 4px 8px; border: none; border-radius: 7px;\n  background: transparent; color: var(--dsw-alias-label-secondary);\n  font-size: 12.5px; line-height: 1.35; cursor: pointer;\n  transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-sb-sess-row:not(:disabled):not([data-busy="true"]):hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n    color: var(--dsw-alias-label-primary);\n  }\n}\n.wslb-sb-sess-row[data-busy="true"],\n.wslb-sb-sess-row:disabled {\n  opacity: 0.52;\n  cursor: not-allowed;\n}\n.wslb-sb-sess-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.wslb-sb-sess-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n\n/* Hero New-Session Workspace Picker Popover (Windows + WSL unified) */\n.wslb-hero-menu {\n  position: fixed;\n  z-index: 1100;\n  min-width: 224px;\n  max-width: 340px;\n  padding: 5px;\n  border-radius: 12px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);\n  color: var(--dsw-alias-label-primary);\n  display: flex;\n  flex-direction: column;\n}\n.wslb-hero-menu-list {\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n  overflow-y: auto;\n}\n.wslb-hero-menu-section {\n  padding: 4px 10px 2px;\n  font-size: 11px;\n  font-weight: 500;\n  color: var(--dsw-alias-label-tertiary);\n  user-select: none;\n}\n.wslb-hero-menu-divider {\n  height: 1px;\n  margin: 4px 4px;\n  background: var(--dsw-alias-border-l1, var(--dsw-alias-border-l2));\n}\n.wslb-hero-menu-item {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 7px 10px;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  color: var(--dsw-alias-label-primary);\n  font: inherit;\n  font-size: 13.5px;\n  line-height: 1.35;\n  text-align: left;\n  cursor: pointer;\n  transition: background .1s ease;\n}\n@media (hover: hover) {\n  .wslb-hero-menu-item:hover:not(:disabled) {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n.wslb-hero-menu-item:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n.wslb-hero-menu-item[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-hero-menu-icon {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-hero-menu-label {\n  flex: 1 1 auto;\n  min-width: 0;\n  display: inline-flex;\n  align-items: baseline;\n  gap: 6px;\n}\n.wslb-hero-menu-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.wslb-hero-menu-suffix {\n  flex: none;\n  font-size: 12px;\n  color: var(--dsw-alias-label-tertiary);\n}\n.wslb-menu-check {\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n';
 
 // plugins/wsl-bridge/src/client/components/icons.js
 function WslIcon({ size }) {
@@ -347,9 +554,84 @@ function FolderSvg({ color, size = 15 }) {
     })
   ]);
 }
+function SpinnerSvg({ size = 14, className = "wslb-spinner" }) {
+  return h("svg", {
+    className,
+    viewBox: "0 0 16 16",
+    width: size,
+    height: size,
+    fill: "none",
+    "aria-hidden": true
+  }, [
+    h("circle", {
+      key: "t",
+      className: "wslb-spinner-track",
+      cx: 8,
+      cy: 8,
+      r: 6,
+      strokeWidth: 1.8
+    }),
+    h("path", {
+      key: "a",
+      className: "wslb-spinner-arc",
+      d: "M8 2a6 6 0 0 1 6 6",
+      strokeWidth: 1.8,
+      strokeLinecap: "round"
+    })
+  ]);
+}
+function WslLoader({ size = 56, iconSize = 24 }) {
+  return h("div", {
+    className: "wslb-loader-badge",
+    style: { width: `${size}px`, height: `${size}px` },
+    role: "status",
+    "aria-hidden": true
+  }, [
+    h("svg", {
+      key: "ring",
+      className: "wslb-loader-ring",
+      viewBox: "0 0 48 48",
+      width: size,
+      height: size,
+      fill: "none"
+    }, [
+      h("circle", {
+        key: "track",
+        className: "wslb-loader-track",
+        cx: 24,
+        cy: 24,
+        r: 21,
+        strokeWidth: 2.2
+      }),
+      h("circle", {
+        key: "arc",
+        className: "wslb-loader-arc",
+        cx: 24,
+        cy: 24,
+        r: 21,
+        strokeWidth: 2.4,
+        strokeLinecap: "round",
+        strokeDasharray: "42 96"
+      })
+    ]),
+    h("span", { key: "ic", className: "wslb-loader-icon" }, [
+      h(WslIcon, { key: "w", size: iconSize })
+    ])
+  ]);
+}
 
 // plugins/wsl-bridge/src/client/components/directory-flow.js
-function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick, openWorkbenchFor, t }) {
+function WslDirectoryFlow({
+  open,
+  busy,
+  onPicked,
+  onCancel,
+  onError,
+  nativePick,
+  openWslWorkspace,
+  forceWslTab = false,
+  t
+}) {
   const store = useSharedState();
   const data = store.data;
   const settings = data?.settings ?? {};
@@ -361,7 +643,6 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
   const [curPath, setCurPath] = React.useState("~");
   const [parentPath, setParentPath] = React.useState(null);
   const [homePath, setHomePath] = React.useState("~");
-  const [uncPreview, setUncPreview] = React.useState("");
   const [entries, setEntries] = React.useState([]);
   const [showHidden, setShowHidden] = React.useState(false);
   const [loadingDir, setLoadingDir] = React.useState(false);
@@ -370,7 +651,6 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
   const [newFolderName, setNewFolderName] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [pickingNative, setPickingNative] = React.useState(false);
-  const [openHostAfter, setOpenHostAfter] = React.useState(false);
   const [probing, setProbing] = React.useState(false);
   const [deploying, setDeploying] = React.useState(false);
   const loadDirectory = React.useCallback(async (targetDistro, targetPath, hidden) => {
@@ -384,12 +664,16 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
         path: targetPath || "~",
         showHidden: hidden
       });
-      setCurPath(res.path);
-      setPathInput(res.path);
-      setParentPath(res.parent ?? null);
-      setHomePath(res.home ?? "~");
-      setUncPreview(res.uncPath ?? "");
-      setEntries(Array.isArray(res.entries) ? res.entries : []);
+      if (res.ok === false) {
+        setDirError(res.error || "Directory not accessible");
+        setEntries([]);
+      } else {
+        setCurPath(res.path);
+        setPathInput(res.path);
+        setParentPath(res.parent ?? null);
+        setHomePath(res.home ?? "~");
+        setEntries(Array.isArray(res.entries) ? res.entries : []);
+      }
     } catch (error) {
       setDirError(error instanceof Error ? error.message : String(error));
       setEntries([]);
@@ -412,7 +696,7 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
     }
   }, []);
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) return void 0;
     let alive = true;
     setSubmitting(false);
     setPickingNative(false);
@@ -420,13 +704,12 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
     setNewFolderName("");
     setDirError(null);
     setLoadingDistros(true);
-    setOpenHostAfter(settings.autoOpenHostOnAdd === true);
     void (async () => {
       const fresh = await refreshState();
       if (!alive) return;
       setLoadingDistros(false);
       const freshSettings = fresh?.settings ?? settings;
-      const nextTab = freshSettings.defaultPickerTab === "windows" ? "windows" : freshSettings.defaultPickerTab === "wsl" ? "wsl" : freshSettings.lastPickerTab === "windows" ? "windows" : "wsl";
+      const nextTab = forceWslTab ? "wsl" : freshSettings.defaultPickerTab === "windows" ? "windows" : freshSettings.defaultPickerTab === "wsl" ? "wsl" : freshSettings.lastPickerTab === "windows" ? "windows" : "wsl";
       setTab(nextTab);
       const list = (fresh?.distros ?? []).filter((d) => !d.hidden);
       const chosen = freshSettings.lastDistro && list.some((d) => d.name === freshSettings.lastDistro) ? freshSettings.lastDistro : list.find((d) => d.isDefault)?.name ?? list[0]?.name ?? null;
@@ -444,9 +727,9 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
     return () => {
       alive = false;
     };
-  }, [open]);
+  }, [open, forceWslTab]);
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) return void 0;
     const onKey = (event) => {
       if (event.key === "Escape" && !busy && !submitting && !pickingNative) {
         event.preventDefault();
@@ -526,16 +809,24 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
     setDirError(null);
     try {
       const targetPath = pathInput.trim() || curPath || "~";
-      const prepared = await api("POST", {
-        action: "prepare-workspace",
+      const res = await api("POST", {
+        action: "add-wsl-workspace",
         distro,
         linuxPath: targetPath
       });
-      if (prepared.state) setSharedState({ data: prepared.state });
+      if (res.state) setSharedState({ data: res.state });
+      if (!res.ok) {
+        setSubmitting(false);
+        setDirError(res.error || "Failed to add WSL workspace.");
+        return;
+      }
       setSubmitting(false);
-      onPicked(prepared.uncPath);
-      if (openHostAfter && typeof openWorkbenchFor === "function") {
-        openWorkbenchFor(distro, { autoStart: true });
+      onCancel();
+      if (typeof openWslWorkspace === "function") {
+        openWslWorkspace(distro, {
+          workspaceId: res.workspace?.workspaceId ?? null,
+          path: res.workspace?.path ?? targetPath
+        });
       }
     } catch (error) {
       setSubmitting(false);
@@ -689,17 +980,8 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
           }),
           h("span", { key: "lb" }, t("wslShowHidden"))
         ]),
-        h("label", { key: "openhost", className: "wslb-check", style: { fontSize: "12px" } }, [
-          h("input", {
-            key: "cb",
-            type: "checkbox",
-            checked: openHostAfter,
-            onChange: (e) => setOpenHostAfter(e.target.checked)
-          }),
-          h("span", { key: "lb" }, t("wslOpenHostAfter"))
-        ])
-      ]),
-      uncPreview ? h("div", { key: "unc", className: "wslb-unc" }, t("wslUncPreview", { path: uncPreview })) : null
+        h("span", { key: "native-hint", className: "wslb-unc" }, t("wslNativeRunHint", { distro: distro ?? "WSL", path: pathInput || curPath }))
+      ])
     ]
   ];
   const modal = h("div", {
@@ -712,7 +994,7 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
     h("div", { className: "wslb-modal", key: "modal", role: "dialog", "aria-modal": true }, [
       h("div", { className: "wslb-modal-head", key: "head" }, [
         h("h2", { className: "wslb-modal-title", key: "t" }, t("addTitle")),
-        h("div", { className: "wslb-seg", key: "seg" }, [
+        !forceWslTab ? h("div", { className: "wslb-seg", key: "seg" }, [
           h("button", {
             key: "win",
             type: "button",
@@ -727,7 +1009,7 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
             "data-active": String(tab === "wsl"),
             onClick: () => setTab("wsl")
           }, t("modeWsl"))
-        ])
+        ]) : null
       ]),
       tab === "windows" ? h("div", { className: "wslb-modal-body", key: "body-win" }, [
         h("div", { className: "wslb-win-box", key: "box" }, [
@@ -766,6 +1048,688 @@ function WslDirectoryFlow({ open, busy, onPicked, onCancel, onError, nativePick,
   return ReactDOM.createPortal(modal, document.body);
 }
 
+// plugins/wsl-bridge/src/client/components/frame-pool.js
+function getService(context, name) {
+  if (context == null) return void 0;
+  if (typeof context.get === "function") {
+    const svc = context.get(name);
+    if (svc !== void 0) return svc;
+  }
+  return context[name];
+}
+function currentThemePreference(context) {
+  try {
+    return getService(context, "theme")?.getTheme?.()?.preference ?? null;
+  } catch {
+    return null;
+  }
+}
+function WslFramePool({ context }) {
+  const store = useSharedState();
+  const poolRef = React.useRef(null);
+  const iframesRef = React.useRef(/* @__PURE__ */ new Map());
+  const readyRef = React.useRef(/* @__PURE__ */ new Set());
+  const pendingCmdRef = React.useRef(/* @__PURE__ */ new Map());
+  const persistTimersRef = React.useRef(/* @__PURE__ */ new Map());
+  const initialUrlByKeyRef = React.useRef(/* @__PURE__ */ new Map());
+  const activeFrameKeyByDistroRef = React.useRef(/* @__PURE__ */ new Map());
+  const loadFallbackTimersRef = React.useRef(/* @__PURE__ */ new Map());
+  const mountSafetyTimersRef = React.useRef(/* @__PURE__ */ new Map());
+  const [stageRect, setStageRect] = React.useState(null);
+  const markFrameReady = React.useCallback((distro, frameKeyOverride = null) => {
+    const key = frameKeyOverride ?? activeFrameKeyByDistroRef.current.get(distro);
+    if (!key) return;
+    const fallback = loadFallbackTimersRef.current.get(key);
+    if (fallback !== void 0) {
+      clearTimeout(fallback);
+      loadFallbackTimersRef.current.delete(key);
+    }
+    const safety = mountSafetyTimersRef.current.get(key);
+    if (safety !== void 0) {
+      clearTimeout(safety);
+      mountSafetyTimersRef.current.delete(key);
+    }
+    markDistroFrameReady(distro, key);
+  }, []);
+  React.useEffect(() => {
+    const panelInfo = context?.layout?.panelInfo;
+    const syncPanel = () => {
+      const active = panelInfo?.getSnapshot?.()?.activePanelId === PANEL_ID;
+      if (getSharedState().wslPanelActive !== active) {
+        setSharedState({ wslPanelActive: active });
+      }
+    };
+    syncPanel();
+    const unsub = panelInfo?.subscribe?.(syncPanel);
+    return () => {
+      if (typeof unsub === "function") unsub();
+    };
+  }, [context]);
+  const postToDistro = React.useCallback((distro, command) => {
+    const iframe = iframesRef.current.get(distro);
+    if (iframe == null || iframe.contentWindow == null || !readyRef.current.has(distro)) {
+      if (command.type !== "set-theme") {
+        pendingCmdRef.current.set(distro, command);
+      }
+      return false;
+    }
+    try {
+      const targetOrigin = new URL(iframe.src, window?.location?.href).origin;
+      iframe.contentWindow.postMessage({ source: MSG_SOURCE_CONTROLLER, ...command }, targetOrigin);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+  React.useEffect(() => registerFrameCommandHandler(postToDistro), [postToDistro]);
+  React.useEffect(() => {
+    if (typeof context?.on !== "function") return void 0;
+    const off = context.on("theme/change", (snapshot) => {
+      const pref = snapshot?.preference;
+      if (typeof pref !== "string" || pref === "") return;
+      for (const distro of iframesRef.current.keys()) {
+        postToDistro(distro, { type: "set-theme", preference: pref });
+      }
+    });
+    return () => {
+      if (typeof off === "function") off();
+    };
+  }, [context, postToDistro]);
+  React.useEffect(() => {
+    if (typeof window?.addEventListener !== "function") return void 0;
+    const onMessage = (event) => {
+      if (!isTrustedEmbedOrigin(event?.origin)) return;
+      const msg = event?.data;
+      if (msg === null || typeof msg !== "object" || msg.source !== MSG_SOURCE_GUEST) return;
+      const distro = typeof msg.distro === "string" ? msg.distro : null;
+      if (distro === null || distro === "") return;
+      const knownIframe = iframesRef.current.get(distro);
+      if (knownIframe != null && knownIframe.contentWindow !== event.source) return;
+      if (msg.type === "ready") {
+        readyRef.current.add(distro);
+        markFrameReady(distro);
+        const pref = currentThemePreference(context);
+        if (pref) postToDistro(distro, { type: "set-theme", preference: pref });
+        const queued = pendingCmdRef.current.get(distro);
+        if (queued !== void 0) {
+          pendingCmdRef.current.delete(distro);
+          postToDistro(distro, queued);
+        }
+        postToDistro(distro, { type: "request-sync" });
+        return;
+      }
+      if (msg.type === "state-sync" && Array.isArray(msg.workspaces)) {
+        readyRef.current.add(distro);
+        markFrameReady(distro);
+        const queued = pendingCmdRef.current.get(distro);
+        if (queued !== void 0) {
+          pendingCmdRef.current.delete(distro);
+          postToDistro(distro, queued);
+        }
+        const liveEntry = {
+          phase: msg.phase ?? "ready",
+          activeWorkspaceId: msg.activeWorkspaceId ?? null,
+          activeSessionId: msg.activeSessionId ?? null,
+          hasRunningSessions: msg.hasRunningSessions === true,
+          workspaces: msg.workspaces
+        };
+        setSharedState((prev) => {
+          const next = {
+            guestLiveByDistro: {
+              ...prev.guestLiveByDistro,
+              [distro]: liveEntry
+            }
+          };
+          if (prev.wslPanelActive && prev.selectedDistro === distro && liveEntry.activeWorkspaceId !== null) {
+            const activeWs = liveEntry.workspaces.find((w) => w.workspaceId === liveEntry.activeWorkspaceId);
+            next.activeTarget = {
+              distro,
+              workspaceId: liveEntry.activeWorkspaceId,
+              path: activeWs?.path ?? prev.activeTarget?.path ?? null,
+              sessionId: liveEntry.activeSessionId ?? null
+            };
+          }
+          return next;
+        });
+        const existingTimer = persistTimersRef.current.get(distro);
+        if (existingTimer !== void 0) clearTimeout(existingTimer);
+        const timerId = setTimeout(() => {
+          persistTimersRef.current.delete(distro);
+          void api("POST", {
+            action: "sync-wsl-snapshot",
+            distro,
+            workspaces: liveEntry.workspaces,
+            hasRunningSessions: liveEntry.hasRunningSessions
+          }).catch(() => {
+          });
+        }, 600);
+        persistTimersRef.current.set(distro, timerId);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      for (const id of persistTimersRef.current.values()) clearTimeout(id);
+      persistTimersRef.current.clear();
+      for (const id of loadFallbackTimersRef.current.values()) clearTimeout(id);
+      loadFallbackTimersRef.current.clear();
+      for (const id of mountSafetyTimersRef.current.values()) clearTimeout(id);
+      mountSafetyTimersRef.current.clear();
+    };
+  }, [context, postToDistro, markFrameReady]);
+  const activeDistro = store.selectedDistro;
+  const activeDistroInfo = (store.data?.distros ?? []).find((d) => d.name === activeDistro) ?? null;
+  const activeHostRunning = activeDistroInfo?.host?.status === "running" && Boolean(activeDistroInfo?.host?.url);
+  React.useEffect(() => {
+    if (store.wslPanelActive && activeDistro && activeHostRunning) {
+      ensureDistroMounted(activeDistro);
+    }
+  }, [store.wslPanelActive, activeDistro, activeHostRunning]);
+  const runningDistroSet = React.useMemo(() => {
+    const set = /* @__PURE__ */ new Set();
+    for (const d of store.data?.distros ?? []) {
+      if (d.host?.status === "running" && d.host?.url) set.add(d.name);
+    }
+    return set;
+  }, [store.data]);
+  React.useEffect(() => {
+    for (const distro of [...readyRef.current]) {
+      if (!runningDistroSet.has(distro)) {
+        readyRef.current.delete(distro);
+      }
+    }
+    clearStoppedDistroFrameState(runningDistroSet);
+  }, [runningDistroSet]);
+  React.useEffect(() => {
+    if (!store.wslPanelActive || !activeHostRunning) {
+      setStageRect(null);
+      return void 0;
+    }
+    let rafId = 0;
+    let observedStage = null;
+    let resizeObserver = null;
+    const measure = () => {
+      const poolEl = poolRef.current;
+      const stageEl = document.querySelector('[data-wslb-stage="true"]');
+      if (poolEl === null || stageEl === null) {
+        setStageRect(null);
+        return;
+      }
+      if (stageEl !== observedStage) {
+        if (resizeObserver !== null) resizeObserver.disconnect();
+        observedStage = stageEl;
+        if (typeof ResizeObserver === "function") {
+          resizeObserver = new ResizeObserver(scheduleMeasure);
+          resizeObserver.observe(stageEl);
+          resizeObserver.observe(poolEl);
+        }
+      }
+      const pRect = poolEl.getBoundingClientRect();
+      const sRect = stageEl.getBoundingClientRect();
+      if (sRect.width <= 0 || sRect.height <= 0) {
+        setStageRect(null);
+        return;
+      }
+      const next = {
+        left: Math.round(sRect.left - pRect.left),
+        top: Math.round(sRect.top - pRect.top),
+        width: Math.round(sRect.width),
+        height: Math.round(sRect.height)
+      };
+      setStageRect((prev) => prev !== null && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height ? prev : next);
+    };
+    const scheduleMeasure = () => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    };
+    measure();
+    const mutationObserver = typeof MutationObserver === "function" ? new MutationObserver(scheduleMeasure) : null;
+    if (mutationObserver !== null && document.body != null) {
+      mutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["style", "data-sidebar-collapsed", "data-rightbar-collapsed", "data-animating"]
+      });
+    }
+    window.addEventListener("resize", scheduleMeasure);
+    window.addEventListener("transitionend", scheduleMeasure, true);
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      if (resizeObserver !== null) resizeObserver.disconnect();
+      if (mutationObserver !== null) mutationObserver.disconnect();
+      window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("transitionend", scheduleMeasure, true);
+    };
+  }, [store.wslPanelActive, activeHostRunning, activeDistro]);
+  const mountedEntries = (store.mountedDistros ?? []).map((distro) => {
+    const info = (store.data?.distros ?? []).find((d) => d.name === distro);
+    const embedBaseUrl = info?.host?.proxyPath || info?.host?.authUrl || info?.host?.url;
+    if (!info || info.host?.status !== "running" || !embedBaseUrl) return null;
+    const tick = store.frameTickByDistro?.[distro] ?? 0;
+    const frameKey = `${distro}:${info.host.port}:${tick}`;
+    let src = initialUrlByKeyRef.current.get(frameKey);
+    if (src === void 0) {
+      const target = store.activeTarget?.distro === distro ? store.activeTarget : {};
+      src = buildEmbedUrl(embedBaseUrl, {
+        workspaceId: target.workspaceId,
+        path: target.path,
+        sessionId: target.sessionId,
+        theme: currentThemePreference(context),
+        parentOrigin: window?.location?.origin,
+        parentHostname: window?.location?.hostname
+      });
+      initialUrlByKeyRef.current.set(frameKey, src);
+    }
+    activeFrameKeyByDistroRef.current.set(distro, frameKey);
+    return { distro, frameKey, src };
+  }).filter(Boolean);
+  const mountedKeySignature = mountedEntries.map((e) => e.frameKey).join("|");
+  React.useEffect(() => {
+    const activeKeys = new Set(mountedEntries.map((e) => e.frameKey));
+    for (const [key, id] of mountSafetyTimersRef.current.entries()) {
+      if (!activeKeys.has(key)) {
+        clearTimeout(id);
+        mountSafetyTimersRef.current.delete(key);
+      }
+    }
+    for (const { distro, frameKey } of mountedEntries) {
+      if (getSharedState().readyFrameKeyByDistro?.[distro] === frameKey) continue;
+      if (mountSafetyTimersRef.current.has(frameKey)) continue;
+      const id = setTimeout(() => {
+        mountSafetyTimersRef.current.delete(frameKey);
+        markFrameReady(distro, frameKey);
+      }, 1e4);
+      mountSafetyTimersRef.current.set(frameKey, id);
+    }
+  }, [mountedKeySignature, markFrameReady]);
+  return h("div", { ref: poolRef, className: "wslb-frame-pool", "data-wslb-frame-pool": "true" }, [
+    h("style", { key: "css" }, wsl_bridge_default),
+    ...mountedEntries.map(({ distro, frameKey, src }) => {
+      const isVisible = store.wslPanelActive && activeDistro === distro && stageRect !== null;
+      const isReady = store.readyFrameKeyByDistro?.[distro] === frameKey;
+      const style = isVisible ? {
+        left: `${stageRect.left}px`,
+        top: `${stageRect.top}px`,
+        width: `${stageRect.width}px`,
+        height: `${stageRect.height}px`,
+        visibility: "visible",
+        opacity: isReady ? 1 : 0,
+        pointerEvents: isReady ? "auto" : "none",
+        zIndex: isReady ? 1 : 0
+      } : {
+        left: "0px",
+        top: "0px",
+        width: "1px",
+        height: "1px",
+        visibility: "hidden",
+        opacity: 0,
+        pointerEvents: "none",
+        zIndex: -1
+      };
+      return h("div", { key: frameKey, className: "wslb-frame-slot", "data-ready": String(isReady), style }, [
+        h("iframe", {
+          key: "if",
+          className: "wslb-wb-frame",
+          src,
+          title: `WSL DSH Host (${distro})`,
+          onLoad: () => {
+            if (getSharedState().readyFrameKeyByDistro?.[distro] === frameKey) return;
+            const existing = loadFallbackTimersRef.current.get(frameKey);
+            if (existing !== void 0) clearTimeout(existing);
+            const id = setTimeout(() => {
+              loadFallbackTimersRef.current.delete(frameKey);
+              markFrameReady(distro, frameKey);
+            }, 1200);
+            loadFallbackTimersRef.current.set(frameKey, id);
+          },
+          ref: (node) => {
+            if (node !== null) iframesRef.current.set(distro, node);
+            else if (iframesRef.current.get(distro)?.src === src) {
+              iframesRef.current.delete(distro);
+              readyRef.current.delete(distro);
+            }
+          }
+        })
+      ]);
+    })
+  ]);
+}
+
+// plugins/wsl-bridge/src/client/components/hero-workspace-picker.js
+var DEFAULT_WORKSPACE_DIRECTORY = "default-workspace";
+function CheckSvg() {
+  return h("svg", {
+    className: "wslb-menu-check",
+    width: 14,
+    height: 14,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round",
+    strokeLinejoin: "round"
+  }, [
+    h("path", { key: "p", d: "M3.2 8.4L6.4 11.6L12.8 4.8" })
+  ]);
+}
+function PlusSvg() {
+  return h("svg", {
+    width: 15,
+    height: 15,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.6,
+    strokeLinecap: "round"
+  }, [
+    h("path", { key: "p", d: "M8 3.2v9.6M3.2 8h9.6" })
+  ]);
+}
+function distinguishingSuffixes(rows) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of rows) counts.set(row.title, (counts.get(row.title) ?? 0) + 1);
+  const suffixes = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    if ((counts.get(row.title) ?? 0) <= 1 || !row.path) continue;
+    const parts = String(row.path).replace(/\\/g, "/").split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      suffixes.set(row.id, parts.slice(-2, -1)[0]);
+    }
+  }
+  return suffixes;
+}
+function useNativeWorkspaces(context) {
+  const listStore = context?.workspaces?.list;
+  const [snap, setSnap] = React.useState(() => listStore?.getSnapshot?.() ?? { phase: "ready", items: [] });
+  React.useEffect(() => {
+    if (listStore == null) return void 0;
+    const sync = () => {
+      try {
+        const next = listStore.getSnapshot?.();
+        if (next != null) setSnap(next);
+      } catch {
+      }
+    };
+    sync();
+    const unsub = listStore.subscribe?.(sync);
+    return () => {
+      if (typeof unsub === "function") unsub();
+    };
+  }, [listStore]);
+  return snap;
+}
+function WslHeroWorkspacePicker({
+  context,
+  open,
+  anchorRef,
+  selectedId,
+  onPick,
+  onClose,
+  nativePick,
+  openWslWorkspace,
+  newWslSession,
+  t
+}) {
+  const store = useSharedState();
+  const data = store.data;
+  const showBadge = data?.settings?.showDistroBadge !== false;
+  const wsSnap = useNativeWorkspaces(context);
+  const menuRef = React.useRef(null);
+  const [pos, setPos] = React.useState(null);
+  const [flowOpen, setFlowOpen] = React.useState(false);
+  const [pickingFolder, setPickingFolder] = React.useState(false);
+  const [adoptError, setAdoptError] = React.useState(null);
+  const defaultName = t("heroDefaultWorkspace");
+  const winItems = React.useMemo(() => {
+    const raw = Array.isArray(wsSnap?.items) ? wsSnap.items : [];
+    const rows = raw.map((ws) => ({
+      id: ws.workspaceId,
+      title: ws.title === DEFAULT_WORKSPACE_DIRECTORY ? defaultName : ws.title || ws.path || defaultName,
+      path: ws.path ?? ""
+    }));
+    const suffixes = distinguishingSuffixes(rows);
+    return rows.map((row) => ({ ...row, suffix: suffixes.get(row.id) ?? null }));
+  }, [wsSnap, defaultName]);
+  const wslItems = React.useMemo(() => {
+    const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
+    const distroNames = new Set(visibleDistros.map((d) => d.name));
+    for (const key of Object.keys(data?.wslWorkspaces ?? {})) distroNames.add(key);
+    for (const key of Object.keys(store.guestLiveByDistro ?? {})) distroNames.add(key);
+    const out = [];
+    for (const distro of distroNames) {
+      const distroInfo = (data?.distros ?? []).find((d) => d.name === distro);
+      if (distroInfo?.hidden) continue;
+      const distroBusy = isDistroConnecting(store, distroInfo, distro);
+      const wsList = workspacesForDistro(store, distro);
+      for (const ws of wsList) {
+        out.push({
+          key: workspaceKey(distro, ws.path),
+          distro,
+          distroBusy,
+          color: colorForDistro(data, distro),
+          workspaceId: ws.workspaceId ?? null,
+          path: ws.path,
+          title: ws.title || ws.path
+        });
+      }
+    }
+    return out;
+  }, [
+    data,
+    store.guestLiveByDistro,
+    store.connectingByDistro,
+    store.warmingFrameByDistro,
+    store.readyFrameKeyByDistro,
+    store.frameTickByDistro
+  ]);
+  const useLayout = React.useLayoutEffect ?? React.useEffect;
+  useLayout(() => {
+    if (!open || typeof window === "undefined") {
+      setPos(null);
+      return void 0;
+    }
+    if (!store.loaded) void refreshState();
+    const updatePosition = () => {
+      const anchor = anchorRef?.current;
+      if (anchor == null || typeof anchor.getBoundingClientRect !== "function") {
+        setPos(null);
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const gap = 6;
+      const estWidth = Math.max(220, Math.min(340, rect.width + 60));
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - estWidth - 8));
+      const spaceBelow = window.innerHeight - rect.bottom - gap - 12;
+      const spaceAbove = rect.top - gap - 12;
+      if (spaceBelow < 180 && spaceAbove > spaceBelow) {
+        setPos({ left, bottom: Math.max(8, window.innerHeight - rect.top + gap), maxHeight: Math.max(160, Math.min(360, spaceAbove)) });
+      } else {
+        setPos({ left, top: rect.bottom + gap, maxHeight: Math.max(160, Math.min(360, spaceBelow)) });
+      }
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, anchorRef]);
+  React.useEffect(() => {
+    if (!open || typeof document === "undefined") return void 0;
+    const onPointerDown = (e) => {
+      const target = e.target;
+      if (menuRef.current != null && menuRef.current.contains(target)) return;
+      if (anchorRef?.current != null && anchorRef.current.contains(target)) return;
+      onClose?.();
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose?.();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, anchorRef, onClose]);
+  const openAddFlow = () => {
+    setAdoptError(null);
+    onClose?.();
+    setFlowOpen(true);
+  };
+  const handlePickedWindowsPath = async (pickedPath) => {
+    if (!pickedPath) return;
+    setPickingFolder(true);
+    setAdoptError(null);
+    try {
+      const created = await context.workspaces.create({ path: pickedPath });
+      setFlowOpen(false);
+      if (created?.workspaceId) onPick?.(created.workspaceId);
+    } catch (error) {
+      setFlowOpen(false);
+      setAdoptError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+  const menuEl = open && pos !== null && typeof document !== "undefined" && document.body != null ? ReactDOM.createPortal(
+    h("div", {
+      ref: menuRef,
+      className: "wslb-hero-menu",
+      role: "menu",
+      style: {
+        left: `${pos.left}px`,
+        ...pos.top !== void 0 ? { top: `${pos.top}px` } : {},
+        ...pos.bottom !== void 0 ? { bottom: `${pos.bottom}px` } : {}
+      }
+    }, [
+      h("style", { key: "css" }, wsl_bridge_default),
+      h("div", {
+        key: "scroll",
+        className: "wslb-hero-menu-list",
+        style: { maxHeight: `${pos.maxHeight}px` }
+      }, [
+        ...winItems.map((ws) => {
+          const isSelected = ws.id === selectedId;
+          return h("button", {
+            key: `win:${ws.id}`,
+            type: "button",
+            role: "menuitem",
+            className: "wslb-hero-menu-item",
+            "data-selected": String(isSelected),
+            title: ws.path || ws.title,
+            disabled: pickingFolder,
+            onClick: () => {
+              onPick?.(ws.id);
+            }
+          }, [
+            h("span", { key: "ic", className: "wslb-hero-menu-icon" }, [
+              h(FolderSvg, { key: "f", size: 15 })
+            ]),
+            h("span", { key: "lb", className: "wslb-hero-menu-label" }, [
+              h("span", { key: "t", className: "wslb-hero-menu-title" }, ws.title),
+              ws.suffix ? h("span", { key: "s", className: "wslb-hero-menu-suffix" }, ws.suffix) : null
+            ]),
+            isSelected ? h(CheckSvg, { key: "ck" }) : null
+          ]);
+        }),
+        wslItems.length > 0 && winItems.length > 0 ? h("div", { key: "wsl-div", className: "wslb-hero-menu-divider" }) : null,
+        wslItems.length > 0 ? h("div", { key: "wsl-sec", className: "wslb-hero-menu-section" }, t("sbHeading")) : null,
+        ...wslItems.map((item) => h("button", {
+          key: `wsl:${item.key}`,
+          type: "button",
+          role: "menuitem",
+          className: "wslb-hero-menu-item",
+          "data-busy": String(item.distroBusy),
+          title: item.distroBusy ? `${item.distro}:${item.path} \xB7 ${t("sbConnecting")}` : `${item.distro}:${item.path}`,
+          disabled: pickingFolder || item.distroBusy,
+          onClick: () => {
+            if (item.distroBusy) return;
+            onClose?.();
+            newWslSession(item.distro, { workspaceId: item.workspaceId, path: item.path });
+          }
+        }, [
+          h("span", { key: "ic", className: "wslb-hero-menu-icon", style: { color: item.color } }, [
+            h(FolderSvg, { key: "f", size: 15, color: item.color })
+          ]),
+          h("span", { key: "lb", className: "wslb-hero-menu-label" }, [
+            h("span", { key: "t", className: "wslb-hero-menu-title" }, item.title)
+          ]),
+          item.distroBusy ? h(SpinnerSvg, { key: "sp", size: 12, className: "wslb-sb-spinner" }) : null,
+          showBadge ? h("span", {
+            key: "bg",
+            className: "wslb-sb-badge",
+            style: {
+              color: item.color,
+              background: `color-mix(in srgb, ${item.color} 14%, transparent)`,
+              borderColor: `color-mix(in srgb, ${item.color} 32%, transparent)`
+            }
+          }, item.distro) : null
+        ]))
+      ]),
+      h("div", { key: "foot-div", className: "wslb-hero-menu-divider" }),
+      h("button", {
+        key: "add",
+        type: "button",
+        role: "menuitem",
+        className: "wslb-hero-menu-item",
+        disabled: pickingFolder,
+        onClick: openAddFlow
+      }, [
+        h("span", { key: "ic", className: "wslb-hero-menu-icon" }, [h(PlusSvg, { key: "p" })]),
+        h("span", { key: "lb", className: "wslb-hero-menu-label" }, [
+          h("span", { key: "t", className: "wslb-hero-menu-title" }, t("heroAddWorkspace"))
+        ])
+      ])
+    ]),
+    document.body
+  ) : null;
+  const errorModal = adoptError !== null && typeof document !== "undefined" && document.body != null ? ReactDOM.createPortal(
+    h("div", { className: "wslb-backdrop", onClick: () => setAdoptError(null) }, [
+      h("style", { key: "css" }, wsl_bridge_default),
+      h("div", { className: "wslb-modal", style: { maxWidth: "420px" }, onClick: (e) => e.stopPropagation() }, [
+        h("div", { key: "h", className: "wslb-modal-head" }, [
+          h("h3", { key: "t", className: "wslb-modal-title" }, t("addTitle"))
+        ]),
+        h("div", { key: "b", className: "wslb-modal-body" }, [
+          h("div", { key: "e", className: "wslb-error" }, adoptError)
+        ]),
+        h("div", { key: "f", className: "wslb-modal-foot" }, [
+          h("button", { key: "c", type: "button", className: "wslb-btn", onClick: () => setAdoptError(null) }, t("wslCancel")),
+          h("button", { key: "r", type: "button", className: "wslb-btn", "data-primary": "true", onClick: openAddFlow }, t("retry"))
+        ])
+      ])
+    ]),
+    document.body
+  ) : null;
+  return h(React.Fragment, null, [
+    menuEl,
+    h(WslDirectoryFlow, {
+      key: "flow",
+      open: flowOpen,
+      busy: pickingFolder,
+      nativePick,
+      openWslWorkspace,
+      t,
+      onPicked: (pickedPath) => void handlePickedWindowsPath(pickedPath),
+      onCancel: () => setFlowOpen(false),
+      onError: (msg) => {
+        setFlowOpen(false);
+        setAdoptError(msg);
+      }
+    }),
+    errorModal
+  ]);
+}
+
 // plugins/wsl-bridge/src/client/components/settings-page.js
 function WslSettingsPage({ t, openWorkbenchFor }) {
   const store = useSharedState();
@@ -784,7 +1748,10 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
       }
     })();
   }, []);
-  const anyBusy = (data?.distros ?? []).some((d) => d.host?.status === "deploying" || d.host?.status === "starting");
+  const anyBusy = (data?.distros ?? []).some((d) => {
+    const status = effectiveHostStatus(d, store.connectingByDistro?.[d.name]);
+    return status === "deploying" || status === "starting";
+  }) || Object.keys(store.connectingByDistro ?? {}).length > 0;
   React.useEffect(() => {
     if (!anyBusy) return;
     const id = setInterval(() => {
@@ -803,6 +1770,10 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   const runDistroAction = async (distro, action) => {
     setBusyDistro(`${distro}:${action}`);
     setActionError(null);
+    const isStartLike = action === "start-host" || action === "setup-host" || action === "restart-host";
+    if (isStartLike) {
+      setDistroConnecting(distro, action === "setup-host" ? "deploying" : "starting");
+    }
     try {
       const res = await api("POST", { action, distro });
       if (res.state) setSharedState({ data: res.state });
@@ -811,6 +1782,7 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
       setActionError(error instanceof Error ? error.message : String(error));
       await refreshState();
     } finally {
+      if (isStartLike) setDistroConnecting(distro, null);
       setBusyDistro(null);
     }
   };
@@ -900,13 +1872,14 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
       ]),
       distros.length === 0 ? h("div", { className: "wslb-card", key: "empty" }, h("div", { className: "wslb-desc" }, t("distrosEmpty"))) : distros.map((item) => {
         const host = item.host ?? { status: "stopped", url: null, logs: [] };
+        const hostStatus = effectiveHostStatus(item, store.connectingByDistro?.[item.name]);
         const probe = item.probe ?? null;
         const accent = colorForDistro(data, item.name);
         const hasDetails = probe !== null;
         const isExpanded = openDistros[item.name] === true;
         const detailsId = `wslb-details-${item.name}`;
         const logsVisible = openLogs[item.name] === true;
-        const isBusy = busyDistro?.startsWith(`${item.name}:`) || host.status === "deploying" || host.status === "starting";
+        const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === "deploying" || hostStatus === "starting";
         const toggleDistro = () => {
           if (!hasDetails) return;
           setOpenDistros((prev) => ({ ...prev, [item.name]: !prev[item.name] }));
@@ -923,8 +1896,8 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
           deploying: t("hostDeploying"),
           stopped: probe?.dshReady ? t("hostStopped") : t("hostNotDeployed"),
           error: t("hostError")
-        }[host.status] ?? t("hostStopped");
-        const hostTone = host.status === "running" ? "ok" : host.status === "error" ? "err" : host.status === "starting" || host.status === "deploying" ? "warn" : void 0;
+        }[hostStatus] ?? t("hostStopped");
+        const hostTone = hostStatus === "running" ? "ok" : hostStatus === "error" ? "err" : hostStatus === "starting" || hostStatus === "deploying" ? "warn" : void 0;
         return h("div", {
           key: item.name,
           className: "wslb-card",
@@ -952,7 +1925,10 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
                 item.isDefault ? h("span", { key: "def", className: "wslb-pill" }, t("defaultBadge")) : null,
                 h("span", { key: "ver", className: "wslb-pill" }, `WSL${item.version}`),
                 h("span", { key: "wst", className: "wslb-pill", "data-tone": item.running ? "ok" : void 0 }, item.running ? t("statusRunning") : t("statusStopped")),
-                h("span", { key: "hst", className: "wslb-pill", "data-tone": hostTone }, hostLabel)
+                h("span", { key: "hst", className: "wslb-pill", "data-tone": hostTone }, [
+                  hostStatus === "starting" || hostStatus === "deploying" ? h(SpinnerSvg, { key: "sp", size: 10 }) : null,
+                  h("span", { key: "tx" }, hostLabel)
+                ])
               ]),
               h("div", { className: "wslb-row-right", key: "r" }, [
                 host.status === "running" ? [
@@ -967,7 +1943,7 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
                     key: "tab",
                     type: "button",
                     className: "wslb-btn",
-                    onClick: () => window.open(host.url, "_blank", "noopener")
+                    onClick: () => window.open(host.authUrl || host.url, "_blank", "noopener")
                   }, t("btnOpenTab")),
                   h("button", {
                     key: "restart",
@@ -1147,6 +2123,32 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
           }, t("tabWindows"))
         ])
       ]),
+      h("div", { className: "wslb-row", key: "idle" }, [
+        h("span", { key: "l", style: { fontSize: "13px" } }, t("idleSleepLabel")),
+        h("div", { className: "wslb-seg", key: "seg" }, [
+          ...[
+            [0, t("idleSleepOff")],
+            [15, t("idleSleep15m")],
+            [30, t("idleSleep30m")],
+            [60, t("idleSleep60m")]
+          ].map(([mins, label]) => h("button", {
+            key: String(mins),
+            type: "button",
+            className: "wslb-seg-btn",
+            "data-active": String((settings.idleSleepMinutes ?? 0) === mins),
+            onClick: () => void patchSettings({ idleSleepMinutes: mins })
+          }, label))
+        ])
+      ]),
+      h("label", { className: "wslb-check", key: "syncdsh" }, [
+        h("input", {
+          key: "cb",
+          type: "checkbox",
+          checked: settings.syncDshSettings !== false,
+          onChange: (e) => void patchSettings({ syncDshSettings: e.target.checked })
+        }),
+        h("span", { key: "lb" }, t("syncDshSettingsLabel"))
+      ]),
       h("label", { className: "wslb-check", key: "synccli" }, [
         h("input", {
           key: "cb",
@@ -1190,6 +2192,265 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   ]);
 }
 
+// plugins/wsl-bridge/src/client/components/sidebar-workspaces.js
+var PORTAL_ATTR = "data-wslb-sidebar-root";
+function ChevronSvg({ expanded }) {
+  return h("svg", {
+    className: "wslb-sb-caret",
+    viewBox: "0 0 12 12",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.6,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    style: { transform: expanded ? "rotate(90deg)" : "rotate(0deg)" }
+  }, [
+    h("path", { key: "p", d: "M4.2 2.5L7.8 6L4.2 9.5" })
+  ]);
+}
+function PlusSvg2() {
+  return h("svg", {
+    width: 13,
+    height: 13,
+    viewBox: "0 0 14 14",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.6,
+    strokeLinecap: "round"
+  }, [
+    h("path", { key: "a", d: "M7 2.5v9M2.5 7h9" })
+  ]);
+}
+function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, onWorkspaceContextMenu, t }) {
+  const store = useSharedState();
+  const data = store.data;
+  const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
+  const showBadge = data?.settings?.showDistroBadge !== false;
+  const items = React.useMemo(() => {
+    const out = [];
+    const distroNames = new Set(visibleDistros.map((d) => d.name));
+    for (const key of Object.keys(data?.wslWorkspaces ?? {})) distroNames.add(key);
+    for (const key of Object.keys(store.guestLiveByDistro ?? {})) distroNames.add(key);
+    for (const distro of distroNames) {
+      const distroInfo = (data?.distros ?? []).find((d) => d.name === distro);
+      if (distroInfo?.hidden) continue;
+      const status = effectiveHostStatus(distroInfo, store.connectingByDistro?.[distro]);
+      const distroBusy = isDistroConnecting(store, distroInfo, distro);
+      const distroError = !distroBusy ? store.connectErrorByDistro?.[distro] || (status === "error" ? distroInfo?.host?.lastError || t("hostError") : null) : null;
+      const wsList = workspacesForDistro(store, distro);
+      for (const ws of wsList) {
+        out.push({
+          key: workspaceKey(distro, ws.path),
+          distro,
+          distroRunning: !distroBusy && status === "running",
+          distroBusy,
+          distroError,
+          distroStatus: status,
+          color: colorForDistro(data, distro),
+          workspaceId: ws.workspaceId ?? null,
+          path: ws.path,
+          title: ws.title || ws.path,
+          sessions: Array.isArray(ws.sessions) ? ws.sessions : []
+        });
+      }
+    }
+    return out;
+  }, [
+    data,
+    visibleDistros,
+    store.guestLiveByDistro,
+    store.connectingByDistro,
+    store.connectErrorByDistro,
+    store.warmingFrameByDistro,
+    store.readyFrameKeyByDistro,
+    store.frameTickByDistro,
+    t
+  ]);
+  if (items.length === 0) return null;
+  const anyConnecting = items.some((item) => item.distroBusy);
+  const anyDeploying = items.some((item) => item.distroBusy && item.distroStatus === "deploying");
+  const toggleExpand = (key) => {
+    setSharedState((prev) => ({
+      expandedWorkspaces: {
+        ...prev.expandedWorkspaces,
+        [key]: prev.expandedWorkspaces?.[key] === false
+      }
+    }));
+  };
+  return h("div", { className: "wslb-sb-section" }, [
+    h("div", { key: "head", className: "wslb-sb-head" }, [
+      h("span", { key: "lbl", className: "wslb-sb-head-label" }, [
+        h(WslIcon, { key: "ic", size: 13 }),
+        h("span", { key: "tx" }, t("sbHeading"))
+      ]),
+      anyConnecting ? h("span", { key: "conn", className: "wslb-sb-head-status", "aria-live": "polite" }, [
+        h(SpinnerSvg, { key: "sp", size: 11, className: "wslb-sb-spinner" }),
+        h("span", { key: "tx" }, anyDeploying ? t("hostDeploying") : t("sbConnecting"))
+      ]) : null
+    ]),
+    h("div", { key: "list", className: "wslb-sb-list" }, items.map((item) => {
+      const expanded = store.expandedWorkspaces?.[item.key] !== false;
+      const isWorkspaceActive = !item.distroBusy && store.wslPanelActive && store.activeTarget?.distro === item.distro && (item.workspaceId !== null && store.activeTarget?.workspaceId === item.workspaceId || store.activeTarget?.path === item.path);
+      const hasRunning = !item.distroBusy && item.distroRunning && item.sessions.some((s) => s.running);
+      const busyLabel = item.distroStatus === "deploying" ? t("hostDeploying") : t("sbConnecting");
+      return h("div", {
+        key: item.key,
+        className: "wslb-sb-ws-group",
+        "data-busy": String(item.distroBusy)
+      }, [
+        h("div", {
+          key: "row",
+          className: "wslb-sb-ws-row",
+          "data-active": String(isWorkspaceActive && !store.activeTarget?.sessionId),
+          "data-busy": String(item.distroBusy),
+          "aria-disabled": item.distroBusy ? "true" : void 0,
+          "aria-busy": item.distroBusy ? "true" : void 0,
+          title: item.distroBusy ? `${item.distro}:${item.path} \xB7 ${busyLabel}` : `${item.distro}:${item.path}`,
+          onClick: (e) => {
+            if (item.distroBusy) {
+              e?.preventDefault?.();
+              e?.stopPropagation?.();
+              return;
+            }
+            setSharedState((prev) => ({
+              expandedWorkspaces: { ...prev.expandedWorkspaces, [item.key]: true }
+            }));
+            openWslWorkspace(item.distro, { workspaceId: item.workspaceId, path: item.path });
+          },
+          onContextMenu: (e) => {
+            if (item.distroBusy) {
+              e?.preventDefault?.();
+              e?.stopPropagation?.();
+              return;
+            }
+            if (typeof onWorkspaceContextMenu !== "function") return;
+            e.preventDefault();
+            e.stopPropagation();
+            onWorkspaceContextMenu(item, { x: e.clientX, y: e.clientY });
+          }
+        }, [
+          h("button", {
+            key: "car",
+            type: "button",
+            className: "wslb-sb-caret-btn",
+            disabled: item.distroBusy,
+            "aria-label": expanded ? t("collapseDetails") : t("expandDetails"),
+            onClick: (e) => {
+              e?.stopPropagation?.();
+              if (item.distroBusy) return;
+              toggleExpand(item.key);
+            }
+          }, [h(ChevronSvg, { key: "c", expanded })]),
+          h("span", { key: "ic", className: "wslb-sb-folder", style: { color: item.color } }, [
+            h(FolderSvg, { key: "f", size: 15, color: item.color })
+          ]),
+          h("span", { key: "nm", className: "wslb-sb-title" }, item.title),
+          showBadge ? h("span", {
+            key: "bg",
+            className: "wslb-sb-badge",
+            style: {
+              color: item.color,
+              background: `color-mix(in srgb, ${item.color} 14%, transparent)`,
+              borderColor: `color-mix(in srgb, ${item.color} 32%, transparent)`
+            }
+          }, item.distro) : null,
+          item.distroBusy ? h("span", {
+            key: "busy",
+            className: "wslb-sb-busy",
+            title: busyLabel,
+            role: "status",
+            "aria-label": busyLabel
+          }, [
+            h(SpinnerSvg, { key: "sp", size: 13, className: "wslb-sb-spinner" })
+          ]) : hasRunning ? h("span", { key: "run", className: "wslb-sb-pulse", title: t("hostRunning") }) : item.distroRunning ? h("span", { key: "on", className: "wslb-sb-live-dot", title: t("hostRunning") }) : item.distroError ? h("span", { key: "err", className: "wslb-sb-error-dot", title: item.distroError }) : null,
+          !item.distroBusy ? h("span", { key: "acts", className: "wslb-sb-actions" }, [
+            h("button", {
+              key: "new",
+              type: "button",
+              className: "wslb-sb-icon-btn",
+              title: t("sbNewSession"),
+              "aria-label": t("sbNewSession"),
+              onClick: (e) => {
+                e.stopPropagation();
+                newWslSession(item.distro, { workspaceId: item.workspaceId, path: item.path });
+              }
+            }, [h(PlusSvg2, { key: "p" })])
+          ]) : null
+        ]),
+        expanded && item.sessions.length > 0 ? h("div", { key: "sess", className: "wslb-sb-sessions" }, item.sessions.map((sess) => {
+          const isSessionActive = !item.distroBusy && store.wslPanelActive && store.activeTarget?.distro === item.distro && store.activeTarget?.sessionId === sess.sessionId;
+          const label = sess.title && sess.title.trim() !== "" ? sess.title : t("sbUntitledSession");
+          return h("button", {
+            key: sess.sessionId,
+            type: "button",
+            className: "wslb-sb-sess-row",
+            disabled: item.distroBusy,
+            "data-active": String(isSessionActive),
+            "data-busy": String(item.distroBusy),
+            "aria-disabled": item.distroBusy ? "true" : void 0,
+            title: item.distroBusy ? `${label} \xB7 ${busyLabel}` : label,
+            onClick: (e) => {
+              if (item.distroBusy) {
+                e?.preventDefault?.();
+                return;
+              }
+              openWslSession(item.distro, {
+                workspaceId: item.workspaceId,
+                path: item.path,
+                sessionId: sess.sessionId
+              });
+            }
+          }, [
+            !item.distroBusy && item.distroRunning && sess.running ? h("span", { key: "p", className: "wslb-sb-pulse" }) : null,
+            h("span", { key: "t", className: "wslb-sb-sess-title" }, label)
+          ]);
+        })) : null
+      ]);
+    }))
+  ]);
+}
+function WslSidebarPortal(props) {
+  const [mountNode, setMountNode] = React.useState(null);
+  React.useEffect(() => {
+    if (typeof document === "undefined" || document.body == null) return void 0;
+    let hostEl = null;
+    const ensureMounted = () => {
+      const regionArea = document.querySelector('[class*="regionArea"]');
+      if (regionArea === null) {
+        if (hostEl !== null) {
+          hostEl = null;
+          setMountNode(null);
+        }
+        return;
+      }
+      let existing = regionArea.querySelector(`[${PORTAL_ATTR}="true"]`);
+      if (existing === null) {
+        existing = document.createElement("div");
+        existing.setAttribute(PORTAL_ATTR, "true");
+        existing.className = "wslb-sb-portal-host";
+        regionArea.appendChild(existing);
+      }
+      if (hostEl !== existing) {
+        hostEl = existing;
+        setMountNode(existing);
+      }
+    };
+    ensureMounted();
+    const observer = typeof MutationObserver === "function" ? new MutationObserver(ensureMounted) : null;
+    if (observer !== null) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+    return () => {
+      if (observer !== null) observer.disconnect();
+      if (hostEl !== null && hostEl.parentNode !== null) {
+        hostEl.parentNode.removeChild(hostEl);
+      }
+    };
+  }, []);
+  if (mountNode === null) return null;
+  return ReactDOM.createPortal(h(WslSidebarSection, props), mountNode);
+}
+
 // plugins/wsl-bridge/src/client/components/workbench-panel.js
 function WslWorkbenchPanel({ t }) {
   const store = useSharedState();
@@ -1197,42 +2458,77 @@ function WslWorkbenchPanel({ t }) {
   const visibleDistros = (data?.distros ?? []).filter((d) => !d.hidden);
   const selectedName = store.selectedDistro ?? visibleDistros[0]?.name ?? null;
   const selected = visibleDistros.find((d) => d.name === selectedName) ?? visibleDistros[0] ?? null;
-  const [showLogs, setShowLogs] = React.useState(false);
   const [actionBusy, setActionBusy] = React.useState(false);
   const [actionError, setActionError] = React.useState(null);
   React.useEffect(() => {
-    void refreshState({ deep: true });
-  }, []);
-  const hostStatus = selected?.host?.status ?? "stopped";
+    if (!store.loaded) void refreshState({ deep: true });
+  }, [store.loaded]);
+  const activeDistroName = selected?.name ?? selectedName;
+  const pendingPhase = activeDistroName ? store.connectingByDistro?.[activeDistroName] ?? null : null;
+  const hostStatus = effectiveHostStatus(selected, pendingPhase);
   React.useEffect(() => {
-    if (hostStatus !== "deploying" && hostStatus !== "starting") return;
+    if (hostStatus !== "deploying" && hostStatus !== "starting") return void 0;
     const id = setInterval(() => {
       void refreshState();
-    }, 1200);
+    }, 1e3);
     return () => clearInterval(id);
   }, [hostStatus]);
+  React.useEffect(() => {
+    if (selected?.name && hostStatus === "running") {
+      ensureDistroMounted(selected.name);
+    }
+  }, [selected?.name, hostStatus]);
   const runHostAction = async (action, targetDistro) => {
     if (!targetDistro || actionBusy) return;
     setActionBusy(true);
     setActionError(null);
+    if (action === "start-host" || action === "setup-host") {
+      const targetInfo = visibleDistros.find((d) => d.name === targetDistro);
+      const phase = action === "setup-host" || targetInfo?.probe && !targetInfo.probe.dshReady ? "deploying" : "starting";
+      setDistroConnecting(targetDistro, phase);
+    }
     try {
       const res = await api("POST", { action, distro: targetDistro });
       if (res.state) setSharedState({ data: res.state });
       else await refreshState();
+      if (res.ok === false && res.error) {
+        setActionError(res.error);
+      }
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setActionError(message);
+      setDistroConnectError(targetDistro, message);
       await refreshState();
     } finally {
+      if (action === "start-host" || action === "setup-host") {
+        setDistroConnecting(targetDistro, null);
+      }
       setActionBusy(false);
     }
   };
   if (!store.loaded) {
     return h("div", { className: "wslb-wb" }, [
       h("style", { key: "s" }, wsl_bridge_default),
-      h("div", { className: "wslb-wb-empty", key: "l" }, t("readingHost"))
+      h("div", { className: "wslb-wb-empty", key: "l", "data-state": "loading" }, [
+        h(WslLoader, { key: "ld", size: 52, iconSize: 22 }),
+        h("div", { key: "tx", className: "wslb-desc" }, t("readingHost"))
+      ])
     ]);
   }
-  if (visibleDistros.length === 0) {
+  if (visibleDistros.length === 0 || selected === null) {
+    if (activeDistroName && (pendingPhase === "starting" || pendingPhase === "deploying")) {
+      return h("div", { className: "wslb-wb" }, [
+        h("style", { key: "s" }, wsl_bridge_default),
+        h("div", { className: "wslb-wb-empty", key: "conn", "data-state": pendingPhase }, [
+          h(WslLoader, { key: "ld", size: 56, iconSize: 24 }),
+          h("h2", { key: "h", className: "wslb-title" }, pendingPhase === "deploying" ? t("wbDeployingTitle", { distro: activeDistroName }) : t("wbConnectingTitle", { distro: activeDistroName })),
+          h("div", { key: "hint", className: "wslb-loading-status" }, [
+            h(SpinnerSvg, { key: "sp", size: 14 }),
+            h("span", { key: "tx" }, pendingPhase === "deploying" ? t("wbDeployingHint", { distro: activeDistroName }) : t("wbStartingHint", { distro: activeDistroName }))
+          ])
+        ])
+      ]);
+    }
     return h("div", { className: "wslb-wb" }, [
       h("style", { key: "s" }, wsl_bridge_default),
       h("div", { className: "wslb-wb-empty", key: "e" }, [
@@ -1241,133 +2537,375 @@ function WslWorkbenchPanel({ t }) {
       ])
     ]);
   }
-  const host = selected?.host ?? { status: "stopped", url: null, logs: [] };
-  const probe = selected?.probe ?? null;
-  const statusLabel = {
-    running: t("hostRunning"),
-    starting: t("hostStarting"),
-    deploying: t("hostDeploying"),
-    stopped: probe?.dshReady ? t("hostStopped") : t("hostNotDeployed"),
-    error: t("hostError")
-  }[host.status] ?? t("hostStopped");
-  const statusTone = host.status === "running" ? "ok" : host.status === "error" ? "err" : host.status === "starting" || host.status === "deploying" ? "warn" : void 0;
+  const host = selected.host ?? { status: "stopped", url: null, logs: [] };
+  const probe = selected.probe ?? null;
+  const isConnecting = hostStatus === "deploying" || hostStatus === "starting";
+  const connectError = store.connectErrorByDistro?.[selected.name] ?? null;
+  if (host.status === "running" && host.url) {
+    return h("div", { className: "wslb-wb" }, [
+      h("style", { key: "s" }, wsl_bridge_default),
+      h("div", {
+        key: "stage",
+        className: "wslb-stage",
+        "data-wslb-stage": "true",
+        "data-distro": selected.name
+      }, [
+        h("div", { key: "loading-bg", className: "wslb-wb-empty", "data-state": "connecting" }, [
+          h(WslLoader, { key: "ld", size: 56, iconSize: 24 }),
+          h("h2", { key: "h", className: "wslb-title" }, t("wbConnectingTitle", { distro: selected.name })),
+          h("div", { key: "tx", className: "wslb-loading-status" }, [
+            h(SpinnerSvg, { key: "sp", size: 14 }),
+            h("span", { key: "st" }, t("wbConnectingHint", { distro: selected.name }))
+          ]),
+          h("div", { key: "acts", className: "wslb-row-right" }, [
+            h("button", {
+              key: "reload",
+              type: "button",
+              className: "wslb-btn",
+              onClick: () => bumpFrameTick(selected.name)
+            }, t("wbReloadFrame")),
+            h("button", {
+              key: "tab",
+              type: "button",
+              className: "wslb-btn",
+              onClick: () => window.open(host.authUrl || host.url, "_blank", "noopener")
+            }, t("btnOpenTab"))
+          ])
+        ])
+      ])
+    ]);
+  }
+  const displayError = isConnecting ? null : actionError || connectError || host.lastError;
   return h("div", { className: "wslb-wb" }, [
     h("style", { key: "s" }, wsl_bridge_default),
-    h("div", { className: "wslb-wb-bar", key: "bar" }, [
-      h("div", { className: "wslb-row-left", key: "left" }, [
-        h("div", { className: "wslb-distro-bar", key: "tabs" }, visibleDistros.map((item) => {
-          const accent = colorForDistro(data, item.name);
-          const active = item.name === selected?.name;
-          return h("button", {
-            key: item.name,
-            type: "button",
-            className: "wslb-distro-chip",
-            "data-active": String(active),
-            style: { "--wslb-accent": accent },
-            onClick: () => {
-              setActionError(null);
-              setSharedState({ selectedDistro: item.name });
-            }
-          }, [
-            h("span", { key: "d", className: "wslb-dot", style: { background: accent } }),
-            h("span", { key: "n" }, item.name),
-            item.host?.status === "running" ? h("span", { key: "p", className: "wslb-dot", "data-state": "running" }) : null
-          ]);
-        })),
-        h("span", { key: "st", className: "wslb-pill", "data-tone": statusTone }, statusLabel),
-        host.url ? h("span", { key: "url", className: "wslb-unc" }, host.url) : null
-      ]),
-      h("div", { className: "wslb-row-right", key: "right" }, [
-        host.status === "running" ? [
-          h("button", {
-            key: "reload",
-            type: "button",
-            className: "wslb-btn",
-            onClick: () => setSharedState({ frameTick: store.frameTick + 1 })
-          }, t("wbReloadFrame")),
-          h("button", {
-            key: "tab",
-            type: "button",
-            className: "wslb-btn",
-            onClick: () => window.open(host.url, "_blank", "noopener")
-          }, t("btnOpenTab")),
-          h("button", {
-            key: "restart",
-            type: "button",
-            className: "wslb-btn",
-            disabled: actionBusy,
-            onClick: () => void runHostAction("restart-host", selected.name)
-          }, t("btnRestart")),
-          h("button", {
-            key: "stop",
-            type: "button",
-            className: "wslb-btn",
-            "data-danger": "true",
-            disabled: actionBusy,
-            onClick: () => void runHostAction("stop-host", selected.name)
-          }, t("btnStop"))
-        ] : [
-          h("button", {
-            key: "start",
-            type: "button",
-            className: "wslb-btn",
-            "data-primary": "true",
-            disabled: actionBusy || host.status === "deploying" || host.status === "starting",
-            onClick: () => void runHostAction("start-host", selected.name)
-          }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart"))
-        ],
-        h("button", {
-          key: "logs",
-          type: "button",
-          className: "wslb-btn",
-          onClick: () => setShowLogs((v) => !v)
-        }, showLogs ? t("btnHideLogs") : t("btnLogs"))
-      ])
-    ]),
-    h("div", { className: "wslb-wb-body", key: "body" }, [
-      host.status === "running" && host.url ? h("iframe", {
-        key: `${selected.name}:${host.port}:${store.frameTick}`,
-        className: "wslb-wb-frame",
-        src: host.url,
-        title: `WSL DSH Host (${selected.name})`
-      }) : h("div", { className: "wslb-wb-empty", key: "setup" }, [
-        h(WslIcon, { key: "ic", size: 36 }),
-        h("h2", { key: "h", className: "wslb-title" }, t("wbSetupTitle", { distro: selected.name })),
-        h("p", { key: "d", className: "wslb-desc" }, t("wbSetupDesc", { distro: selected.name })),
-        actionError || host.lastError ? h("div", { key: "err", className: "wslb-error", style: { width: "100%", textAlign: "left" } }, actionError || host.lastError) : null,
-        probe ? h("div", { key: "meta", className: "wslb-meta-grid", style: { width: "100%", textAlign: "left" } }, [
-          h("div", { key: "n", className: "wslb-meta-item" }, [
-            h("span", { key: "k", className: "wslb-meta-k" }, t("envNode")),
-            h("span", { key: "v", className: "wslb-meta-v" }, probe.nodeVersion || t("envMissing"))
-          ]),
-          h("div", { key: "dsh", className: "wslb-meta-item" }, [
-            h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
-            h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? probe.dshVersion || t("envInstalled") : t("envMissing"))
-          ]),
-          h("div", { key: "cb", className: "wslb-meta-item" }, [
-            h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
-            h("span", { key: "v", className: "wslb-meta-v" }, probe.hasCliBridge ? t("envInstalled") : t("envMissing"))
-          ]),
-          h("div", { key: "clis", className: "wslb-meta-item" }, [
-            h("span", { key: "k", className: "wslb-meta-k" }, t("envClis")),
-            h("span", { key: "v", className: "wslb-meta-v" }, probe.clis?.length ? probe.clis.map((c) => c.id).join(", ") : t("envNone"))
-          ])
-        ]) : null,
-        host.status === "deploying" || host.status === "starting" ? h("div", { key: "hint", className: "wslb-desc" }, host.status === "deploying" ? t("wbDeployingHint", { distro: selected.name }) : t("wbStartingHint", { distro: selected.name })) : h("button", {
-          key: "go",
-          type: "button",
-          className: "wslb-btn",
-          "data-primary": "true",
-          disabled: actionBusy,
-          onClick: () => void runHostAction("start-host", selected.name)
-        }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart")),
-        host.logs?.length > 0 ? h("pre", { key: "inline-logs", className: "wslb-logs", style: { width: "100%", textAlign: "left" } }, host.logs.join("\n")) : null
-      ])
-    ]),
-    showLogs && host.status === "running" ? h("div", { className: "wslb-wb-drawer", key: "drawer" }, [
-      h("pre", { className: "wslb-logs" }, host.logs?.length ? host.logs.join("\n") : "(no logs yet)")
-    ]) : null
+    h("div", { className: "wslb-wb-empty", key: "setup", "data-state": hostStatus }, [
+      isConnecting ? h(WslLoader, { key: "ld", size: 56, iconSize: 24 }) : h(WslIcon, { key: "ic", size: 36 }),
+      h("h2", { key: "h", className: "wslb-title" }, isConnecting ? hostStatus === "deploying" ? t("wbDeployingTitle", { distro: selected.name }) : t("wbConnectingTitle", { distro: selected.name }) : t("wbSetupTitle", { distro: selected.name })),
+      isConnecting ? h("div", { key: "hint", className: "wslb-loading-status" }, [
+        h(SpinnerSvg, { key: "sp", size: 14 }),
+        h("span", { key: "tx" }, hostStatus === "deploying" ? t("wbDeployingHint", { distro: selected.name }) : t("wbStartingHint", { distro: selected.name }))
+      ]) : h("p", { key: "d", className: "wslb-desc" }, t("wbSetupDesc", { distro: selected.name })),
+      displayError ? h("div", { key: "err", className: "wslb-error", style: { width: "100%", textAlign: "left" } }, displayError) : null,
+      probe ? h("div", { key: "meta", className: "wslb-meta-grid", style: { width: "100%", textAlign: "left" } }, [
+        h("div", { key: "n", className: "wslb-meta-item" }, [
+          h("span", { key: "k", className: "wslb-meta-k" }, t("envNode")),
+          h("span", { key: "v", className: "wslb-meta-v" }, probe.nodeVersion || t("envMissing"))
+        ]),
+        h("div", { key: "dsh", className: "wslb-meta-item" }, [
+          h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
+          h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? probe.dshVersion || t("envInstalled") : t("envMissing"))
+        ]),
+        h("div", { key: "cb", className: "wslb-meta-item" }, [
+          h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
+          h("span", { key: "v", className: "wslb-meta-v" }, probe.hasCliBridge ? t("envInstalled") : t("envMissing"))
+        ]),
+        h("div", { key: "clis", className: "wslb-meta-item" }, [
+          h("span", { key: "k", className: "wslb-meta-k" }, t("envClis")),
+          h("span", { key: "v", className: "wslb-meta-v" }, probe.clis?.length ? probe.clis.map((c) => c.id).join(", ") : t("envNone"))
+        ])
+      ]) : null,
+      isConnecting ? null : h("button", {
+        key: "go",
+        type: "button",
+        className: "wslb-btn",
+        "data-primary": "true",
+        disabled: actionBusy,
+        onClick: () => void runHostAction("start-host", selected.name)
+      }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart")),
+      host.logs?.length > 0 ? h("pre", { key: "inline-logs", className: "wslb-logs", style: { width: "100%", textAlign: "left" } }, host.logs.join("\n")) : null
+    ])
   ]);
+}
+
+// plugins/wsl-bridge/src/client/features/guest-embed.js
+var EMBED_CSS = `
+html[data-wslb-embedded="1"] [class*="sidebarCol"],
+html[data-wslb-embedded="1"] [class*="handle"][data-side="sidebar"],
+html[data-wslb-embedded="1"] [data-shell-leading],
+html[data-wslb-embedded="1"] [data-sidebar-mask] {
+  display: none !important;
+}
+html[data-wslb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
+  grid-column: 1 / 3 !important;
+  border-radius: 0 !important;
+  border-left: none !important;
+}
+html[data-wslb-embedded="1"] [class*="frame"] {
+  --dsh-frame-leading-clearance: 0px !important;
+}
+`;
+function normalizePath(value) {
+  const raw = String(value ?? "").trim().replace(/\\/g, "/");
+  if (raw === "" || raw === "/") return "/";
+  return raw.replace(/\/+$/, "") || "/";
+}
+function getService2(context, name) {
+  if (context == null) return void 0;
+  if (typeof context.get === "function") {
+    const svc = context.get(name);
+    if (svc !== void 0) return svc;
+  }
+  return context[name];
+}
+function isEmbeddedContext() {
+  try {
+    const search = typeof window?.location?.search === "string" ? window.location.search : "";
+    const hash = typeof window?.location?.hash === "string" ? window.location.hash : "";
+    if (search.includes("wslb_embed=1") || hash.includes("wslb_embed=1")) return true;
+    if (typeof window !== "undefined" && window.self !== window.top) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+function readBootQuery() {
+  try {
+    const searchParams = new URLSearchParams(window?.location?.search ?? "");
+    const rawHash = typeof window?.location?.hash === "string" ? window.location.hash.replace(/^#/, "") : "";
+    const hashParams = new URLSearchParams(rawHash);
+    const getParam = (key) => hashParams.get(key) || searchParams.get(key) || null;
+    return {
+      parentOrigin: getParam("wslb_parent_origin"),
+      workspaceId: getParam("wslb_workspace"),
+      path: getParam("wslb_path"),
+      sessionId: getParam("wslb_session"),
+      theme: getParam("wslb_theme")
+    };
+  } catch {
+    return { parentOrigin: null, workspaceId: null, path: null, sessionId: null, theme: null };
+  }
+}
+function installGuestEmbedBridge(context) {
+  if (!isEmbeddedContext()) return () => {
+  };
+  const guestDistro = globalThis.__DSH_WORKBENCH_WSL_BRIDGE__?.guestDistro ?? "WSL";
+  const query = readBootQuery();
+  let targetParentOrigin = isTrustedEmbedOrigin(query.parentOrigin) ? query.parentOrigin : "*";
+  const rootEl = document.documentElement;
+  if (rootEl?.dataset) rootEl.dataset.wslbEmbedded = "1";
+  let styleEl = document.getElementById(EMBED_STYLE_TAG_ID);
+  if (styleEl === null && document.head !== null && typeof document.createElement === "function") {
+    styleEl = document.createElement("style");
+    styleEl.id = EMBED_STYLE_TAG_ID;
+    styleEl.textContent = EMBED_CSS;
+    document.head.appendChild(styleEl);
+  }
+  const postToParent = (payload) => {
+    try {
+      if (window?.parent && window.parent !== window) {
+        window.parent.postMessage({ source: MSG_SOURCE_GUEST, distro: guestDistro, ...payload }, targetParentOrigin);
+      }
+    } catch {
+    }
+  };
+  const applyThemePreference = (preference) => {
+    if (typeof preference !== "string" || preference === "") return;
+    const theme = getService2(context, "theme");
+    if (theme === void 0 || typeof theme.setTheme !== "function") return;
+    try {
+      const current = theme.getTheme?.()?.preference;
+      if (current !== preference) theme.setTheme(preference);
+    } catch {
+    }
+  };
+  let pendingNav = null;
+  if (query.sessionId) {
+    pendingNav = { type: "select-session", sessionId: query.sessionId, workspaceId: query.workspaceId, path: query.path };
+  } else if (query.workspaceId || query.path) {
+    pendingNav = { type: "select-workspace", workspaceId: query.workspaceId, path: query.path };
+  }
+  const findWorkspace = (items, workspaceId, path) => {
+    if (!Array.isArray(items)) return null;
+    if (typeof workspaceId === "string" && workspaceId !== "") {
+      const byId = items.find((w) => w.workspaceId === workspaceId);
+      if (byId !== void 0) return byId;
+    }
+    if (typeof path === "string" && path !== "") {
+      const norm = normalizePath(path);
+      const byPath = items.find((w) => normalizePath(w.path) === norm);
+      if (byPath !== void 0) return byPath;
+    }
+    return null;
+  };
+  const executeNavigation = (cmd) => {
+    const workspacesSvc = getService2(context, "workspaces");
+    const sessionsSvc = getService2(context, "sessions");
+    const uiWorkspace = getService2(context, "uiWorkspace");
+    const layout = getService2(context, "layout");
+    if (workspacesSvc?.list === void 0 || uiWorkspace === void 0) return false;
+    const wsSnap = workspacesSvc.list.getSnapshot?.() ?? { phase: "idle", items: [], archivedSessionIds: [] };
+    const sessSnap = sessionsSvc?.list?.getSnapshot?.() ?? { phase: "ready", ids: [], byId: {} };
+    if (cmd.type === "select-session" && typeof cmd.sessionId === "string" && cmd.sessionId !== "") {
+      if (sessSnap.phase !== "ready" && sessSnap.byId?.[cmd.sessionId] === void 0) return false;
+      try {
+        layout?.selectPanel?.(null);
+      } catch {
+      }
+      try {
+        uiWorkspace.openSession?.(cmd.sessionId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (wsSnap.phase !== "ready" && (wsSnap.items?.length ?? 0) === 0) return false;
+    const target = findWorkspace(wsSnap.items, cmd.workspaceId, cmd.path);
+    if (target === null) {
+      return wsSnap.phase === "ready";
+    }
+    try {
+      layout?.selectPanel?.(null);
+    } catch {
+    }
+    if (cmd.type === "new-session") {
+      try {
+        if (typeof uiWorkspace.openWorkspace === "function") {
+          void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {
+          });
+        } else {
+          uiWorkspace.startSession?.(target.workspaceId);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    const archived = new Set(Array.isArray(wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : []);
+    const candidateIds = Array.isArray(target.sessionIds) ? target.sessionIds : [];
+    const byId = sessSnap.byId ?? {};
+    let bestSession = null;
+    let bestTs = -1;
+    for (const id of candidateIds) {
+      if (archived.has(id)) continue;
+      const row = byId[id];
+      if (row === void 0 || row.blank) continue;
+      const ts = typeof row.updatedAt === "number" ? row.updatedAt : 0;
+      if (bestSession === null || ts > bestTs) {
+        bestSession = id;
+        bestTs = ts;
+      }
+    }
+    try {
+      if (bestSession !== null && typeof uiWorkspace.openSession === "function") {
+        uiWorkspace.openSession(bestSession);
+      } else if (typeof uiWorkspace.openWorkspace === "function") {
+        void uiWorkspace.openWorkspace(target.workspaceId).catch(() => {
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const flushPendingNav = () => {
+    if (pendingNav === null) return;
+    if (executeNavigation(pendingNav)) {
+      pendingNav = null;
+    }
+  };
+  let lastDigest = "";
+  let syncTimer = null;
+  const emitStateSync = (force = false) => {
+    const workspacesSvc = getService2(context, "workspaces");
+    const sessionsSvc = getService2(context, "sessions");
+    const wsSnap = workspacesSvc?.list?.getSnapshot?.();
+    if (wsSnap === void 0) return;
+    const sessSnap = sessionsSvc?.list?.getSnapshot?.() ?? { ids: [], byId: {} };
+    const byId = sessSnap.byId ?? {};
+    const archived = new Set(Array.isArray(wsSnap.archivedSessionIds) ? wsSnap.archivedSessionIds : []);
+    let activeSessionId = null;
+    let activeWorkspaceId = null;
+    let hasRunningSessions = false;
+    for (const row of Object.values(byId)) {
+      if (row === null || typeof row !== "object") continue;
+      if (row.running === true) hasRunningSessions = true;
+      if ((row.retainedBy?.mainView ?? 0) > 0) {
+        activeSessionId = row.sessionId ?? row.id ?? activeSessionId;
+      }
+    }
+    const workspaces = (Array.isArray(wsSnap.items) ? wsSnap.items : []).map((ws) => {
+      const sessionIds = Array.isArray(ws.sessionIds) ? ws.sessionIds : [];
+      if (activeSessionId !== null && sessionIds.includes(activeSessionId)) {
+        activeWorkspaceId = ws.workspaceId;
+      }
+      const sessions = sessionIds.filter((id) => !archived.has(id)).map((id) => {
+        const row = byId[id];
+        if (row === void 0) return null;
+        return {
+          sessionId: id,
+          title: typeof row.title === "string" ? row.title : "",
+          blank: row.blank === true,
+          running: row.running === true,
+          updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : null
+        };
+      }).filter((item) => item !== null && (!item.blank || item.sessionId === activeSessionId)).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 40);
+      return {
+        workspaceId: ws.workspaceId,
+        path: ws.path,
+        title: ws.title,
+        sessions
+      };
+    });
+    const payload = {
+      type: "state-sync",
+      phase: wsSnap.phase ?? "ready",
+      activeWorkspaceId,
+      activeSessionId,
+      hasRunningSessions,
+      workspaces
+    };
+    const digest = JSON.stringify(payload);
+    if (!force && digest === lastDigest) return;
+    lastDigest = digest;
+    postToParent(payload);
+  };
+  const scheduleSync = () => {
+    flushPendingNav();
+    if (syncTimer !== null) return;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      emitStateSync(false);
+    }, 100);
+  };
+  const onMessage = (event) => {
+    if (!isTrustedEmbedOrigin(event?.origin)) return;
+    const data = event?.data;
+    if (data === null || typeof data !== "object" || data.source !== MSG_SOURCE_CONTROLLER) return;
+    targetParentOrigin = event.origin;
+    if (data.type === "set-theme") {
+      applyThemePreference(data.preference);
+      return;
+    }
+    if (data.type === "request-sync") {
+      emitStateSync(true);
+      return;
+    }
+    if (data.type === "select-workspace" || data.type === "select-session" || data.type === "new-session") {
+      pendingNav = data;
+      flushPendingNav();
+      setTimeout(() => emitStateSync(true), 180);
+    }
+  };
+  if (typeof window?.addEventListener === "function") {
+    window.addEventListener("message", onMessage);
+  }
+  const unsubWorkspaces = getService2(context, "workspaces")?.list?.subscribe?.(scheduleSync);
+  const unsubSessions = getService2(context, "sessions")?.list?.subscribe?.(scheduleSync);
+  if (query.theme) applyThemePreference(query.theme);
+  postToParent({ type: "ready" });
+  scheduleSync();
+  return () => {
+    if (syncTimer !== null) clearTimeout(syncTimer);
+    if (typeof window?.removeEventListener === "function") {
+      window.removeEventListener("message", onMessage);
+    }
+    if (typeof unsubWorkspaces === "function") unsubWorkspaces();
+    if (typeof unsubSessions === "function") unsubSessions();
+    if (rootEl?.dataset) delete rootEl.dataset.wslbEmbedded;
+    if (styleEl !== null && styleEl.parentNode !== null) {
+      styleEl.parentNode.removeChild(styleEl);
+    }
+  };
 }
 
 // shared/client/i18n.js
@@ -1435,7 +2973,7 @@ function createI18n({ en, zh, namespace = null }) {
 // plugins/wsl-bridge/src/client/i18n/en.js
 var EN = {
   sectionTitle: "WSL connections",
-  sectionDesc: "Run native Linux DSH Hosts inside WSL, add WSL workspaces directly, and distinguish WSL workspace icons from Windows.",
+  sectionDesc: "Run native Linux DSH Hosts inside WSL and open WSL workspaces seamlessly in one unified sidebar with frameless keep-alive views (no 9P file IO or per-command wsl.exe).",
   refresh: "Refresh",
   refreshing: "Checking\u2026",
   distrosHeading: "WSL Distributions & Linux DSH Hosts",
@@ -1482,7 +3020,13 @@ var EN = {
   tabRemember: "Remember last choice",
   tabWsl: "WSL directory",
   tabWindows: "Windows local folder",
+  syncDshSettingsLabel: "Sync Windows DSH settings to WSL automatically (theme, fonts, language, chat view, permission presets, default model, etc.)",
   syncCliBridgeLabel: "Auto-install CLI Connections (@dsh-workbench/cli-bridge) into WSL Hosts so each distro uses its own CLIs",
+  idleSleepLabel: "Idle WSL Host auto-sleep",
+  idleSleepOff: "Off",
+  idleSleep15m: "15m",
+  idleSleep30m: "30m",
+  idleSleep60m: "60m",
   syncCredsLabel: "Copy Windows DeepSeek credentials to WSL on first deploy (when missing)",
   hiddenDistrosLabel: "Hidden system distributions (comma-separated)",
   saveHidden: "Save",
@@ -1509,8 +3053,7 @@ var EN = {
   wslEmptyDir: "No subdirectories in this folder.",
   wslAddBtn: "Add WSL Workspace",
   wslAdding: "Adding\u2026",
-  wslOpenHostAfter: "Also open in WSL Linux Host",
-  wslUncPreview: "Windows path: {path}",
+  wslNativeRunHint: "Runs natively in {distro}:{path}",
   wslChecking: "Checking the WSL environment\u2026",
   wslNotReadyTitle: "Linux DSH Host is not deployed in {distro}",
   wslNotReadyDesc: "Add WSL workspaces only after the Linux DSH Host is installed in this distribution. Deployment installs a portable Linux Node.js and the DSH Host automatically, without sudo.",
@@ -1526,13 +3069,24 @@ var EN = {
   wbNoDistros: "No WSL distributions were found. Ensure WSL is installed on Windows.",
   wbSetupTitle: "Linux DSH Host is not running for {distro}",
   wbSetupDesc: "A native Linux DeepSeek Harness Host runs inside WSL \u2014 with Linux bash, the Landlock sandbox, a Linux PTY terminal, fast Git diff, and the AI CLIs installed specifically inside {distro}.",
+  wbConnectingTitle: "Connecting to {distro} Linux DSH Host",
+  wbDeployingTitle: "Deploying Linux DSH Host in {distro}",
   wbDeployAndStart: "Deploy & Start Linux Host",
   wbStartingHint: "Starting Linux DSH Host inside {distro}\u2026",
   wbDeployingHint: "Deploying Linux Node / @deepseek-ai/dsh / plugins inside {distro}\u2026",
   wbReloadFrame: "Reload View",
+  wbConnectingHint: "Connecting to native Linux DSH Host ({distro})\u2026",
+  // Unified sidebar
+  sbHeading: "WSL Workspaces",
+  sbConnecting: "Connecting\u2026",
+  sbNewSession: "New session in WSL",
+  sbUntitledSession: "New session",
+  heroDefaultWorkspace: "Default Workspace",
+  heroAddWorkspace: "Add workspace\u2026",
   // Context menu
   ctxOpenEmbedded: "Open in WSL Linux Host",
   ctxOpenTab: "Open WSL Host in New Tab",
+  ctxDeleteWorkspace: "Delete workspace",
   loadFailed: "Could not reach the WSL bridge host.",
   retry: "Retry",
   readingHost: "Reading WSL state\u2026",
@@ -1542,7 +3096,7 @@ var EN = {
 // plugins/wsl-bridge/src/client/i18n/zh.js
 var ZH = {
   sectionTitle: "WSL \u8FDE\u63A5",
-  sectionDesc: "\u5728 WSL \u5185\u8FD0\u884C\u539F\u751F Linux DSH Host\uFF0C\u652F\u6301\u65B0\u52A0\u5DE5\u4F5C\u533A\u76F4\u9009 WSL \u76EE\u5F55\uFF0C\u5E76\u7528\u4E0D\u540C\u56FE\u6807\u989C\u8272\u533A\u5206 WSL \u4E0E Windows \u5DE5\u4F5C\u533A\u3002",
+  sectionDesc: "\u5728 WSL \u5185\u8FD0\u884C\u539F\u751F Linux DSH Host\uFF0C\u5728 Windows \u7EDF\u4E00\u4FA7\u8FB9\u680F\u4E2D\u76F4\u63A5\u6253\u5F00\u5E76\u65E0\u58F3\u5D4C\u5165\u8FD0\u884C\uFF0C\u96F6\u8DE8\u7CFB\u7EDF 9P \u6587\u4EF6 IO \u4E0E\u9010\u6761 wsl.exe \u8F6C\u53D1\u3002",
   refresh: "\u5237\u65B0\u68C0\u6D4B",
   refreshing: "\u68C0\u6D4B\u4E2D\u2026",
   distrosHeading: "WSL \u53D1\u884C\u7248\u4E0E Linux DSH Host",
@@ -1589,7 +3143,13 @@ var ZH = {
   tabRemember: "\u8BB0\u4F4F\u4E0A\u6B21\u9009\u62E9",
   tabWsl: "WSL Linux \u76EE\u5F55",
   tabWindows: "Windows \u672C\u5730\u76EE\u5F55",
+  syncDshSettingsLabel: "\u81EA\u52A8\u5C06 Windows \u7684 DSH \u8BBE\u7F6E\u540C\u6B65\u5230 WSL\uFF08\u4E3B\u9898\u3001\u5B57\u4F53\u3001\u8BED\u8A00\u3001\u5BF9\u8BDD\u663E\u793A\u3001\u6743\u9650\u9884\u8BBE\u3001\u9ED8\u8BA4\u6A21\u578B\u7B49\uFF09",
   syncCliBridgeLabel: "\u90E8\u7F72 WSL Host \u65F6\u81EA\u52A8\u5B89\u88C5\u300CCLI \u8FDE\u63A5\uFF08@dsh-workbench/cli-bridge\uFF09\u300D\uFF0C\u72EC\u7ACB\u8C03\u7528\u8BE5\u53D1\u884C\u7248\u5185\u7684 CLI",
+  idleSleepLabel: "WSL Host \u7A7A\u95F2\u81EA\u52A8\u4F11\u7720",
+  idleSleepOff: "\u4E0D\u81EA\u52A8\u4F11\u7720",
+  idleSleep15m: "15 \u5206\u949F",
+  idleSleep30m: "30 \u5206\u949F",
+  idleSleep60m: "60 \u5206\u949F",
   syncCredsLabel: "\u9996\u6B21\u90E8\u7F72\u65F6\u82E5 WSL \u65E0\u51ED\u636E\uFF0C\u81EA\u52A8\u590D\u5236 Windows \u7684 DeepSeek \u51ED\u636E",
   hiddenDistrosLabel: "\u9ED8\u8BA4\u9690\u85CF\u7684\u7CFB\u7EDF\u53D1\u884C\u7248\uFF08\u82F1\u6587\u9017\u53F7\u5206\u9694\uFF09",
   saveHidden: "\u4FDD\u5B58",
@@ -1616,8 +3176,7 @@ var ZH = {
   wslEmptyDir: "\u5F53\u524D\u76EE\u5F55\u4E0B\u6CA1\u6709\u5B50\u6587\u4EF6\u5939\u3002",
   wslAddBtn: "\u6DFB\u52A0 WSL \u5DE5\u4F5C\u533A",
   wslAdding: "\u6B63\u5728\u6DFB\u52A0\u2026",
-  wslOpenHostAfter: "\u6DFB\u52A0\u540E\u5728 WSL Linux Host \u4E2D\u6253\u5F00",
-  wslUncPreview: "Windows \u6620\u5C04\u8DEF\u5F84\uFF1A{path}",
+  wslNativeRunHint: "\u539F\u751F\u8FD0\u884C\u4E8E {distro}:{path}",
   wslChecking: "\u6B63\u5728\u68C0\u6D4B WSL \u73AF\u5883\u2026",
   wslNotReadyTitle: "{distro} \u5C1A\u672A\u90E8\u7F72 Linux Host",
   wslNotReadyDesc: "\u6DFB\u52A0 WSL \u5DE5\u4F5C\u533A\u524D\uFF0C\u9700\u8981\u5148\u5728\u8FD9\u4E2A\u53D1\u884C\u7248\u5185\u5B89\u88C5 Linux DSH Host\u3002\u5B89\u88C5\u4F1A\u81EA\u52A8\u51C6\u5907\u4FBF\u643A\u7248 Linux Node.js \u4E0E DSH Host\uFF0C\u65E0\u9700 sudo\u3002",
@@ -1633,13 +3192,24 @@ var ZH = {
   wbNoDistros: "\u672A\u68C0\u6D4B\u5230\u4EFB\u4F55 WSL \u53D1\u884C\u7248\uFF0C\u8BF7\u786E\u8BA4 Windows \u5DF2\u542F\u7528 WSL\u3002",
   wbSetupTitle: "{distro} \u7684 Linux DSH Host \u5C1A\u672A\u8FD0\u884C",
   wbSetupDesc: "\u5728 {distro} \u5185\u8FD0\u884C\u5B8C\u6574\u7684\u539F\u751F Linux DeepSeek Harness Host\uFF1A\u539F\u751F Linux bash\u3001Landlock \u6C99\u7BB1\u3001Linux PTY \u7EC8\u7AEF\u3001\u9AD8\u6027\u80FD Git Diff\uFF0C\u5E76\u4F7F\u7528\u8BE5\u53D1\u884C\u7248\u5185\u72EC\u7ACB\u5B89\u88C5\u7684 AI CLI\u3002",
+  wbConnectingTitle: "\u6B63\u5728\u8FDE\u63A5 {distro} \u7684 Linux DSH Host",
+  wbDeployingTitle: "\u6B63\u5728\u90E8\u7F72 {distro} \u7684 Linux DSH Host",
   wbDeployAndStart: "\u90E8\u7F72\u5E76\u542F\u52A8 Linux Host",
   wbStartingHint: "\u6B63\u5728 {distro} \u5185\u542F\u52A8 Linux DSH Host\u2026",
   wbDeployingHint: "\u6B63\u5728 {distro} \u5185\u81EA\u52A8\u90E8\u7F72 Node / @deepseek-ai/dsh / \u63D2\u4EF6\u2026",
   wbReloadFrame: "\u5237\u65B0\u89C6\u56FE",
+  wbConnectingHint: "\u6B63\u5728\u8FDE\u63A5 {distro} \u7684\u539F\u751F Linux DSH Host\u2026",
+  // Unified sidebar
+  sbHeading: "WSL \u5DE5\u4F5C\u533A",
+  sbConnecting: "\u8FDE\u63A5\u4E2D\u2026",
+  sbNewSession: "\u5728 WSL \u4E2D\u65B0\u5EFA\u4F1A\u8BDD",
+  sbUntitledSession: "\u65B0\u4F1A\u8BDD",
+  heroDefaultWorkspace: "\u9ED8\u8BA4\u5DE5\u4F5C\u533A",
+  heroAddWorkspace: "\u6DFB\u52A0\u5DE5\u4F5C\u533A...",
   // Context menu
   ctxOpenEmbedded: "\u5728 WSL Linux Host \u4E2D\u6253\u5F00",
   ctxOpenTab: "\u5728\u65B0\u6807\u7B7E\u9875\u6253\u5F00 WSL Host",
+  ctxDeleteWorkspace: "\u5220\u9664\u5DE5\u4F5C\u533A",
   loadFailed: "\u65E0\u6CD5\u8BFB\u53D6 WSL \u8FDE\u63A5\u72B6\u6001\u3002",
   retry: "\u91CD\u8BD5",
   readingHost: "\u6B63\u5728\u8BFB\u53D6 WSL \u72B6\u6001\u2026",
@@ -1655,31 +3225,235 @@ var index_default = {
   apply(context) {
     const isGuest = bootInfo.mode === "guest";
     const isController = bootInfo.mode === "controller" || !isGuest && /win/i.test(navigator?.platform ?? "");
-    void refreshState();
     context.effect(() => installWorkspaceIconStyler(context), "dsh-workbench-wsl-bridge: icon styler");
-    const openWorkbenchFor = (distro, { autoStart = false, linuxPath = null } = {}) => {
-      setSharedState({ selectedDistro: distro });
+    if (isGuest) {
+      context.effect(() => installGuestEmbedBridge(context), "dsh-workbench-wsl-bridge: guest embed bridge");
+    }
+    const startInFlightByDistro = /* @__PURE__ */ new Map();
+    const pendingNavByDistro = /* @__PURE__ */ new Map();
+    const autoConnectedDistros = /* @__PURE__ */ new Set();
+    const bootPollTimers = /* @__PURE__ */ new Map();
+    let pluginDisposed = false;
+    context.effect(() => () => {
+      pluginDisposed = true;
+      for (const id of bootPollTimers.values()) clearInterval(id);
+      bootPollTimers.clear();
+    }, "dsh-workbench-wsl-bridge: boot poll cleanup");
+    const dispatchNav = (distro, nav) => {
+      ensureDistroMounted(distro);
+      if (!nav) return;
+      const { workspaceId, path, sessionId, commandType } = nav;
+      if (commandType === "select-session" && sessionId) {
+        sendFrameCommand(distro, { type: "select-session", sessionId, workspaceId, path });
+      } else if (commandType === "new-session" && (workspaceId || path)) {
+        sendFrameCommand(distro, { type: "new-session", workspaceId, path });
+      } else if (workspaceId || path) {
+        sendFrameCommand(distro, { type: "select-workspace", workspaceId, path });
+      }
+    };
+    const startDistroHost = (distro, { nav = null, warmFrame = true } = {}) => {
+      if (!distro) return;
+      if (nav !== null) pendingNavByDistro.set(distro, nav);
+      const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro);
+      const phase = distroInfo?.host?.status === "deploying" || distroInfo?.probe && !distroInfo.probe.dshReady ? "deploying" : "starting";
+      setDistroConnecting(distro, phase);
+      if (startInFlightByDistro.has(distro)) return;
+      const job = (async () => {
+        try {
+          const res = await api("POST", { action: "start-host", distro });
+          const latestNav = pendingNavByDistro.get(distro) ?? null;
+          pendingNavByDistro.delete(distro);
+          if (res.ok) {
+            const nextState = res.state ?? getSharedState().data;
+            const nextInfo = (nextState?.distros ?? []).find((d) => d.name === distro);
+            const isNowRunning = nextInfo?.host?.status === "running" && Boolean(nextInfo?.host?.url);
+            const shouldMount = isNowRunning && (warmFrame || latestNav !== null);
+            setSharedState((prev) => {
+              const nextConnecting = { ...prev.connectingByDistro };
+              delete nextConnecting[distro];
+              const nextErrors = { ...prev.connectErrorByDistro };
+              delete nextErrors[distro];
+              const nextWarming = { ...prev.warmingFrameByDistro };
+              const nextMounted = shouldMount && !prev.mountedDistros.includes(distro) ? [...prev.mountedDistros, distro] : prev.mountedDistros;
+              if (shouldMount) {
+                const key = expectedFrameKey(prev, nextInfo, distro);
+                if (key !== null && prev.readyFrameKeyByDistro?.[distro] !== key) {
+                  nextWarming[distro] = true;
+                }
+              } else {
+                delete nextWarming[distro];
+              }
+              return {
+                ...res.state ? { data: res.state } : {},
+                connectingByDistro: nextConnecting,
+                connectErrorByDistro: nextErrors,
+                warmingFrameByDistro: nextWarming,
+                mountedDistros: nextMounted
+              };
+            });
+            if (latestNav !== null) {
+              if (typeof latestNav.path === "string" && latestNav.path !== "" && latestNav.workspaceId === null) {
+                const synced = await api("POST", { action: "sync-workspace", distro, linuxPath: latestNav.path }).catch(() => null);
+                if (synced?.state) setSharedState({ data: synced.state });
+              }
+              dispatchNav(distro, latestNav);
+            }
+          } else {
+            setSharedState((prev) => {
+              const nextConnecting = { ...prev.connectingByDistro };
+              delete nextConnecting[distro];
+              const nextWarming = { ...prev.warmingFrameByDistro };
+              delete nextWarming[distro];
+              const nextErrors = { ...prev.connectErrorByDistro };
+              if (res.error) nextErrors[distro] = String(res.error);
+              return {
+                ...res.state ? { data: res.state } : {},
+                connectingByDistro: nextConnecting,
+                warmingFrameByDistro: nextWarming,
+                connectErrorByDistro: nextErrors
+              };
+            });
+          }
+        } catch (error) {
+          pendingNavByDistro.delete(distro);
+          const message = error instanceof Error ? error.message : String(error);
+          setSharedState((prev) => {
+            const nextConnecting = { ...prev.connectingByDistro };
+            delete nextConnecting[distro];
+            const nextWarming = { ...prev.warmingFrameByDistro };
+            delete nextWarming[distro];
+            return {
+              connectingByDistro: nextConnecting,
+              warmingFrameByDistro: nextWarming,
+              connectErrorByDistro: { ...prev.connectErrorByDistro, [distro]: message }
+            };
+          });
+          await refreshState();
+        } finally {
+          startInFlightByDistro.delete(distro);
+        }
+      })();
+      startInFlightByDistro.set(distro, job);
+    };
+    const watchDeployingDistro = (distro) => {
+      if (bootPollTimers.has(distro) || pluginDisposed) return;
+      const id = setInterval(() => {
+        if (pluginDisposed) {
+          clearInterval(id);
+          bootPollTimers.delete(distro);
+          return;
+        }
+        void refreshState().then((fresh) => {
+          if (pluginDisposed) return;
+          const info = (fresh?.distros ?? []).find((d) => d.name === distro);
+          const status = info?.host?.status ?? "stopped";
+          if (status === "deploying" || status === "starting") return;
+          clearInterval(id);
+          bootPollTimers.delete(distro);
+          if (status === "running" && info?.host?.url) {
+            setSharedState((prev) => {
+              const nextConnecting = { ...prev.connectingByDistro };
+              delete nextConnecting[distro];
+              const nextWarming = { ...prev.warmingFrameByDistro };
+              const key = expectedFrameKey(prev, info, distro);
+              if (key !== null && prev.readyFrameKeyByDistro?.[distro] !== key) {
+                nextWarming[distro] = true;
+              }
+              return {
+                connectingByDistro: nextConnecting,
+                warmingFrameByDistro: nextWarming,
+                mountedDistros: prev.mountedDistros.includes(distro) ? prev.mountedDistros : [...prev.mountedDistros, distro]
+              };
+            });
+          } else {
+            setDistroConnecting(distro, null);
+          }
+        });
+      }, 1200);
+      bootPollTimers.set(distro, id);
+    };
+    void refreshState({
+      onBeforeCommit: isController ? (data, prev) => {
+        const targets = distrosWithWorkspaces(data).filter((distro) => !autoConnectedDistros.has(distro));
+        if (targets.length === 0) return {};
+        const nextConnecting = { ...prev.connectingByDistro };
+        const nextWarming = { ...prev.warmingFrameByDistro };
+        const nextMounted = [...prev.mountedDistros];
+        for (const distro of targets) {
+          const info = (data?.distros ?? []).find((d) => d.name === distro);
+          const rawStatus = info?.host?.status ?? "stopped";
+          if (rawStatus === "running" && info?.host?.url) {
+            if (!nextMounted.includes(distro)) nextMounted.push(distro);
+            const key = expectedFrameKey(prev, info, distro);
+            if (key !== null && prev.readyFrameKeyByDistro?.[distro] !== key) {
+              nextWarming[distro] = true;
+            }
+          } else if (rawStatus === "stopped" || rawStatus === "starting" || rawStatus === "deploying") {
+            nextConnecting[distro] = rawStatus === "deploying" || info?.probe && !info.probe.dshReady ? "deploying" : "starting";
+          }
+        }
+        return {
+          connectingByDistro: nextConnecting,
+          warmingFrameByDistro: nextWarming,
+          mountedDistros: nextMounted
+        };
+      } : null
+    }).then((data) => {
+      if (!isController || pluginDisposed || !data) return;
+      const targets = distrosWithWorkspaces(data).filter((distro) => !autoConnectedDistros.has(distro));
+      for (const distro of targets) {
+        autoConnectedDistros.add(distro);
+        const info = (data.distros ?? []).find((d) => d.name === distro);
+        const rawStatus = info?.host?.status ?? "stopped";
+        if (rawStatus === "stopped" || rawStatus === "starting") {
+          startDistroHost(distro, { nav: null, warmFrame: true });
+        } else if (rawStatus === "deploying") {
+          watchDeployingDistro(distro);
+        }
+      }
+    });
+    const activateDistroTarget = (distro, {
+      workspaceId = null,
+      path = null,
+      sessionId = null,
+      commandType = "select-workspace",
+      autoStart = true
+    } = {}) => {
+      if (!distro) return;
+      const target = { distro, workspaceId, path, sessionId };
+      const nav = { workspaceId, path, sessionId, commandType };
+      setSharedState({
+        selectedDistro: distro,
+        activeTarget: target
+      });
+      try {
+        context.layout?.closeRightbar?.();
+      } catch {
+      }
       try {
         context.layout?.selectPanel?.(PANEL_ID);
       } catch {
       }
-      if (autoStart) {
-        void (async () => {
-          try {
-            const res = await api("POST", { action: "start-host", distro });
-            if (res.state) setSharedState({ data: res.state });
-            if (typeof linuxPath === "string" && linuxPath !== "") {
-              await api("POST", { action: "sync-workspace", distro, linuxPath }).catch(() => {
-              });
-            }
-          } catch {
-            await refreshState();
-          }
-        })();
-      } else if (typeof linuxPath === "string" && linuxPath !== "") {
-        void api("POST", { action: "sync-workspace", distro, linuxPath }).catch(() => {
-        });
+      const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro);
+      const isRunning = distroInfo?.host?.status === "running" && Boolean(distroInfo?.host?.url);
+      if (isRunning) {
+        dispatchNav(distro, nav);
+        return;
       }
+      if (!autoStart) return;
+      startDistroHost(distro, { nav, warmFrame: true });
+    };
+    const openWslWorkspace = (distro, { workspaceId = null, path = null, autoStart = true } = {}) => {
+      activateDistroTarget(distro, { workspaceId, path, sessionId: null, commandType: "select-workspace", autoStart });
+    };
+    const openWslSession = (distro, { workspaceId = null, path = null, sessionId = null } = {}) => {
+      activateDistroTarget(distro, { workspaceId, path, sessionId, commandType: "select-session", autoStart: true });
+    };
+    const newWslSession = (distro, { workspaceId = null, path = null } = {}) => {
+      activateDistroTarget(distro, { workspaceId, path, sessionId: null, commandType: "new-session", autoStart: true });
+    };
+    const openWorkbenchFor = (distro, { autoStart = false, linuxPath = null } = {}) => {
+      activateDistroTarget(distro, { workspaceId: null, path: linuxPath, sessionId: null, commandType: "select-workspace", autoStart });
     };
     const SettingsPage = withTranslate(context, WslSettingsPage, { openWorkbenchFor });
     context.slots.inject("settings.section", () => context.slots.register({
@@ -1697,23 +3471,130 @@ var index_default = {
     if (!isController) return;
     const desktopPicker = globalThis.__DSH_DIRECTORY_PICKER__;
     const nativePick = desktopPicker !== void 0 && typeof desktopPicker.pick === "function" ? () => desktopPicker.pick() : () => context.uiWorkspace.pickDirectory();
-    const DirectoryFlow = withTranslate(context, WslDirectoryFlow, { nativePick, openWorkbenchFor });
-    context.slots.inject(
-      "conversation.hero.workspace.directoryFlow",
-      () => context.slots.inject(
-        "sidebar.workspaces.directoryFlow",
-        () => context.slots.inject("workspace.picker.directoryFlow", function* () {
-          yield context.slots.register({ name: "conversation.hero.workspace.directoryFlow", priority: -100 }, DirectoryFlow);
-          yield context.slots.register({ name: "sidebar.workspaces.directoryFlow", priority: -100 }, DirectoryFlow);
-          yield context.slots.register({ name: "workspace.picker.directoryFlow", priority: -100 }, DirectoryFlow);
-        })
-      )
-    );
+    const HeroWorkspacePicker = withTranslate(context, WslHeroWorkspacePicker, {
+      context,
+      nativePick,
+      openWslWorkspace,
+      newWslSession
+    });
+    context.slots.inject("conversation.hero.workspace", () => context.slots.register({
+      name: "conversation.hero.workspace",
+      priority: -100
+    }, HeroWorkspacePicker));
+    const DirectoryFlow = withTranslate(context, WslDirectoryFlow, { nativePick, openWslWorkspace });
+    context.slots.inject("sidebar.workspaces.directoryFlow", () => context.slots.register({
+      name: "sidebar.workspaces.directoryFlow",
+      priority: -100
+    }, DirectoryFlow));
+    context.slots.inject("workspace.picker.directoryFlow", () => context.slots.register({
+      name: "workspace.picker.directoryFlow",
+      priority: -100
+    }, DirectoryFlow));
     const Workbench = withTranslate(context, WslWorkbenchPanel, {});
     context.slots.inject("main", () => context.slots.register({
       name: "main",
       key: PANEL_ID
     }, Workbench));
+    const removeWslWorkspace = async ({ distro, workspaceId = null, path = null }) => {
+      if (!distro) return;
+      const res = await api("POST", {
+        action: "remove-wsl-workspace",
+        distro,
+        workspaceId,
+        path
+      });
+      if (res.state) {
+        setSharedState((prev) => {
+          const nextLive = { ...prev.guestLiveByDistro };
+          if (nextLive[distro]?.workspaces) {
+            nextLive[distro] = {
+              ...nextLive[distro],
+              workspaces: nextLive[distro].workspaces.filter(
+                (w) => (workspaceId ? w.workspaceId !== workspaceId : true) && w.path !== path
+              )
+            };
+          }
+          const isRemovedActive = prev.activeTarget?.distro === distro && (workspaceId !== null && prev.activeTarget?.workspaceId === workspaceId || path !== null && prev.activeTarget?.path === path);
+          return {
+            data: res.state,
+            guestLiveByDistro: nextLive,
+            ...isRemovedActive ? { activeTarget: null } : {}
+          };
+        });
+      }
+    };
+    const openWslHostTab = async (distro, linuxPath = null) => {
+      if (!distro) return;
+      const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro);
+      const alreadyRunning = distroInfo?.host?.status === "running" && Boolean(distroInfo?.host?.url);
+      if (!alreadyRunning) {
+        setDistroConnecting(distro, distroInfo?.probe && !distroInfo.probe.dshReady ? "deploying" : "starting");
+      }
+      try {
+        const res = await api("POST", { action: "start-host", distro });
+        if (res.state) setSharedState({ data: res.state });
+        const targetUrl = res.host?.authUrl || res.host?.url;
+        if (targetUrl) {
+          if (typeof linuxPath === "string" && linuxPath !== "") {
+            await api("POST", { action: "sync-workspace", distro, linuxPath }).catch(() => {
+            });
+          }
+          window.open(targetUrl, "_blank", "noopener");
+        }
+      } catch {
+        openWorkbenchFor(distro, { autoStart: false, linuxPath });
+      } finally {
+        if (!alreadyRunning) setDistroConnecting(distro, null);
+      }
+    };
+    const OverlayLayer = withTranslate(context, ({ t }) => h(React.Fragment, null, [
+      h(WslFramePool, { key: "pool", context }),
+      h(WslSidebarPortal, {
+        key: "sidebar",
+        openWslWorkspace,
+        openWslSession,
+        newWslSession,
+        onWorkspaceContextMenu: (item, point) => {
+          context.contextMenus?.open?.({
+            kind: "wsl-workspace",
+            value: {
+              distro: item.distro,
+              workspaceId: item.workspaceId,
+              path: item.path,
+              title: item.title
+            }
+          }, point);
+        },
+        t
+      })
+    ]));
+    context.slots.inject("shell.overlay", () => context.slots.register({
+      name: "shell.overlay",
+      id: `${PANEL_ID}-overlay`
+    }, OverlayLayer));
+    context.effect(() => context.contextMenus.register({
+      id: "dsh-workbench-wsl.wsl-workspace",
+      target: "wsl-workspace",
+      order: 100,
+      resolve: (target) => {
+        const t = makeTranslate(context);
+        return [
+          {
+            id: "open-wsl-tab",
+            label: t("ctxOpenTab"),
+            run: () => openWslHostTab(target.distro, target.path)
+          },
+          {
+            id: "delete-wsl-workspace",
+            label: t("ctxDeleteWorkspace"),
+            icon: { key: "workspace.delete" },
+            danger: true,
+            separatorBefore: true,
+            run: () => removeWslWorkspace(target)
+          }
+        ];
+      }
+    }), "dsh-workbench-wsl-bridge: wsl-workspace context menu");
     context.effect(() => context.contextMenus.register({
       id: "dsh-workbench-wsl.open-host",
       target: "workspace",
@@ -1737,21 +3618,7 @@ var index_default = {
           {
             id: "open-wsl-tab",
             label: t("ctxOpenTab"),
-            run: () => {
-              void (async () => {
-                try {
-                  const res = await api("POST", { action: "start-host", distro });
-                  if (res.state) setSharedState({ data: res.state });
-                  if (res.host?.url) {
-                    await api("POST", { action: "sync-workspace", distro, linuxPath }).catch(() => {
-                    });
-                    window.open(res.host.url, "_blank", "noopener");
-                  }
-                } catch {
-                  openWorkbenchFor(distro, { autoStart: false, linuxPath });
-                }
-              })();
-            }
+            run: () => openWslHostTab(distro, linuxPath)
           }
         ];
       }

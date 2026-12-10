@@ -1,5 +1,14 @@
 import { React } from '../../../../shared/client/react.js'
 import { createNonceTransport } from '../../../../shared/client/transport.js'
+export {
+  buildEmbedUrl,
+  EMBED_STYLE_TAG_ID,
+  isLoopbackOrigin,
+  isTrustedEmbedOrigin,
+  MSG_SOURCE_CONTROLLER,
+  MSG_SOURCE_GUEST,
+  workspaceKey,
+} from './protocol.js'
 
 export const ROUTE_PATH = '/plugin/dsh-workbench/wsl-bridge'
 export const PANEL_ID = 'dsh-workbench-wsl-bridge'
@@ -34,7 +43,17 @@ let sharedState = {
   error: null,
   data: null,
   selectedDistro: null,
-  frameTick: 0,
+  activeTarget: null, // { distro, workspaceId, path, sessionId }
+  guestLiveByDistro: {}, // distro -> { phase, activeWorkspaceId, activeSessionId, hasRunningSessions, workspaces }
+  connectingByDistro: {}, // distro -> 'starting' | 'deploying'
+  connectErrorByDistro: {}, // distro -> string
+  warmingFrameByDistro: {}, // distro -> true while pre-mounted keep-alive iframe finishes initial load
+  readyFrameKeyByDistro: {}, // distro -> `${distro}:${port}:${tick}` once iframe posts ready/state-sync or fallback fires
+  mountedDistros: [],
+  expandedWorkspaces: {}, // workspaceKey -> boolean
+  frameTickByDistro: {}, // distro -> number (manual reload only)
+  stageLogsOpen: false,
+  wslPanelActive: false,
 }
 
 export function getSharedState() {
@@ -48,7 +67,9 @@ function notifyStore() {
 }
 
 export function setSharedState(patch) {
-  sharedState = { ...sharedState, ...patch }
+  sharedState = typeof patch === 'function'
+    ? { ...sharedState, ...patch(sharedState) }
+    : { ...sharedState, ...patch }
   notifyStore()
 }
 
@@ -62,7 +83,149 @@ export function useSharedState() {
   return sharedState
 }
 
-export async function refreshState({ deep = false } = {}) {
+// ----------------------------------------------------- Frame command bus
+
+let frameCommandHandler = null
+
+export function registerFrameCommandHandler(fn) {
+  frameCommandHandler = fn
+  return () => {
+    if (frameCommandHandler === fn) frameCommandHandler = null
+  }
+}
+
+export function sendFrameCommand(distro, command) {
+  if (typeof frameCommandHandler === 'function') {
+    frameCommandHandler(distro, command)
+  }
+}
+
+export function ensureDistroMounted(distro) {
+  if (typeof distro !== 'string' || distro === '') return
+  if (sharedState.mountedDistros.includes(distro)) return
+  setSharedState((prev) => (
+    prev.mountedDistros.includes(distro)
+      ? {}
+      : { mountedDistros: [...prev.mountedDistros, distro] }
+  ))
+}
+
+export function bumpFrameTick(distro) {
+  if (typeof distro !== 'string' || distro === '') return
+  setSharedState((prev) => ({
+    frameTickByDistro: {
+      ...prev.frameTickByDistro,
+      [distro]: (prev.frameTickByDistro[distro] ?? 0) + 1,
+    },
+  }))
+}
+
+export function setDistroConnecting(distro, phase) {
+  if (typeof distro !== 'string' || distro === '') return
+  setSharedState((prev) => {
+    const nextConnecting = { ...prev.connectingByDistro }
+    const nextErrors = { ...prev.connectErrorByDistro }
+    if (phase === 'starting' || phase === 'deploying') {
+      nextConnecting[distro] = phase
+      delete nextErrors[distro]
+    } else {
+      delete nextConnecting[distro]
+    }
+    return {
+      connectingByDistro: nextConnecting,
+      connectErrorByDistro: nextErrors,
+    }
+  })
+}
+
+export function setDistroConnectError(distro, error) {
+  if (typeof distro !== 'string' || distro === '') return
+  setSharedState((prev) => {
+    const nextErrors = { ...prev.connectErrorByDistro }
+    if (error) nextErrors[distro] = String(error)
+    else delete nextErrors[distro]
+    return { connectErrorByDistro: nextErrors }
+  })
+}
+
+export function effectiveHostStatus(distroInfo, connectingPhase = null) {
+  const raw = distroInfo?.host?.status ?? 'stopped'
+  if (raw === 'running' || raw === 'deploying' || raw === 'starting') return raw
+  if (connectingPhase === 'deploying' || connectingPhase === 'starting') return connectingPhase
+  return raw
+}
+
+export function expectedFrameKey(store, distroInfo, distro) {
+  if (!distro || distroInfo?.host?.status !== 'running' || !Number.isInteger(distroInfo?.host?.port)) {
+    return null
+  }
+  const tick = store?.frameTickByDistro?.[distro] ?? 0
+  return `${distro}:${distroInfo.host.port}:${tick}`
+}
+
+export function isDistroConnecting(store, distroInfo, distro) {
+  if (!distro) return false
+  const status = effectiveHostStatus(distroInfo, store?.connectingByDistro?.[distro])
+  if (status === 'starting' || status === 'deploying') return true
+  if (status === 'running' && store?.warmingFrameByDistro?.[distro] === true) {
+    const key = expectedFrameKey(store, distroInfo, distro)
+    if (key !== null && store?.readyFrameKeyByDistro?.[distro] !== key) return true
+  }
+  return false
+}
+
+export function markDistroFrameReady(distro, frameKey) {
+  if (typeof distro !== 'string' || distro === '' || typeof frameKey !== 'string' || frameKey === '') return
+  setSharedState((prev) => {
+    const alreadyReady = prev.readyFrameKeyByDistro?.[distro] === frameKey
+    const wasWarming = prev.warmingFrameByDistro?.[distro] === true
+    if (alreadyReady && !wasWarming) return {}
+    const nextReady = { ...prev.readyFrameKeyByDistro, [distro]: frameKey }
+    const nextWarming = { ...prev.warmingFrameByDistro }
+    delete nextWarming[distro]
+    return {
+      readyFrameKeyByDistro: nextReady,
+      warmingFrameByDistro: nextWarming,
+    }
+  })
+}
+
+export function clearStoppedDistroFrameState(runningDistroSet) {
+  setSharedState((prev) => {
+    let changed = false
+    const nextReady = {}
+    for (const [distro, key] of Object.entries(prev.readyFrameKeyByDistro ?? {})) {
+      if (runningDistroSet.has(distro)) nextReady[distro] = key
+      else changed = true
+    }
+    const nextWarming = {}
+    for (const [distro, flag] of Object.entries(prev.warmingFrameByDistro ?? {})) {
+      if (runningDistroSet.has(distro)) nextWarming[distro] = flag
+      else changed = true
+    }
+    return changed
+      ? { readyFrameKeyByDistro: nextReady, warmingFrameByDistro: nextWarming }
+      : {}
+  })
+}
+
+export function distrosWithWorkspaces(data) {
+  const distros = Array.isArray(data?.distros) ? data.distros : []
+  const distroByName = new Map(distros.map((d) => [d.name, d]))
+  const hiddenSet = new Set((data?.settings?.hiddenDistros ?? []).map((n) => String(n).toLowerCase()))
+  const out = []
+  for (const [distro, list] of Object.entries(data?.wslWorkspaces ?? {})) {
+    if (!Array.isArray(list) || list.length === 0) continue
+    if (hiddenSet.has(distro.toLowerCase())) continue
+    const info = distroByName.get(distro)
+    if (info?.hidden) continue
+    if (distros.length > 0 && info === undefined) continue
+    out.push(distro)
+  }
+  return out
+}
+
+export async function refreshState({ deep = false, onBeforeCommit = null } = {}) {
   try {
     const body = deep ? await api('POST', { action: 'refresh', deep: true }) : await api('GET')
     const data = body.state ?? null
@@ -73,10 +236,21 @@ export async function refreshState({ deep = false } = {}) {
         ? data.settings.lastDistro
         : (visible.find((d) => d.isDefault)?.name ?? visible[0]?.name ?? null)
     }
-    setSharedState({ loaded: true, error: null, data, selectedDistro: selected })
+    const extra = typeof onBeforeCommit === 'function' ? (onBeforeCommit(data, sharedState) ?? {}) : {}
+    setSharedState({ ...extra, loaded: true, error: null, data, selectedDistro: selected })
     return data
   } catch (error) {
     setSharedState({ loaded: true, error: error instanceof Error ? error.message : String(error) })
     return null
   }
+}
+
+/** Merge live Guest postMessage workspaces with cached Host state workspaces for a distro. */
+export function workspacesForDistro(store, distro) {
+  const live = store.guestLiveByDistro?.[distro]
+  if (live !== undefined && Array.isArray(live.workspaces)) {
+    return live.workspaces
+  }
+  const cached = store.data?.wslWorkspaces?.[distro]
+  return Array.isArray(cached) ? cached : []
 }

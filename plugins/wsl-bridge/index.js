@@ -27,6 +27,9 @@ function detectCurrentWslDistro() {
   }
   return null;
 }
+function wslDistroSlug(distro) {
+  return String(distro ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "wsl";
+}
 function decodeWslBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) return "";
   let nulCount = 0;
@@ -137,14 +140,188 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join as join2 } from "node:path";
 
+// plugins/wsl-bridge/src/host/settings-sync.js
+var EXCLUDED_SETTINGS_NAMESPACES = /* @__PURE__ */ new Set([
+  "bash-local",
+  "pwsh-local",
+  "tool-bash",
+  "tool-pwsh",
+  "mcp-manager",
+  "web-server",
+  "remote-access",
+  "http",
+  "connection"
+]);
+var WSL_CLI_ROUTE_RE = /^dsh-workbench-wsl-([a-z0-9-]+)-([a-z0-9-]+)$/;
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function isExcludedSettingsNamespace(ns) {
+  if (typeof ns !== "string" || ns === "") return true;
+  if (EXCLUDED_SETTINGS_NAMESPACES.has(ns)) return true;
+  if (ns.startsWith("dsh-workbench-")) return true;
+  return false;
+}
+function mapProviderRouteForDistro(provider, distro) {
+  if (typeof provider !== "string" || provider === "") return provider;
+  const match = WSL_CLI_ROUTE_RE.exec(provider);
+  if (match === null) return provider;
+  const [, routeSlug, vendorId] = match;
+  const targetSlug = wslDistroSlug(distro);
+  if (targetSlug !== "" && routeSlug === targetSlug) {
+    return `dsh-workbench-${vendorId}`;
+  }
+  return null;
+}
+function rewriteModelProviderFields(value, distro) {
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteModelProviderFields(item, distro));
+  }
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "provider" && typeof child === "string") {
+      const mapped = mapProviderRouteForDistro(child, distro);
+      if (mapped === null) return null;
+      out[key] = mapped;
+    } else if (isPlainObject(child) || Array.isArray(child)) {
+      const next = rewriteModelProviderFields(child, distro);
+      if (next !== null) out[key] = next;
+    } else {
+      out[key] = child;
+    }
+  }
+  return out;
+}
+function normalizeSectionForDistro(ns, userSection, distro) {
+  if (!isPlainObject(userSection)) return null;
+  if (ns === "agent-default-model" || ns === "tool-subagent" || ns === "tool-subagent-fork") {
+    const rewritten = rewriteModelProviderFields(userSection, distro);
+    return isPlainObject(rewritten) ? rewritten : null;
+  }
+  return structuredClone(userSection);
+}
+function collectWindowsSettingsPayload(ctx, distro) {
+  let settingsSvc;
+  try {
+    settingsSvc = ctx?.get?.("settings");
+  } catch {
+    settingsSvc = void 0;
+  }
+  if (settingsSvc === void 0 || typeof settingsSvc.describe !== "function") {
+    return { available: false, sections: {} };
+  }
+  let descriptors;
+  try {
+    descriptors = settingsSvc.describe({ redactSecrets: false });
+  } catch {
+    return { available: false, sections: {} };
+  }
+  if (!Array.isArray(descriptors)) {
+    return { available: false, sections: {} };
+  }
+  const sections = {};
+  for (const desc of descriptors) {
+    const ns = desc?.ns;
+    if (isExcludedSettingsNamespace(ns)) continue;
+    const rawUser = isPlainObject(desc?.user) ? desc.user : {};
+    const normalized = normalizeSectionForDistro(ns, rawUser, distro);
+    if (normalized !== null) {
+      sections[ns] = normalized;
+    }
+  }
+  return { available: true, sections };
+}
+function projectSectionBySchema(schema, value) {
+  if (schema === null || typeof schema !== "object") return value;
+  if (schema.type === "object" && isPlainObject(value)) {
+    const dict = isPlainObject(schema.dict) ? schema.dict : {};
+    const out = {};
+    for (const [key, childSchema] of Object.entries(dict)) {
+      if (Object.hasOwn(value, key) && value[key] !== void 0) {
+        out[key] = projectSectionBySchema(childSchema, value[key]);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+async function applyGuestSettingsSync(ctx, sections) {
+  if (!isPlainObject(sections)) {
+    return { ok: false, error: "sections must be an object", applied: [], skipped: [], errors: [] };
+  }
+  let settingsSvc;
+  try {
+    settingsSvc = ctx?.get?.("settings");
+  } catch {
+    settingsSvc = void 0;
+  }
+  if (settingsSvc === void 0 || typeof settingsSvc.describe !== "function" || typeof settingsSvc.replace !== "function") {
+    return { ok: false, error: "settings service unavailable", applied: [], skipped: [], errors: [] };
+  }
+  const descriptors = settingsSvc.describe({ redactSecrets: false });
+  const guestByNs = /* @__PURE__ */ new Map();
+  if (Array.isArray(descriptors)) {
+    for (const desc of descriptors) {
+      if (typeof desc?.ns === "string") guestByNs.set(desc.ns, desc);
+    }
+  }
+  const applied = [];
+  const skipped = [];
+  const errors = [];
+  for (const [ns, incoming] of Object.entries(sections)) {
+    if (isExcludedSettingsNamespace(ns) || !isPlainObject(incoming)) {
+      skipped.push(ns);
+      continue;
+    }
+    const guestDesc = guestByNs.get(ns);
+    if (guestDesc === void 0) {
+      skipped.push(ns);
+      continue;
+    }
+    const projected = projectSectionBySchema(guestDesc.schema, incoming);
+    const currentUser = isPlainObject(guestDesc.user) ? guestDesc.user : {};
+    if (ns === "ui-settings-general" && projected.welcomeNoticeVersion === void 0 && typeof currentUser.welcomeNoticeVersion === "string" && currentUser.welcomeNoticeVersion !== "") {
+      projected.welcomeNoticeVersion = currentUser.welcomeNoticeVersion;
+    }
+    if (canonicalJson(projected) === canonicalJson(currentUser)) {
+      skipped.push(ns);
+      continue;
+    }
+    try {
+      await settingsSvc.replace(ns, projected);
+      applied.push(ns);
+    } catch (error) {
+      errors.push({ ns, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { ok: true, applied, skipped, errors };
+}
+
 // plugins/wsl-bridge/src/host/state.js
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 var ROUTE_PATH = "/plugin/dsh-workbench/wsl-bridge";
+var GUEST_PROXY_PREFIX = `${ROUTE_PATH}/guest`;
 var DSH_HOME = process.env.DSH_HOME ?? join(homedir(), ".dsh");
 var STATE_FILE = join(DSH_HOME, "dsh-workbench", "wsl-bridge.json");
+function buildGuestProxyPath(distro) {
+  return `${GUEST_PROXY_PREFIX}/${encodeURIComponent(String(distro ?? ""))}/`;
+}
 var PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 var PLUGINS_ROOT = resolve(PLUGIN_DIR, "..");
 var CLI_BRIDGE_DIR = join(PLUGINS_ROOT, "cli-bridge");
@@ -190,6 +367,82 @@ function resolveColor(state, distroName) {
   }
   return defaultColorForDistro(distroName);
 }
+function workspaceTitleFromPath(linuxPath) {
+  const normalized = String(linuxPath ?? "").replace(/\/+$/, "");
+  if (normalized === "" || normalized === "/") return "/";
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+function normalizeLinuxPath(rawPath) {
+  const raw = String(rawPath ?? "").trim().replace(/\\/g, "/");
+  if (raw === "" || raw === "/") return "/";
+  return raw.replace(/\/+$/, "") || "/";
+}
+function normalizeCachedSession(raw) {
+  if (raw === null || typeof raw !== "object") return null;
+  const sessionId = typeof raw.sessionId === "string" && raw.sessionId.trim() !== "" ? raw.sessionId.trim() : null;
+  if (sessionId === null) return null;
+  return {
+    sessionId,
+    title: typeof raw.title === "string" ? raw.title : "",
+    blank: raw.blank === true,
+    running: raw.running === true,
+    updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : null
+  };
+}
+function normalizeCachedWorkspace(raw) {
+  if (raw === null || typeof raw !== "object") return null;
+  const path = typeof raw.path === "string" && raw.path.trim() !== "" ? normalizeLinuxPath(raw.path) : null;
+  if (path === null) return null;
+  const workspaceId = typeof raw.workspaceId === "string" && raw.workspaceId.trim() !== "" ? raw.workspaceId.trim() : null;
+  const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title.trim() : workspaceTitleFromPath(path);
+  const sessions = Array.isArray(raw.sessions) ? raw.sessions.map(normalizeCachedSession).filter(Boolean).slice(0, 60) : [];
+  return {
+    workspaceId,
+    path,
+    title,
+    sessions,
+    updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now()
+  };
+}
+function normalizeWslWorkspacesMap(rawMap, legacyWorkspaces) {
+  const result = {};
+  const addEntry = (distro, entry) => {
+    const cleanDistro = typeof distro === "string" ? distro.trim() : "";
+    if (cleanDistro === "") return;
+    const normalized = normalizeCachedWorkspace(entry);
+    if (normalized === null) return;
+    const list = result[cleanDistro] ?? (result[cleanDistro] = []);
+    const existingIdx = list.findIndex(
+      (item) => normalized.workspaceId !== null && item.workspaceId === normalized.workspaceId || item.path === normalized.path
+    );
+    if (existingIdx >= 0) {
+      const prev = list[existingIdx];
+      list[existingIdx] = {
+        ...prev,
+        ...normalized,
+        workspaceId: normalized.workspaceId ?? prev.workspaceId,
+        sessions: normalized.sessions.length > 0 ? normalized.sessions : prev.sessions
+      };
+    } else {
+      list.push(normalized);
+    }
+  };
+  if (rawMap !== null && typeof rawMap === "object") {
+    for (const [distro, entries] of Object.entries(rawMap)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) addEntry(distro, entry);
+    }
+  }
+  if (legacyWorkspaces !== null && typeof legacyWorkspaces === "object") {
+    for (const item of Object.values(legacyWorkspaces)) {
+      if (item !== null && typeof item === "object" && typeof item.distro === "string" && typeof item.linuxPath === "string") {
+        addEntry(item.distro, { path: item.linuxPath, title: workspaceTitleFromPath(item.linuxPath) });
+      }
+    }
+  }
+  return result;
+}
 function defaultState(cfg) {
   return {
     iconColorMode: "per-distro",
@@ -205,18 +458,23 @@ function defaultState(cfg) {
     hiddenDistros: Array.isArray(cfg?.hiddenDistros) ? cfg.hiddenDistros : [...DEFAULT_HIDDEN_DISTROS],
     syncCliBridge: cfg?.syncCliBridge !== false,
     syncCredentials: cfg?.syncCredentials !== false,
-    autoOpenHostOnAdd: false,
+    syncDshSettings: cfg?.syncDshSettings !== false,
+    idleSleepMinutes: Number.isFinite(Number(cfg?.idleSleepMinutes)) && Number(cfg.idleSleepMinutes) >= 0 ? Math.round(Number(cfg.idleSleepMinutes)) : 0,
     dshVersion: typeof cfg?.dshVersion === "string" && cfg.dshVersion.trim() !== "" ? cfg.dshVersion.trim() : DEFAULT_DSH_VERSION,
     nodeVersion: typeof cfg?.nodeVersion === "string" && cfg.nodeVersion.trim() !== "" ? cfg.nodeVersion.trim() : DEFAULT_NODE_VERSION,
     portByDistro: {},
+    wslWorkspaces: {},
+    // distro -> [{ workspaceId, path, title, sessions, updatedAt }]
     workspaces: {}
-    // uncPathLower -> { distro, linuxPath, uncPath }
+    // legacy map kept empty for clean migration
   };
 }
 function readState(cfg) {
   const base = defaultState(cfg);
   const raw = readJson(STATE_FILE);
   if (raw === null || typeof raw !== "object") return base;
+  const idleRaw = Number(raw.idleSleepMinutes);
+  const wslWorkspaces = normalizeWslWorkspacesMap(raw.wslWorkspaces, raw.workspaces);
   return {
     ...base,
     iconColorMode: raw.iconColorMode === "unified" ? "unified" : "per-distro",
@@ -230,11 +488,13 @@ function readState(cfg) {
     hiddenDistros: Array.isArray(raw.hiddenDistros) ? raw.hiddenDistros.filter((d) => typeof d === "string" && d.trim() !== "") : base.hiddenDistros,
     syncCliBridge: typeof raw.syncCliBridge === "boolean" ? raw.syncCliBridge : base.syncCliBridge,
     syncCredentials: typeof raw.syncCredentials === "boolean" ? raw.syncCredentials : base.syncCredentials,
-    autoOpenHostOnAdd: typeof raw.autoOpenHostOnAdd === "boolean" ? raw.autoOpenHostOnAdd : base.autoOpenHostOnAdd,
+    syncDshSettings: typeof raw.syncDshSettings === "boolean" ? raw.syncDshSettings : base.syncDshSettings,
+    idleSleepMinutes: Number.isFinite(idleRaw) && idleRaw >= 0 && idleRaw <= 1440 ? Math.round(idleRaw) : base.idleSleepMinutes,
     dshVersion: typeof raw.dshVersion === "string" && raw.dshVersion.trim() !== "" ? raw.dshVersion.trim() : base.dshVersion,
     nodeVersion: typeof raw.nodeVersion === "string" && raw.nodeVersion.trim() !== "" ? raw.nodeVersion.trim() : base.nodeVersion,
     portByDistro: raw.portByDistro !== null && typeof raw.portByDistro === "object" ? { ...raw.portByDistro } : {},
-    workspaces: raw.workspaces !== null && typeof raw.workspaces === "object" ? { ...raw.workspaces } : {}
+    wslWorkspaces,
+    workspaces: {}
   };
 }
 function writeState(state) {
@@ -360,6 +620,14 @@ function findFreePort(preferred) {
     throw new Error("Could not allocate a free loopback port.");
   })();
 }
+function extractAuthenticatedUrl(text, port) {
+  if (typeof text !== "string" || text === "") return null;
+  const clean = cleanOutput(text);
+  const portPart = Number.isInteger(port) ? String(port) : "\\d+";
+  const re = new RegExp(`https?://(?:127\\.0\\.0\\.1|localhost):${portPart}/?\\?[^\\s"'<>]*\\btoken=[A-Za-z0-9_-]+`, "i");
+  const match = re.exec(clean);
+  return match ? match[0] : null;
+}
 function probeHttp(url, timeoutMs = 1500) {
   return new Promise((resolveWait) => {
     let settled = false;
@@ -377,6 +645,47 @@ function probeHttp(url, timeoutMs = 1500) {
       finish(false, 0);
     });
     req.on("error", () => finish(false, 0));
+  });
+}
+function exchangeLaunchCookie(authUrl, timeoutMs = 4e3) {
+  return new Promise((resolveWait) => {
+    if (typeof authUrl !== "string" || authUrl === "") {
+      resolveWait({ ok: false, status: 0, cookie: null });
+      return;
+    }
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolveWait(result);
+    };
+    let req;
+    try {
+      req = http.get(authUrl, { timeout: timeoutMs }, (res) => {
+        res.resume();
+        const rawSetCookie = res.headers["set-cookie"];
+        const entries = Array.isArray(rawSetCookie) ? rawSetCookie : typeof rawSetCookie === "string" ? [rawSetCookie] : [];
+        let cookie = null;
+        for (const item of entries) {
+          const end = item.indexOf(";");
+          const pair = (end < 0 ? item : item.slice(0, end)).trim();
+          if (pair !== "" && pair.includes("=")) {
+            cookie = pair;
+            if (pair.startsWith("dsh-auth-")) break;
+          }
+        }
+        const status = res.statusCode ?? 0;
+        finish({ ok: (status === 303 || status === 302) && cookie !== null, status, cookie });
+      });
+    } catch {
+      finish({ ok: false, status: 0, cookie: null });
+      return;
+    }
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ ok: false, status: 0, cookie: null });
+    });
+    req.on("error", () => finish({ ok: false, status: 0, cookie: null }));
   });
 }
 function postLoopbackJson(port, path, payload, headers = {}, timeoutMs = 1e4) {
@@ -418,11 +727,29 @@ function postLoopbackJson(port, path, payload, headers = {}, timeoutMs = 1e4) {
 }
 
 // plugins/wsl-bridge/src/host/host-manager.js
-function createHostManager({ cfg, state, isWindowsController, isGuest, guestDistro }) {
+function createHostManager({ ctx = null, cfg, state, isWindowsController, isGuest, guestDistro }) {
   let cachedDistros = [];
   const probeByDistro = /* @__PURE__ */ new Map();
   const hostsByDistro = /* @__PURE__ */ new Map();
   const setupInFlight = /* @__PURE__ */ new Map();
+  const startInFlight = /* @__PURE__ */ new Map();
+  const hostChangeListeners = /* @__PURE__ */ new Set();
+  function onHostChange(listener) {
+    if (typeof listener !== "function") return () => {
+    };
+    hostChangeListeners.add(listener);
+    return () => {
+      hostChangeListeners.delete(listener);
+    };
+  }
+  function notifyHostChange(distro, running) {
+    for (const listener of hostChangeListeners) {
+      try {
+        listener(distro, running);
+      } catch {
+      }
+    }
+  }
   function getOrCreateHostEntry(distro) {
     let entry = hostsByDistro.get(distro);
     if (entry === void 0) {
@@ -431,10 +758,14 @@ function createHostManager({ cfg, state, isWindowsController, isGuest, guestDist
         // 'stopped' | 'deploying' | 'starting' | 'running' | 'error'
         port: null,
         url: null,
+        authUrl: null,
+        authCookie: null,
         pid: null,
         token: null,
         child: null,
         startedAt: null,
+        lastActivityAt: null,
+        hasRunningSessions: false,
         lastError: null,
         logs: []
       };
@@ -444,7 +775,7 @@ function createHostManager({ cfg, state, isWindowsController, isGuest, guestDist
   }
   function appendLog(distro, line) {
     const entry = getOrCreateHostEntry(distro);
-    const clean = cleanOutput(line).replace(/\n+$/, "");
+    const clean = cleanOutput(line).replace(/(\btoken=)[A-Za-z0-9_-]+/gi, "$1***").replace(/\n+$/, "");
     if (clean === "") return;
     const stamp = (/* @__PURE__ */ new Date()).toISOString().slice(11, 19);
     for (const part of clean.split("\n")) {
@@ -453,6 +784,118 @@ function createHostManager({ cfg, state, isWindowsController, isGuest, guestDist
     if (entry.logs.length > MAX_LOG_LINES) {
       entry.logs.splice(0, entry.logs.length - MAX_LOG_LINES);
     }
+  }
+  function isHostRunning(distro) {
+    const host = hostsByDistro.get(distro);
+    return host !== void 0 && host.status === "running" && Number.isInteger(host.port) && host.token !== null;
+  }
+  function touchActivity(distro, hasRunningSessions) {
+    const host = hostsByDistro.get(distro);
+    if (host === void 0) return;
+    host.lastActivityAt = Date.now();
+    if (typeof hasRunningSessions === "boolean") {
+      host.hasRunningSessions = hasRunningSessions;
+    }
+  }
+  async function callGuest(distro, payload, timeoutMs = 1e4, { allowStarting = false } = {}) {
+    const host = hostsByDistro.get(distro);
+    const statusOk = host !== void 0 && (host.status === "running" || allowStarting && host.status === "starting");
+    if (!statusOk || !Number.isInteger(host.port) || host.token === null) {
+      return { ok: false, skipped: true, status: 0, body: null };
+    }
+    touchActivity(distro);
+    return postLoopbackJson(
+      host.port,
+      ROUTE_PATH,
+      payload,
+      { "x-dsh-workbench-wsl-token": host.token },
+      timeoutMs
+    );
+  }
+  async function syncDshSettingsToGuest(distro, { allowStarting = false } = {}) {
+    if (!isWindowsController || state.syncDshSettings === false) {
+      return { ok: true, skipped: true, applied: [] };
+    }
+    const payload = collectWindowsSettingsPayload(ctx, distro);
+    if (!payload.available) {
+      return { ok: true, skipped: true, applied: [] };
+    }
+    const res = await callGuest(
+      distro,
+      { action: "guest-sync-settings", sections: payload.sections },
+      1e4,
+      { allowStarting }
+    );
+    if (!res.ok || res.body?.ok !== true) {
+      return { ok: false, skipped: res.skipped === true, applied: [], error: res.body?.error ?? null };
+    }
+    const applied = Array.isArray(res.body.applied) ? res.body.applied : [];
+    if (applied.length > 0) {
+      appendLog(distro, `Synced DSH settings from Windows (${applied.join(", ")})`);
+    }
+    return {
+      ok: true,
+      applied,
+      skipped: Array.isArray(res.body.skipped) ? res.body.skipped : [],
+      errors: Array.isArray(res.body.errors) ? res.body.errors : []
+    };
+  }
+  async function syncDshSettingsToAllRunning() {
+    if (!isWindowsController || state.syncDshSettings === false) return { ok: true, results: {} };
+    const results = {};
+    const targets = [...hostsByDistro.entries()].filter(([, host]) => host.status === "running").map(([distro]) => distro);
+    await Promise.all(targets.map(async (distro) => {
+      results[distro] = await syncDshSettingsToGuest(distro).catch((error) => ({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      }));
+    }));
+    return { ok: true, results };
+  }
+  async function ensureGuestCookie(distro, { forceRefresh = false } = {}) {
+    const host = hostsByDistro.get(distro);
+    if (host === void 0 || !Number.isInteger(host.port)) return null;
+    if (!forceRefresh && typeof host.authCookie === "string" && host.authCookie !== "") {
+      return host.authCookie;
+    }
+    if (forceRefresh || host.authUrl === null || !host.authUrl.includes("token=")) {
+      if (host.token !== null) {
+        const authRes = await postLoopbackJson(
+          host.port,
+          ROUTE_PATH,
+          { action: "guest-auth-url" },
+          { "x-dsh-workbench-wsl-token": host.token },
+          3e3
+        );
+        if (authRes.ok && typeof authRes.body?.authUrl === "string" && authRes.body.authUrl.includes("token=")) {
+          host.authUrl = authRes.body.authUrl;
+        }
+      }
+    }
+    if (typeof host.authUrl === "string" && host.authUrl.includes("token=")) {
+      const exchanged = await exchangeLaunchCookie(host.authUrl, 4e3);
+      if (exchanged.ok && exchanged.cookie !== null) {
+        host.authCookie = exchanged.cookie;
+        return host.authCookie;
+      }
+    }
+    return host.authCookie;
+  }
+  async function getProxyTarget(distro) {
+    const host = hostsByDistro.get(distro);
+    if (host === void 0 || host.status !== "running" || !Number.isInteger(host.port)) {
+      return null;
+    }
+    touchActivity(distro);
+    if (host.authCookie === null && (host.authUrl !== null || host.token !== null)) {
+      await ensureGuestCookie(distro).catch(() => null);
+    }
+    return {
+      distro,
+      port: host.port,
+      origin: `http://127.0.0.1:${host.port}`,
+      authCookie: host.authCookie
+    };
   }
   async function listDistros() {
     if (!isWindowsController) return [];
@@ -475,6 +918,63 @@ function createHostManager({ cfg, state, isWindowsController, isGuest, guestDist
       throw new Error(`Unknown WSL distro "${distro}".`);
     }
     return found;
+  }
+  function upsertCachedWorkspace(distro, rawWorkspace) {
+    const normalized = normalizeCachedWorkspace(rawWorkspace);
+    if (normalized === null) return null;
+    const list = Array.isArray(state.wslWorkspaces[distro]) ? [...state.wslWorkspaces[distro]] : [];
+    const idx = list.findIndex(
+      (item) => normalized.workspaceId !== null && item.workspaceId === normalized.workspaceId || item.path === normalized.path
+    );
+    if (idx >= 0) {
+      const prev = list[idx];
+      list[idx] = {
+        ...prev,
+        ...normalized,
+        workspaceId: normalized.workspaceId ?? prev.workspaceId,
+        sessions: normalized.sessions.length > 0 ? normalized.sessions : prev.sessions
+      };
+    } else {
+      list.push(normalized);
+    }
+    state.wslWorkspaces[distro] = list;
+    writeState(state);
+    return list[idx >= 0 ? idx : list.length - 1];
+  }
+  function replaceCachedWorkspaces(distro, rawWorkspaces, { hasRunningSessions } = {}) {
+    if (typeof distro !== "string" || distro.trim() === "" || !Array.isArray(rawWorkspaces)) return false;
+    const prevList = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : [];
+    const nextList = [];
+    for (const raw of rawWorkspaces) {
+      const normalized = normalizeCachedWorkspace(raw);
+      if (normalized === null) continue;
+      const prev = prevList.find(
+        (item) => normalized.workspaceId !== null && item.workspaceId === normalized.workspaceId || item.path === normalized.path
+      );
+      nextList.push({
+        ...normalized,
+        sessions: normalized.sessions.length > 0 || Array.isArray(raw.sessions) ? normalized.sessions : prev?.sessions ?? []
+      });
+    }
+    state.wslWorkspaces[distro] = nextList;
+    touchActivity(distro, hasRunningSessions);
+    writeState(state);
+    return true;
+  }
+  function removeCachedWorkspace(distro, { workspaceId = null, path = null } = {}) {
+    const list = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : [];
+    if (list.length === 0) return false;
+    const normPath = typeof path === "string" && path.trim() !== "" ? normalizeLinuxPath(path) : null;
+    const next = list.filter((item) => {
+      if (workspaceId !== null && item.workspaceId === workspaceId) return false;
+      if (normPath !== null && item.path === normPath) return false;
+      return true;
+    });
+    if (next.length === list.length) return false;
+    if (next.length === 0) delete state.wslWorkspaces[distro];
+    else state.wslWorkspaces[distro] = next;
+    writeState(state);
+    return true;
   }
   async function inspectDistro(distro) {
     await assertValidDistro(distro);
@@ -684,7 +1184,15 @@ npm install --no-audit --no-fund "@deepseek-ai/dsh@${dshVer}"
           appendLog(distro, 'Syncing dsh-workbench plugins into WSL profile "web"...');
           const copyPlugin = (srcPath, name) => [
             `rm -rf "$HOME/.dsh-wsl/plugins/${name}" && mkdir -p "$HOME/.dsh-wsl/plugins/${name}"`,
-            `for _item in package.json index.js client.js cordis.patch.yml icon.svg README.md locale docs; do [ -e ${JSON.stringify(srcPath)}/"$_item" ] && cp -R ${JSON.stringify(srcPath)}/"$_item" "$HOME/.dsh-wsl/plugins/${name}/"; done`
+            `for _item in package.json index.js client.js cordis.patch.yml icon.svg README.md locale docs; do [ -e ${JSON.stringify(srcPath)}/"$_item" ] && cp -R ${JSON.stringify(srcPath)}/"$_item" "$HOME/.dsh-wsl/plugins/${name}/"; done`,
+            `_nm="$HOME/.dsh/profiles/web/node_modules/@dsh-workbench/${name}"`,
+            'if [ -d "$_nm" ]; then',
+            '  _target=$(readlink -f "$_nm" 2>/dev/null || echo "$_nm")',
+            `  _src_real=$(readlink -f "$HOME/.dsh-wsl/plugins/${name}" 2>/dev/null || echo "$HOME/.dsh-wsl/plugins/${name}")`,
+            '  if [ "$_target" != "$_src_real" ]; then',
+            `    for _item in package.json index.js client.js cordis.patch.yml icon.svg README.md locale docs; do [ -e "$HOME/.dsh-wsl/plugins/${name}/$_item" ] && rm -rf "$_target/$_item" && cp -R "$HOME/.dsh-wsl/plugins/${name}/$_item" "$_target/"; done`,
+            "  fi",
+            "fi"
           ].join("\n");
           const syncCmds = [
             'mkdir -p "$HOME/.dsh-wsl/plugins"',
@@ -719,7 +1227,7 @@ fi
         await syncGuestConfig(distro);
         const refreshed = await inspectDistro(distro);
         if (!syncPluginsOnly) {
-          host.status = prevStatus === "running" ? "running" : "stopped";
+          host.status = prevStatus === "running" ? "running" : prevStatus === "starting" ? "starting" : "stopped";
           appendLog(distro, "=== Deployment complete ===");
         }
         return { ok: true, probe: refreshed };
@@ -739,135 +1247,290 @@ fi
     return job;
   }
   async function registerRemoteWorkspace(distro, linuxPath) {
-    const host = hostsByDistro.get(distro);
-    if (host === void 0 || host.status !== "running" || !Number.isInteger(host.port) || host.token === null) {
-      return { ok: false, skipped: true };
+    return callGuest(distro, { action: "guest-create-workspace", path: linuxPath }, 1e4);
+  }
+  async function deleteRemoteWorkspace(distro, workspaceId) {
+    if (typeof workspaceId !== "string" || workspaceId.trim() === "") return { ok: false, skipped: true };
+    return callGuest(distro, { action: "guest-delete-workspace", workspaceId }, 1e4);
+  }
+  async function syncWorkspacesFromGuest(distro) {
+    const res = await callGuest(distro, { action: "guest-list-workspaces" }, 1e4);
+    if (!res.ok || !Array.isArray(res.body?.workspaces)) return { ok: false };
+    const prevList = Array.isArray(state.wslWorkspaces[distro]) ? state.wslWorkspaces[distro] : [];
+    const merged = res.body.workspaces.map((item) => {
+      const normalized = normalizeCachedWorkspace(item);
+      if (normalized === null) return null;
+      const prev = prevList.find(
+        (p) => normalized.workspaceId !== null && p.workspaceId === normalized.workspaceId || p.path === normalized.path
+      );
+      return {
+        ...normalized,
+        sessions: normalized.sessions.length > 0 ? normalized.sessions : prev?.sessions ?? []
+      };
+    }).filter(Boolean);
+    state.wslWorkspaces[distro] = merged;
+    writeState(state);
+    return { ok: true, workspaces: merged };
+  }
+  async function addWslWorkspace(distro, rawLinuxPath) {
+    await assertValidDistro(distro);
+    const linuxPath = normalizeLinuxPath(rawLinuxPath);
+    if (!isHostRunning(distro)) {
+      const started = await startHost(distro);
+      if (!started.ok) {
+        return { ok: false, error: started.error ?? `Failed to start Linux DSH Host for "${distro}".` };
+      }
     }
-    return postLoopbackJson(
-      host.port,
-      ROUTE_PATH,
-      { action: "guest-create-workspace", path: linuxPath },
-      { "x-dsh-workbench-wsl-token": host.token },
-      1e4
-    );
+    const remote = await registerRemoteWorkspace(distro, linuxPath);
+    if (!remote.ok || remote.body?.ok !== true) {
+      return { ok: false, error: remote.body?.error ?? `Failed to create workspace "${linuxPath}" inside "${distro}".` };
+    }
+    const created = remote.body.workspace ?? { workspaceId: null, path: linuxPath, title: workspaceTitleFromPath(linuxPath) };
+    const saved = upsertCachedWorkspace(distro, {
+      workspaceId: created.workspaceId ?? null,
+      path: created.path ?? linuxPath,
+      title: created.title ?? workspaceTitleFromPath(created.path ?? linuxPath)
+    });
+    state.lastDistro = distro;
+    state.lastPickerTab = "wsl";
+    state.lastPathByDistro[distro] = saved?.path ?? linuxPath;
+    writeState(state);
+    return { ok: true, distro, workspace: saved, host: serializeHost(distro) };
+  }
+  async function removeWslWorkspace(distro, { workspaceId = null, path = null } = {}) {
+    await assertValidDistro(distro);
+    let targetId = typeof workspaceId === "string" && workspaceId.trim() !== "" ? workspaceId.trim() : null;
+    if (targetId === null && typeof path === "string" && path.trim() !== "") {
+      const normPath = normalizeLinuxPath(path);
+      const cached = (state.wslWorkspaces[distro] ?? []).find((item) => item.path === normPath);
+      if (typeof cached?.workspaceId === "string" && cached.workspaceId !== "") {
+        targetId = cached.workspaceId;
+      }
+    }
+    if (isHostRunning(distro) && targetId !== null) {
+      await deleteRemoteWorkspace(distro, targetId).catch(() => {
+      });
+    }
+    removeCachedWorkspace(distro, { workspaceId: targetId, path });
+    return { ok: true };
   }
   async function startHost(distro) {
+    const existing = startInFlight.get(distro);
+    if (existing !== void 0) return existing;
     await assertValidDistro(distro);
+    const inFlight = startInFlight.get(distro);
+    if (inFlight !== void 0) return inFlight;
     const host = getOrCreateHostEntry(distro);
     if (host.status === "running" && host.url !== null) {
       const alive = await probeHttp(`${host.url}/`);
-      if (alive.ok) return { ok: true, host: serializeHost(distro) };
+      if (alive.ok) {
+        if (alive.status === 401 && (host.authUrl === null || host.authCookie === null)) {
+          await ensureGuestCookie(distro, { forceRefresh: host.authCookie === null });
+        }
+        notifyHostChange(distro, true);
+        touchActivity(distro);
+        return { ok: true, host: serializeHost(distro) };
+      }
     }
-    if (host.status === "starting" || host.status === "deploying") {
+    if (host.status === "deploying") {
       return { ok: false, error: `WSL Host for "${distro}" is already ${host.status}.` };
     }
-    let probe = await inspectDistro(distro);
-    if (!probe.dshReady) {
-      const deployed = await setupDistro(distro);
-      if (!deployed.ok) return { ok: false, error: deployed.error ?? "Failed to deploy Linux DSH Host." };
-      probe = deployed.probe;
-    } else {
-      await syncGuestConfig(distro).catch(() => {
-      });
-      if (probe.hasWslBridge || probe.hasCliBridge) {
-        await setupDistro(distro, { syncPluginsOnly: true }).catch(() => {
-        });
-      }
-    }
-    const existingPref = state.portByDistro[distro];
-    const usedPorts = new Set([...hostsByDistro.values()].map((item) => item.port).filter(Boolean));
-    let desired = Number.isInteger(existingPref) ? existingPref : cfg.portBase ?? DEFAULT_PORT_BASE;
-    while (usedPorts.has(desired)) desired += 1;
-    const port = await findFreePort(desired);
-    state.portByDistro[distro] = port;
-    writeState(state);
-    const token = randomBytes(16).toString("hex");
-    const color = resolveColor(state, distro);
     host.status = "starting";
-    host.port = port;
-    host.url = `http://127.0.0.1:${port}`;
-    host.token = token;
     host.lastError = null;
-    appendLog(distro, `Starting Linux DSH Host on http://127.0.0.1:${port} ...`);
-    const launchScript = [
-      LINUX_CLEAN_PATH_SH,
-      `export DSH_WORKBENCH_WSL_DISTRO=${JSON.stringify(distro)}`,
-      `export DSH_WORKBENCH_WSL_TOKEN=${JSON.stringify(token)}`,
-      `export DSH_WORKBENCH_WSL_COLOR=${JSON.stringify(color)}`,
-      `export DSH_WORKBENCH_WSL_BADGE=${state.showDistroBadge ? "1" : "0"}`,
-      'DSH_BIN="$HOME/.dsh-wsl/runtime/node_modules/.bin/dsh"',
-      '[ -x "$DSH_BIN" ] || DSH_BIN=$(command -v dsh)',
-      `exec "$DSH_BIN" --profile web --no-open --host 127.0.0.1 --port ${port}`
-    ].join("\n").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    let child;
-    try {
-      child = spawn2("wsl.exe", ["-d", distro, "--", "bash", "-s"], {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        env: { ...process.env, WSL_UTF8: "1" }
-      });
-      child.stdin.on("error", () => {
-      });
-      child.stdin.end(launchScript, "utf8");
-    } catch (error) {
-      host.status = "error";
-      host.lastError = error instanceof Error ? error.message : String(error);
-      appendLog(distro, `Failed to spawn WSL Host: ${host.lastError}`);
-      return { ok: false, error: host.lastError };
-    }
-    host.child = child;
-    host.pid = child.pid ?? null;
-    host.startedAt = Date.now();
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => appendLog(distro, chunk));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => appendLog(distro, chunk));
-    child.on("error", (error) => {
-      if (host.child !== child) return;
-      host.status = "error";
-      host.lastError = error.message;
-      host.child = null;
-      host.pid = null;
-      appendLog(distro, `Process error: ${error.message}`);
-    });
-    child.on("close", (code, signal) => {
-      if (host.child !== child) return;
-      const wasStarting = host.status === "starting";
-      host.child = null;
-      host.pid = null;
-      if (host.status !== "stopped") {
-        host.status = code === 0 ? "stopped" : "error";
-        if (code !== 0) {
-          host.lastError = `Linux DSH Host exited (${signal ?? `code ${code}`})`;
-        } else if (wasStarting) {
-          host.lastError = "Linux DSH Host exited before becoming ready";
+    appendLog(distro, `Preparing Linux DSH Host in WSL "${distro}" ...`);
+    const job = (async () => {
+      try {
+        let probe = await inspectDistro(distro);
+        if (host.status === "stopped") {
+          return { ok: false, error: "Linux DSH Host startup was cancelled." };
         }
-      }
-      appendLog(distro, `Linux DSH Host exited (${signal ?? `code ${code}`})`);
-    });
-    const deadline = Date.now() + 45e3;
-    while (Date.now() < deadline) {
-      if (host.child !== child || host.status === "error" || host.status === "stopped") {
-        return { ok: false, error: host.lastError ?? "Linux DSH Host exited during startup." };
-      }
-      const check = await probeHttp(`${host.url}/`, 1200);
-      if (check.ok) {
-        host.status = "running";
-        appendLog(distro, `Linux DSH Host is ready at ${host.url}`);
-        for (const ws of Object.values(state.workspaces)) {
-          if (ws?.distro === distro && typeof ws.linuxPath === "string") {
-            void registerRemoteWorkspace(distro, ws.linuxPath).catch(() => {
+        if (!probe.dshReady) {
+          const deployed = await setupDistro(distro);
+          if (!deployed.ok) return { ok: false, error: deployed.error ?? "Failed to deploy Linux DSH Host." };
+          probe = deployed.probe;
+          if (host.status === "stopped") {
+            return { ok: false, error: "Linux DSH Host startup was cancelled." };
+          }
+          host.status = "starting";
+        } else {
+          await syncGuestConfig(distro).catch(() => {
+          });
+          if (probe.hasWslBridge || probe.hasCliBridge) {
+            await setupDistro(distro, { syncPluginsOnly: true }).catch(() => {
             });
           }
         }
-        return { ok: true, host: serializeHost(distro) };
+        if (host.status === "stopped") {
+          return { ok: false, error: "Linux DSH Host startup was cancelled." };
+        }
+        const existingPref = state.portByDistro[distro];
+        const usedPorts = new Set([...hostsByDistro.values()].map((item) => item.port).filter(Boolean));
+        let desired = Number.isInteger(existingPref) ? existingPref : cfg.portBase ?? DEFAULT_PORT_BASE;
+        while (usedPorts.has(desired)) desired += 1;
+        const port = await findFreePort(desired);
+        state.portByDistro[distro] = port;
+        writeState(state);
+        const token = randomBytes(16).toString("hex");
+        const color = resolveColor(state, distro);
+        host.status = "starting";
+        host.port = port;
+        host.url = `http://127.0.0.1:${port}`;
+        host.authUrl = null;
+        host.authCookie = null;
+        host.token = token;
+        host.lastError = null;
+        host.hasRunningSessions = false;
+        appendLog(distro, `Starting Linux DSH Host on http://127.0.0.1:${port} ...`);
+        const launchScript = [
+          LINUX_CLEAN_PATH_SH,
+          `export DSH_WORKBENCH_WSL_DISTRO=${JSON.stringify(distro)}`,
+          `export DSH_WORKBENCH_WSL_TOKEN=${JSON.stringify(token)}`,
+          `export DSH_WORKBENCH_WSL_COLOR=${JSON.stringify(color)}`,
+          `export DSH_WORKBENCH_WSL_BADGE=${state.showDistroBadge ? "1" : "0"}`,
+          'DSH_BIN="$HOME/.dsh-wsl/runtime/node_modules/.bin/dsh"',
+          '[ -x "$DSH_BIN" ] || DSH_BIN=$(command -v dsh)',
+          `exec "$DSH_BIN" --profile web --no-open --host 127.0.0.1 --port ${port}`
+        ].join("\n").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        let child;
+        try {
+          child = spawn2("wsl.exe", ["-d", distro, "--", "bash", "-s"], {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: { ...process.env, WSL_UTF8: "1" }
+          });
+          child.stdin.on("error", () => {
+          });
+          child.stdin.end(launchScript, "utf8");
+        } catch (error) {
+          host.status = "error";
+          host.lastError = error instanceof Error ? error.message : String(error);
+          appendLog(distro, `Failed to spawn WSL Host: ${host.lastError}`);
+          return { ok: false, error: host.lastError };
+        }
+        host.child = child;
+        host.pid = child.pid ?? null;
+        host.startedAt = Date.now();
+        host.lastActivityAt = host.startedAt;
+        let stdoutLineBuf = "";
+        let stderrLineBuf = "";
+        const scanAuthOutput = (chunk, isStderr) => {
+          if (host.authUrl !== null) return;
+          let buf = (isStderr ? stderrLineBuf : stdoutLineBuf) + chunk;
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? "";
+          if (isStderr) stderrLineBuf = buf;
+          else stdoutLineBuf = buf;
+          for (const line of lines) {
+            const found = extractAuthenticatedUrl(line, port);
+            if (found !== null) {
+              host.authUrl = found;
+              break;
+            }
+          }
+        };
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          scanAuthOutput(chunk, false);
+          appendLog(distro, chunk);
+        });
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk) => {
+          scanAuthOutput(chunk, true);
+          appendLog(distro, chunk);
+        });
+        child.on("error", (error) => {
+          if (host.child !== child) return;
+          host.status = "error";
+          host.lastError = error.message;
+          host.authCookie = null;
+          host.child = null;
+          host.pid = null;
+          host.hasRunningSessions = false;
+          notifyHostChange(distro, false);
+          appendLog(distro, `Process error: ${error.message}`);
+        });
+        child.on("close", (code, signal) => {
+          if (host.child !== child) return;
+          const wasStarting = host.status === "starting";
+          host.authCookie = null;
+          host.child = null;
+          host.pid = null;
+          host.hasRunningSessions = false;
+          if (host.status !== "stopped") {
+            host.status = code === 0 ? "stopped" : "error";
+            if (code !== 0) {
+              host.lastError = `Linux DSH Host exited (${signal ?? `code ${code}`})`;
+            } else if (wasStarting) {
+              host.lastError = "Linux DSH Host exited before becoming ready";
+            }
+          }
+          notifyHostChange(distro, false);
+          appendLog(distro, `Linux DSH Host exited (${signal ?? `code ${code}`})`);
+        });
+        const deadline = Date.now() + 45e3;
+        while (Date.now() < deadline) {
+          if (host.child !== child || host.status === "error" || host.status === "stopped") {
+            return { ok: false, error: host.lastError ?? "Linux DSH Host exited during startup." };
+          }
+          const check = await probeHttp(`${host.url}/`, 1200);
+          if (check.ok) {
+            if (host.authUrl === null) {
+              const authRes = await postLoopbackJson(
+                port,
+                ROUTE_PATH,
+                { action: "guest-auth-url" },
+                { "x-dsh-workbench-wsl-token": token },
+                1500
+              );
+              if (authRes.ok && typeof authRes.body?.authUrl === "string" && authRes.body.authUrl.includes("token=")) {
+                host.authUrl = authRes.body.authUrl;
+              }
+            }
+            if (check.status !== 401 || host.authUrl !== null) {
+              if (host.authUrl !== null) {
+                const exchanged = await exchangeLaunchCookie(host.authUrl, 4e3);
+                if (exchanged.ok && exchanged.cookie !== null) {
+                  host.authCookie = exchanged.cookie;
+                }
+              }
+              await syncDshSettingsToGuest(distro, { allowStarting: true }).catch(() => {
+              });
+              host.status = "running";
+              host.lastActivityAt = Date.now();
+              notifyHostChange(distro, true);
+              appendLog(distro, `Linux DSH Host is ready at ${host.url}`);
+              const cached = Array.isArray(state.wslWorkspaces[distro]) ? [...state.wslWorkspaces[distro]] : [];
+              for (const ws of cached) {
+                if (ws.workspaceId === null && typeof ws.path === "string") {
+                  await registerRemoteWorkspace(distro, ws.path).catch(() => {
+                  });
+                }
+              }
+              await syncWorkspacesFromGuest(distro).catch(() => {
+              });
+              return { ok: true, host: serializeHost(distro) };
+            }
+          }
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        host.status = "error";
+        host.lastError = "Timed out waiting for Linux DSH Host to listen.";
+        appendLog(distro, `ERROR: ${host.lastError}`);
+        return { ok: false, error: host.lastError };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (host.status !== "stopped") {
+          host.status = "error";
+          host.lastError = message;
+        }
+        appendLog(distro, `ERROR: ${message}`);
+        return { ok: false, error: message };
+      } finally {
+        startInFlight.delete(distro);
       }
-      await new Promise((r) => setTimeout(r, 600));
-    }
-    host.status = "error";
-    host.lastError = "Timed out waiting for Linux DSH Host to listen.";
-    appendLog(distro, `ERROR: ${host.lastError}`);
-    return { ok: false, error: host.lastError };
+    })();
+    startInFlight.set(distro, job);
+    return job;
   }
   async function stopHost(distro) {
     const host = hostsByDistro.get(distro);
@@ -875,9 +1538,13 @@ fi
     const child = host.child;
     const port = host.port;
     host.status = "stopped";
+    host.authUrl = null;
+    host.authCookie = null;
     host.child = null;
     host.pid = null;
     host.startedAt = null;
+    host.hasRunningSessions = false;
+    notifyHostChange(distro, false);
     if (child !== null) {
       try {
         child.kill();
@@ -895,6 +1562,21 @@ fi
     await stopHost(distro);
     return startHost(distro);
   }
+  async function checkIdleHosts() {
+    if (!isWindowsController) return;
+    const limitMinutes = Number(state.idleSleepMinutes);
+    if (!Number.isFinite(limitMinutes) || limitMinutes <= 0) return;
+    const cutoff = Date.now() - limitMinutes * 6e4;
+    for (const [distro, host] of hostsByDistro.entries()) {
+      if (host.status !== "running" || host.hasRunningSessions) continue;
+      const last = host.lastActivityAt ?? host.startedAt ?? 0;
+      if (last > 0 && last < cutoff) {
+        appendLog(distro, `Auto-sleeping idle Linux DSH Host after ${limitMinutes}m of inactivity.`);
+        await stopHost(distro).catch(() => {
+        });
+      }
+    }
+  }
   function serializeHost(distro) {
     const entry = hostsByDistro.get(distro);
     if (entry === void 0) {
@@ -902,8 +1584,12 @@ fi
         status: "stopped",
         port: state.portByDistro[distro] ?? null,
         url: null,
+        authUrl: null,
+        proxyPath: null,
         pid: null,
         startedAt: null,
+        lastActivityAt: null,
+        hasRunningSessions: false,
         lastError: null,
         logs: []
       };
@@ -912,8 +1598,12 @@ fi
       status: entry.status,
       port: entry.port,
       url: entry.status === "running" ? entry.url : null,
+      authUrl: entry.status === "running" ? entry.authUrl ?? entry.url : null,
+      proxyPath: entry.status === "running" ? buildGuestProxyPath(distro) : null,
       pid: entry.pid,
       startedAt: entry.startedAt,
+      lastActivityAt: entry.lastActivityAt,
+      hasRunningSessions: entry.hasRunningSessions === true,
       lastError: entry.lastError,
       logs: entry.logs.slice(-120)
     };
@@ -932,7 +1622,8 @@ fi
           distroColors: state.distroColors,
           showDistroBadge: envBadge
         },
-        distros: []
+        distros: [],
+        wslWorkspaces: {}
       };
     }
     const hiddenSet = new Set((state.hiddenDistros ?? []).map((item) => item.toLowerCase()));
@@ -964,11 +1655,13 @@ fi
         hiddenDistros: state.hiddenDistros,
         syncCliBridge: state.syncCliBridge,
         syncCredentials: state.syncCredentials,
-        autoOpenHostOnAdd: state.autoOpenHostOnAdd,
+        syncDshSettings: state.syncDshSettings,
+        idleSleepMinutes: state.idleSleepMinutes,
         dshVersion: state.dshVersion,
         nodeVersion: state.nodeVersion
       },
-      distros
+      distros,
+      wslWorkspaces: state.wslWorkspaces
     };
   }
   function updateSettings(patch) {
@@ -991,9 +1684,14 @@ fi
     if (["remember", "wsl", "windows"].includes(patch.defaultPickerTab)) state.defaultPickerTab = patch.defaultPickerTab;
     if (patch.lastPickerTab === "wsl" || patch.lastPickerTab === "windows") state.lastPickerTab = patch.lastPickerTab;
     if (typeof patch.lastDistro === "string" && patch.lastDistro !== "") state.lastDistro = patch.lastDistro;
+    const prevSyncDsh = state.syncDshSettings;
     if (typeof patch.syncCliBridge === "boolean") state.syncCliBridge = patch.syncCliBridge;
     if (typeof patch.syncCredentials === "boolean") state.syncCredentials = patch.syncCredentials;
-    if (typeof patch.autoOpenHostOnAdd === "boolean") state.autoOpenHostOnAdd = patch.autoOpenHostOnAdd;
+    if (typeof patch.syncDshSettings === "boolean") state.syncDshSettings = patch.syncDshSettings;
+    if (patch.idleSleepMinutes !== void 0) {
+      const n = Number(patch.idleSleepMinutes);
+      if (Number.isFinite(n) && n >= 0 && n <= 1440) state.idleSleepMinutes = Math.round(n);
+    }
     if (typeof patch.dshVersion === "string" && patch.dshVersion.trim() !== "") state.dshVersion = patch.dshVersion.trim();
     if (typeof patch.nodeVersion === "string" && patch.nodeVersion.trim() !== "") state.nodeVersion = patch.nodeVersion.trim();
     if (Array.isArray(patch.hiddenDistros)) {
@@ -1005,20 +1703,40 @@ fi
         if (host.status === "running") void syncGuestConfig(distro).catch(() => {
         });
       }
+      if (state.syncDshSettings && !prevSyncDsh) {
+        void syncDshSettingsToAllRunning().catch(() => {
+        });
+      }
     }
   }
   return {
     getCachedDistros: () => cachedDistros,
     hostsByDistro,
+    onHostChange,
+    ensureGuestCookie,
+    getProxyTarget,
+    isHostRunning,
+    callGuest,
+    touchActivity,
     listDistros,
     assertValidDistro,
     inspectDistro,
     syncGuestConfig,
+    syncDshSettingsToGuest,
+    syncDshSettingsToAllRunning,
     setupDistro,
     startHost,
     stopHost,
     restartHost,
+    checkIdleHosts,
     registerRemoteWorkspace,
+    deleteRemoteWorkspace,
+    syncWorkspacesFromGuest,
+    upsertCachedWorkspace,
+    replaceCachedWorkspaces,
+    removeCachedWorkspace,
+    addWslWorkspace,
+    removeWslWorkspace,
     serializeHost,
     snapshot,
     updateSettings
@@ -1067,217 +1785,599 @@ function createRequestAllowed({ ctx, headerName, nonce, extraCheck = null }) {
   };
 }
 
-// plugins/wsl-bridge/src/host/http.js
-function registerHttpRoute(ctx, {
-  nonce,
-  guestToken,
-  isGuest,
-  isWindowsController,
-  guestDistro,
-  state,
-  hostManager,
-  linuxFs
-}) {
-  const requestAllowed = createRequestAllowed({
-    ctx,
-    headerName: "x-dsh-workbench-wsl-bridge",
-    nonce,
-    extraCheck: (req) => {
-      if (!isGuest || guestToken === null) return false;
-      const provided = req.headers["x-dsh-workbench-wsl-token"];
-      return typeof provided === "string" && provided === guestToken;
+// plugins/wsl-bridge/src/host/guest-proxy.js
+import http2 from "node:http";
+var REMOTE_STREAM_MUX_PATH = "/api/remote.mux";
+var WS_HANDSHAKE_TIMEOUT_MS = 1e4;
+var HOP_BY_HOP_REQ_HEADERS = /* @__PURE__ */ new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "host",
+  "origin",
+  "referer",
+  "cookie",
+  "sec-fetch-site",
+  "accept-encoding"
+]);
+var STRIPPED_RES_HEADERS = /* @__PURE__ */ new Set([
+  "set-cookie",
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade"
+]);
+var FORWARDED_WS_HEADERS = [
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+  "user-agent"
+];
+function parseGuestProxyPath(pathname) {
+  if (typeof pathname !== "string") return null;
+  const prefix = `${GUEST_PROXY_PREFIX}/`;
+  if (!pathname.startsWith(prefix)) return null;
+  const remainder = pathname.slice(prefix.length);
+  if (remainder === "") return null;
+  const slashIdx = remainder.indexOf("/");
+  const encodedDistro = slashIdx < 0 ? remainder : remainder.slice(0, slashIdx);
+  if (encodedDistro === "") return null;
+  let distro;
+  try {
+    distro = decodeURIComponent(encodedDistro);
+  } catch {
+    return null;
+  }
+  if (distro.trim() === "") return null;
+  const hasTrailingSlash = slashIdx >= 0;
+  const upstreamPath = slashIdx < 0 ? "/" : remainder.slice(slashIdx) || "/";
+  return { distro, encodedDistro, hasTrailingSlash, upstreamPath };
+}
+function patchGuestIndexHtml(html, { winOrigin, proxyPrefix }) {
+  const streamTarget = JSON.stringify(`${winOrigin}${proxyPrefix}`).replaceAll("<", "\\u003c");
+  const script = `<script>(function(){var p=location.protocol;globalThis.__DSH_TRANSPORT__={ownsHost:true,streamBaseUrl:(p==="http:"||p==="https:")?document.baseURI:${streamTarget}};})()</script>`;
+  const openHead = /<head(?:\s[^>]*)?>/i.exec(html);
+  if (openHead === null) return `${script}${html}`;
+  const insertAt = openHead.index + openHead[0].length;
+  return `${html.slice(0, insertAt)}${script}${html.slice(insertAt)}`;
+}
+function isLoopbackHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string" || hostHeader === "") return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+function admitProxyRequest(ctx, req) {
+  const connection = ctx.get("connection");
+  if (connection !== void 0 && typeof connection.admit === "function") {
+    const admission = connection.admit(req);
+    if (admission !== null && typeof admission === "object" && "rejection" in admission) {
+      return { ok: false, status: Number(admission.rejection) || 403 };
     }
-  });
+    return { ok: true, status: 200 };
+  }
+  if (!isLoopbackHostHeader(req.headers?.host)) {
+    return { ok: false, status: 403 };
+  }
+  return { ok: true, status: 200 };
+}
+function buildUpstreamRequestHeaders(reqHeaders, target) {
+  const out = {};
+  for (const [rawKey, rawValue] of Object.entries(reqHeaders ?? {})) {
+    const key = rawKey.toLowerCase();
+    if (HOP_BY_HOP_REQ_HEADERS.has(key) || rawValue === void 0) continue;
+    out[key] = rawValue;
+  }
+  out.host = `127.0.0.1:${target.port}`;
+  out.origin = target.origin;
+  out["sec-fetch-site"] = "same-origin";
+  out["accept-encoding"] = "identity";
+  if (typeof target.authCookie === "string" && target.authCookie !== "") {
+    out.cookie = target.authCookie;
+  }
+  return out;
+}
+function filterUpstreamResponseHeaders(upstreamHeaders, { stripCaching = false } = {}) {
+  const out = {};
+  for (const [rawKey, rawValue] of Object.entries(upstreamHeaders ?? {})) {
+    const key = rawKey.toLowerCase();
+    if (STRIPPED_RES_HEADERS.has(key) || rawValue === void 0) continue;
+    if (stripCaching && (key === "content-length" || key === "content-encoding" || key === "etag" || key === "cache-control")) {
+      continue;
+    }
+    out[key] = rawValue;
+  }
+  return out;
+}
+function writeSocketRejection(socket, status) {
+  try {
+    if (!socket.destroyed) {
+      const reason = http2.STATUS_CODES[status] ?? "Error";
+      socket.end(`HTTP/1.1 ${status} ${reason}\r
+Connection: close\r
+Content-Length: 0\r
+\r
+`);
+    }
+  } catch {
+    socket.destroy();
+  }
+}
+function resolveWinOrigin(webServer, req) {
+  try {
+    if (typeof webServer?.getOrigin === "function") return webServer.getOrigin();
+  } catch {
+  }
+  const proto = webServer?.protocol ?? "http:";
+  if (Number.isInteger(webServer?.port)) return `${proto}//127.0.0.1:${webServer.port}`;
+  if (typeof req?.headers?.host === "string" && req.headers.host !== "") return `${proto}//${req.headers.host}`;
+  return "http://127.0.0.1";
+}
+function registerGuestProxy(ctx, { hostManager }) {
+  const upgradeDisposers = /* @__PURE__ */ new Map();
+  const cookieRefreshes = /* @__PURE__ */ new Map();
+  async function refreshProxyTarget(distro, rejected) {
+    if (typeof hostManager.ensureGuestCookie !== "function") return null;
+    const current = await hostManager.getProxyTarget(distro);
+    if (current === null || current.port !== rejected.port) return null;
+    if (current.authCookie && current.authCookie !== rejected.authCookie) return current;
+    let refresh = cookieRefreshes.get(distro);
+    if (refresh?.port !== current.port) {
+      const pending = hostManager.ensureGuestCookie(distro, { forceRefresh: true });
+      refresh = { port: current.port, pending };
+      cookieRefreshes.set(distro, refresh);
+    }
+    try {
+      const freshCookie = await refresh.pending;
+      if (!freshCookie || freshCookie === rejected.authCookie) return null;
+      const latest = await hostManager.getProxyTarget(distro);
+      return latest?.port === current.port ? { ...latest, authCookie: freshCookie } : null;
+    } finally {
+      if (cookieRefreshes.get(distro) === refresh) cookieRefreshes.delete(distro);
+    }
+  }
+  async function proxyHttpRequest(webServer, req, res) {
+    const admitted = admitProxyRequest(ctx, req);
+    if (!admitted.ok) {
+      res.writeHead(admitted.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(admitted.status === 401 ? "unauthorized" : "forbidden");
+      return;
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://dsh.invalid");
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("bad request");
+      return;
+    }
+    const parsed = parseGuestProxyPath(parsedUrl.pathname);
+    if (parsed === null) {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
+    if (!parsed.hasTrailingSlash) {
+      res.writeHead(308, {
+        location: `${GUEST_PROXY_PREFIX}/${parsed.encodedDistro}/${parsedUrl.search}`,
+        "cache-control": "no-store"
+      });
+      res.end();
+      return;
+    }
+    const target = await hostManager.getProxyTarget(parsed.distro);
+    if (target === null) {
+      res.writeHead(503, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(`WSL Linux DSH Host for "${parsed.distro}" is not running.`);
+      return;
+    }
+    const method = req.method ?? "GET";
+    const canRetryOn401 = method === "GET" || method === "HEAD";
+    const upstreamPathWithSearch = `${parsed.upstreamPath}${parsedUrl.search}`;
+    const proxyPrefix = buildGuestProxyPath(parsed.distro);
+    const winOrigin = resolveWinOrigin(webServer, req);
+    const forwardOnce = (currentTarget, allowRetry) => new Promise((resolveDone) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolveDone();
+      };
+      const upstreamReq = http2.request({
+        hostname: "127.0.0.1",
+        port: currentTarget.port,
+        path: upstreamPathWithSearch,
+        method,
+        headers: buildUpstreamRequestHeaders(req.headers, currentTarget)
+      }, (upstreamRes) => {
+        const status = upstreamRes.statusCode ?? 502;
+        if (status === 401 && allowRetry && typeof hostManager.ensureGuestCookie === "function") {
+          upstreamRes.resume();
+          void refreshProxyTarget(parsed.distro, currentTarget).then((freshTarget) => {
+            if (freshTarget !== null) {
+              return forwardOnce(freshTarget, false);
+            }
+            if (!res.headersSent) {
+              res.writeHead(401, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+              res.end("WSL Linux DSH Host authentication failed; restart the WSL Host in Settings.");
+            }
+            return void 0;
+          }).catch(() => {
+            if (!res.headersSent) {
+              res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+              res.end("Failed to refresh WSL Linux DSH Host session.");
+            }
+          }).finally(done);
+          return;
+        }
+        const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
+        const isIndexHtml = method === "GET" && status === 200 && (parsed.upstreamPath === "/" || parsed.upstreamPath === "/index.html") && contentType.includes("text/html");
+        if (isIndexHtml) {
+          const chunks = [];
+          upstreamRes.on("data", (chunk) => chunks.push(chunk));
+          upstreamRes.on("error", () => {
+            if (!res.headersSent) {
+              res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+              res.end("WSL Linux DSH Host response error.");
+            } else {
+              res.destroy();
+            }
+            done();
+          });
+          upstreamRes.on("end", () => {
+            const rawHtml = Buffer.concat(chunks).toString("utf8");
+            const patched = patchGuestIndexHtml(rawHtml, { winOrigin, proxyPrefix });
+            const buf = Buffer.from(patched, "utf8");
+            const headers2 = filterUpstreamResponseHeaders(upstreamRes.headers, { stripCaching: true });
+            headers2["cache-control"] = "no-store";
+            headers2["content-length"] = String(buf.byteLength);
+            if (!res.headersSent) {
+              res.writeHead(200, headers2);
+              res.end(buf);
+            }
+            done();
+          });
+          return;
+        }
+        const headers = filterUpstreamResponseHeaders(upstreamRes.headers);
+        if (!res.headersSent) res.writeHead(status, headers);
+        upstreamRes.pipe(res);
+        upstreamRes.on("end", done);
+        upstreamRes.on("error", () => {
+          try {
+            res.destroy();
+          } catch {
+          }
+          done();
+        });
+      });
+      upstreamReq.on("error", () => {
+        if (!res.headersSent) {
+          res.writeHead(502, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+          res.end(`Failed to reach WSL Linux DSH Host for "${parsed.distro}".`);
+        } else {
+          try {
+            res.destroy();
+          } catch {
+          }
+        }
+        done();
+      });
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          try {
+            upstreamReq.destroy();
+          } catch {
+          }
+        }
+      });
+      if (method === "GET" || method === "HEAD") {
+        upstreamReq.end();
+      } else {
+        req.pipe(upstreamReq);
+      }
+    });
+    await forwardOnce(target, canRetryOn401);
+  }
+  async function proxyUpgradeRequest(distro, req, clientSocket, head) {
+    const admitted = admitProxyRequest(ctx, req);
+    if (!admitted.ok) {
+      writeSocketRejection(clientSocket, admitted.status);
+      return;
+    }
+    const target = await hostManager.getProxyTarget(distro);
+    if (target === null) {
+      writeSocketRejection(clientSocket, 503);
+      return;
+    }
+    const search = new URL(req.url ?? "/", "http://dsh.invalid").search;
+    const connect = (currentTarget, retryAuth) => {
+      if (clientSocket.destroyed) return;
+      const headers = {
+        host: `127.0.0.1:${currentTarget.port}`,
+        origin: currentTarget.origin,
+        "sec-fetch-site": "same-origin",
+        upgrade: "websocket",
+        connection: "Upgrade"
+      };
+      if (currentTarget.authCookie) headers.cookie = currentTarget.authCookie;
+      for (const key of FORWARDED_WS_HEADERS) {
+        const value = req.headers?.[key];
+        if (typeof value === "string" && value !== "") headers[key] = value;
+      }
+      const handshake = http2.request({
+        hostname: "127.0.0.1",
+        port: currentTarget.port,
+        path: `${REMOTE_STREAM_MUX_PATH}${search}`,
+        headers,
+        agent: false,
+        timeout: WS_HANDSHAKE_TIMEOUT_MS
+      });
+      const cancelHandshake = () => handshake.destroy();
+      clientSocket.once("close", cancelHandshake);
+      handshake.once("close", () => clientSocket.off("close", cancelHandshake));
+      handshake.once("timeout", cancelHandshake);
+      handshake.once("error", () => writeSocketRejection(clientSocket, 502));
+      handshake.once("response", (response) => {
+        response.resume();
+        const status = response.statusCode ?? 502;
+        if (status === 401 && retryAuth && !clientSocket.destroyed) {
+          void refreshProxyTarget(distro, currentTarget).then((freshTarget) => {
+            if (freshTarget === null) writeSocketRejection(clientSocket, status);
+            else connect(freshTarget, false);
+          }).catch(() => writeSocketRejection(clientSocket, 502));
+        } else {
+          writeSocketRejection(clientSocket, status >= 400 ? status : 502);
+        }
+      });
+      handshake.once("upgrade", (response, upstream, upstreamHead) => {
+        clientSocket.off("close", cancelHandshake);
+        if (clientSocket.destroyed) {
+          upstream.destroy();
+          return;
+        }
+        const cleanup = () => {
+          upstream.destroy();
+          clientSocket.destroy();
+        };
+        upstream.setTimeout(0);
+        upstream.setNoDelay(true);
+        clientSocket.setNoDelay?.(true);
+        upstream.once("error", cleanup);
+        clientSocket.once("error", cleanup);
+        upstream.once("close", cleanup);
+        clientSocket.once("close", cleanup);
+        const lines = ["HTTP/1.1 101 Switching Protocols"];
+        for (let i = 0; i < response.rawHeaders.length; i += 2) {
+          const name = response.rawHeaders[i];
+          if (name.toLowerCase() !== "set-cookie") lines.push(`${name}: ${response.rawHeaders[i + 1]}`);
+        }
+        clientSocket.write(`${lines.join("\r\n")}\r
+\r
+`);
+        if (upstreamHead.length > 0) clientSocket.write(upstreamHead);
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      handshake.end();
+    };
+    connect(target, true);
+  }
   ctx.effect(() => {
-    let detach = null;
-    const attach = () => {
-      const webServer = ctx.get("webServer");
-      if (webServer === void 0) {
-        if (detach !== null) {
-          detach();
-          detach = null;
+    let activeWebServer = null;
+    let disposePrefix = null;
+    const clearAllUpgrades = () => {
+      for (const dispose of upgradeDisposers.values()) {
+        try {
+          dispose();
+        } catch {
+        }
+      }
+      upgradeDisposers.clear();
+    };
+    const syncUpgradeRoute = (distro, running) => {
+      const existing = upgradeDisposers.get(distro);
+      if (!running || activeWebServer === null || typeof activeWebServer.registerUpgrade !== "function") {
+        if (existing !== void 0) {
+          upgradeDisposers.delete(distro);
+          try {
+            existing();
+          } catch {
+          }
         }
         return;
       }
-      if (detach !== null) return;
-      const disposeRoute = webServer.register({
-        kind: "exact",
-        path: ROUTE_PATH,
-        handler: async (req, res) => {
-          if (!requestAllowed(req)) {
-            jsonResponse(res, 403, { ok: false, error: "forbidden" });
-            return;
-          }
-          try {
-            if (req.method === "GET") {
-              if (isWindowsController && hostManager.getCachedDistros().length === 0) {
-                await hostManager.listDistros();
-              }
-              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (req.method !== "POST") {
-              jsonResponse(res, 405, { ok: false, error: "method not allowed" });
-              return;
-            }
-            const raw = await readBody(req, 128e3);
-            let payload;
-            try {
-              payload = raw === "" ? {} : JSON.parse(raw);
-            } catch {
-              jsonResponse(res, 400, { ok: false, error: "invalid JSON body" });
-              return;
-            }
-            const action = payload?.action;
-            if (action === "guest-create-workspace" && isGuest) {
-              const targetPath = typeof payload.path === "string" ? payload.path.trim() : "";
-              if (targetPath === "" || !targetPath.startsWith("/")) {
-                jsonResponse(res, 400, { ok: false, error: "Invalid Linux workspace path." });
-                return;
-              }
-              const registry = ctx.get("workspaceRegistry");
-              if (registry === void 0 || typeof registry.create !== "function") {
-                jsonResponse(res, 503, { ok: false, error: "workspaceRegistry unavailable" });
-                return;
-              }
-              const created = await registry.create({ path: targetPath });
-              jsonResponse(res, 200, { ok: true, workspace: { workspaceId: created?.id ?? created?.workspaceId, path: created?.path ?? targetPath } });
-              return;
-            }
-            if (action === "settings") {
-              hostManager.updateSettings(payload?.patch);
-              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (!isWindowsController) {
-              jsonResponse(res, 400, { ok: false, error: "WSL Host management is only available on Windows." });
-              return;
-            }
-            if (action === "refresh") {
-              const distros = await hostManager.listDistros();
-              if (payload?.deep === true) {
-                const hiddenSet = new Set(state.hiddenDistros.map((h) => h.toLowerCase()));
-                const visible = distros.filter((d) => !hiddenSet.has(d.name.toLowerCase()));
-                await Promise.all(visible.map((d) => hostManager.inspectDistro(d.name).catch(() => null)));
-              }
-              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "inspect") {
-              const probe = await hostManager.inspectDistro(payload?.distro);
-              jsonResponse(res, 200, { ok: true, nonce, probe, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "list-dir") {
-              const result = await linuxFs.listLinuxDir(payload?.distro, payload?.path, payload?.showHidden === true);
-              jsonResponse(res, 200, { ...result, nonce });
-              return;
-            }
-            if (action === "mkdir") {
-              const created = await linuxFs.createLinuxDir(payload?.distro, payload?.parentPath, payload?.name);
-              jsonResponse(res, 200, { ok: true, nonce, ...created });
-              return;
-            }
-            if (action === "prepare-workspace") {
-              const distro = payload?.distro;
-              const linuxPath = typeof payload?.linuxPath === "string" && payload.linuxPath.trim() !== "" ? payload.linuxPath.trim() : "/";
-              await linuxFs.wakeDistro(distro);
-              const uncPath = toWslUncPath(distro, linuxPath);
-              state.lastDistro = distro;
-              state.lastPickerTab = "wsl";
-              state.lastPathByDistro[distro] = linuxPath;
-              state.workspaces[uncPath.toLowerCase()] = { distro, linuxPath, uncPath };
-              writeState(state);
-              let remoteSynced = false;
-              const host = hostManager.hostsByDistro.get(distro);
-              if (host?.status === "running") {
-                const synced = await hostManager.registerRemoteWorkspace(distro, linuxPath);
-                remoteSynced = synced.ok === true;
-              }
-              jsonResponse(res, 200, { ok: true, nonce, uncPath, linuxPath, distro, remoteSynced, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "setup-host") {
-              const result = await hostManager.setupDistro(payload?.distro);
-              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "start-host") {
-              const result = await hostManager.startHost(payload?.distro);
-              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "stop-host") {
-              const result = await hostManager.stopHost(payload?.distro);
-              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "restart-host") {
-              const result = await hostManager.restartHost(payload?.distro);
-              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            if (action === "sync-workspace") {
-              const result = await hostManager.registerRemoteWorkspace(payload?.distro, payload?.linuxPath);
-              jsonResponse(res, 200, { ok: result.ok === true, skipped: result.skipped === true, nonce, state: hostManager.snapshot() });
-              return;
-            }
-            jsonResponse(res, 400, { ok: false, error: `unknown action "${String(action)}"` });
-          } catch (error) {
-            jsonResponse(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-          }
-        }
-      });
-      const disposeInject = ctx.on("webserver/index-inject", (table) => {
-        table.push({
-          kind: "global",
-          name: "__DSH_WORKBENCH_WSL_BRIDGE__",
-          value: {
-            endpoint: ROUTE_PATH,
-            nonce,
-            mode: isGuest ? "guest" : isWindowsController ? "controller" : "unsupported",
-            guestDistro
-          }
+      if (existing !== void 0) return;
+      const upgradePath = `${GUEST_PROXY_PREFIX}/${encodeURIComponent(distro)}${REMOTE_STREAM_MUX_PATH}`;
+      try {
+        const dispose = activeWebServer.registerUpgrade({
+          path: upgradePath,
+          handler: (req, socket, head) => proxyUpgradeRequest(distro, req, socket, head)
         });
+        upgradeDisposers.set(distro, dispose);
+      } catch {
+      }
+    };
+    const attach = () => {
+      const webServer = ctx.get("webServer");
+      if (webServer === void 0) {
+        if (disposePrefix !== null) {
+          try {
+            disposePrefix();
+          } catch {
+          }
+          disposePrefix = null;
+        }
+        clearAllUpgrades();
+        activeWebServer = null;
+        return;
+      }
+      if (activeWebServer === webServer && disposePrefix !== null) return;
+      if (disposePrefix !== null) {
+        try {
+          disposePrefix();
+        } catch {
+        }
+        disposePrefix = null;
+      }
+      clearAllUpgrades();
+      activeWebServer = webServer;
+      disposePrefix = webServer.register({
+        kind: "prefix",
+        path: GUEST_PROXY_PREFIX,
+        handler: (req, res) => proxyHttpRequest(webServer, req, res)
       });
-      detach = () => {
-        try {
-          disposeInject();
-        } catch {
+      if (hostManager.hostsByDistro instanceof Map) {
+        for (const [distro, entry] of hostManager.hostsByDistro.entries()) {
+          if (entry?.status === "running") syncUpgradeRoute(distro, true);
         }
-        try {
-          disposeRoute();
-        } catch {
-        }
-      };
+      }
+    };
+    const offHostChange = typeof hostManager.onHostChange === "function" ? hostManager.onHostChange((distro, running) => syncUpgradeRoute(distro, running)) : () => {
     };
     const onService = (name) => {
       if (name === "webServer") attach();
     };
     attach();
-    const off = ctx.on("internal/service", onService);
+    const offService = ctx.on("internal/service", onService);
     return () => {
-      off();
-      if (detach !== null) {
-        detach();
-        detach = null;
+      offHostChange();
+      offService();
+      clearAllUpgrades();
+      if (disposePrefix !== null) {
+        try {
+          disposePrefix();
+        } catch {
+        }
+        disposePrefix = null;
       }
+      activeWebServer = null;
     };
-  }, "dsh-workbench-wsl-bridge: http route");
+  }, "dsh-workbench-wsl-bridge: guest reverse proxy");
 }
 
 // plugins/wsl-bridge/src/host/linux-fs.js
-function createLinuxFs({ assertValidDistro, listDistros }) {
-  async function wakeDistro(distro) {
-    await assertValidDistro(distro);
-    const res = await runWsl(["-d", distro, "--", "true"], { timeoutMs: 2e4 });
-    if (!res.ok) throw new Error(res.err || `Failed to start WSL distro "${distro}".`);
-    await listDistros();
-    return true;
+import { mkdirSync as mkdirSync2, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+function listLocalLinuxDir(rawPath, showHidden = false) {
+  const home = homedir2();
+  const raw = typeof rawPath === "string" ? rawPath.trim() : "";
+  let target;
+  if (raw === "" || raw === "~") target = home;
+  else if (raw.startsWith("~/")) target = join3(home, raw.slice(2));
+  else target = raw;
+  target = resolve2(target);
+  let st;
+  try {
+    st = statSync(target);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : `Not accessible: ${target}`, home };
   }
+  if (!st.isDirectory()) {
+    return { ok: false, error: `Not a directory: ${target}`, home };
+  }
+  let dirEntries;
+  try {
+    dirEntries = readdirSync(target, { withFileTypes: true });
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error), home };
+  }
+  const entries = [];
+  let truncated = false;
+  for (const dirent of dirEntries) {
+    const name = dirent.name;
+    if (!showHidden && name.startsWith(".")) continue;
+    const full = join3(target, name);
+    let isDir = dirent.isDirectory();
+    const isSymlink = dirent.isSymbolicLink();
+    if (!isDir && isSymlink) {
+      try {
+        isDir = statSync(full).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (!isDir) continue;
+    entries.push({
+      name,
+      path: full,
+      isSymlink,
+      hidden: name.startsWith(".")
+    });
+    if (entries.length >= 500) {
+      truncated = true;
+      break;
+    }
+  }
+  entries.sort((a, b) => Number(a.hidden) - Number(b.hidden) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  const parent = target === "/" ? null : dirname2(target);
+  return {
+    ok: true,
+    path: target,
+    parent,
+    home,
+    truncated,
+    entries
+  };
+}
+function createLocalLinuxDir(parentPath, folderName) {
+  const cleanName = String(folderName ?? "").trim();
+  if (cleanName === "" || cleanName === "." || cleanName === ".." || /[/\\\0]/.test(cleanName)) {
+    throw new Error("Invalid folder name.");
+  }
+  const home = homedir2();
+  const rawBase = typeof parentPath === "string" ? parentPath.trim() : "";
+  const base = rawBase === "" || rawBase === "~" ? home : rawBase.startsWith("~/") ? join3(home, rawBase.slice(2)) : rawBase;
+  const target = resolve2(base, cleanName);
+  mkdirSync2(target, { recursive: true });
+  let canonical = target;
+  try {
+    canonical = realpathSync(target);
+  } catch {
+  }
+  return { path: canonical };
+}
+function createLinuxFs({ assertValidDistro, callGuest, isHostRunning }) {
   async function listLinuxDir(distro, rawPath, showHidden = false) {
     await assertValidDistro(distro);
     const targetArg = typeof rawPath === "string" && rawPath.trim() !== "" ? rawPath.trim() : "~";
+    if (typeof isHostRunning === "function" && isHostRunning(distro) && typeof callGuest === "function") {
+      const remote = await callGuest(distro, {
+        action: "guest-list-dir",
+        path: targetArg,
+        showHidden: showHidden === true
+      }, 1e4);
+      if (remote.ok && remote.body !== null && typeof remote.body === "object") {
+        if (remote.body.ok === true) {
+          return {
+            ok: true,
+            distro,
+            path: remote.body.path,
+            parent: remote.body.parent ?? null,
+            home: remote.body.home ?? "~",
+            truncated: remote.body.truncated === true,
+            entries: Array.isArray(remote.body.entries) ? remote.body.entries : [],
+            viaGuestHost: true
+          };
+        }
+        return { ok: false, error: remote.body.error || "Directory not accessible", home: remote.body.home };
+      }
+    }
     const pyScript = `
 import os, json, sys
 raw = sys.argv[1]
@@ -1371,7 +2471,7 @@ done
             home: parsed.home,
             truncated: parsed.truncated === true,
             entries: parsed.entries,
-            uncPath: toWslUncPath(distro, parsed.path)
+            viaGuestHost: false
           };
         }
         return { ok: false, error: parsed.error || "Directory not accessible", home: parsed.home };
@@ -1409,7 +2509,7 @@ done
       home,
       truncated: false,
       entries,
-      uncPath: toWslUncPath(distro, curPath)
+      viaGuestHost: false
     };
   }
   async function createLinuxDir(distro, parentPath, folderName) {
@@ -1419,198 +2519,300 @@ done
       throw new Error("Invalid folder name.");
     }
     const base = typeof parentPath === "string" && parentPath.trim() !== "" ? parentPath.trim() : "~";
+    if (typeof isHostRunning === "function" && isHostRunning(distro) && typeof callGuest === "function") {
+      const remote = await callGuest(distro, {
+        action: "guest-mkdir",
+        parentPath: base,
+        name: cleanName
+      }, 1e4);
+      if (remote.ok && remote.body?.ok === true && typeof remote.body.path === "string") {
+        return { path: remote.body.path, viaGuestHost: true };
+      }
+    }
     const sh = 'base="$1"; name="$2"; [ "$base" = "~" ] && base="$HOME"; target="${base%/}/$name"; mkdir -p -- "$target" && cd "$target" && pwd -P';
     const res = await runWsl(["-d", distro, "--", "sh", "-s", "--", base, cleanName], { timeoutMs: 1e4, stdinText: sh });
     if (!res.ok) throw new Error(res.err || "Failed to create directory.");
     const createdPath = res.out.trim().split("\n").pop() ?? `${base.replace(/\/+$/, "")}/${cleanName}`;
-    return { path: createdPath, uncPath: toWslUncPath(distro, createdPath) };
+    return { path: createdPath, viaGuestHost: false };
   }
-  return { wakeDistro, listLinuxDir, createLinuxDir };
+  return { listLinuxDir, createLinuxDir };
 }
 
-// plugins/wsl-bridge/src/host/routing.js
-function registerWslWorkspaceRouting(ctx, { isWindowsController }) {
+// plugins/wsl-bridge/src/host/http.js
+function registerHttpRoute(ctx, {
+  nonce,
+  guestToken,
+  isGuest,
+  isWindowsController,
+  guestDistro,
+  hostManager,
+  linuxFs
+}) {
+  const requestAllowed = createRequestAllowed({
+    ctx,
+    headerName: "x-dsh-workbench-wsl-bridge",
+    nonce,
+    extraCheck: (req) => {
+      if (!isGuest || guestToken === null) return false;
+      const provided = req.headers["x-dsh-workbench-wsl-token"];
+      return typeof provided === "string" && provided === guestToken;
+    }
+  });
   ctx.effect(() => {
-    if (!isWindowsController) return void 0;
-    let patchedShell = null;
-    let originalExecute = null;
-    const attachShell = () => {
-      const shell = ctx.get("shell");
-      if (shell === void 0 || typeof shell.execute !== "function" || typeof shell.executeArgv !== "function") {
-        if (patchedShell !== null && originalExecute !== null) {
-          patchedShell.execute = originalExecute;
-          patchedShell = null;
-          originalExecute = null;
+    let detach = null;
+    const attach = () => {
+      const webServer = ctx.get("webServer");
+      if (webServer === void 0) {
+        if (detach !== null) {
+          detach();
+          detach = null;
         }
         return;
       }
-      if (patchedShell === shell) return;
-      if (patchedShell !== null && originalExecute !== null) {
-        patchedShell.execute = originalExecute;
-      }
-      patchedShell = shell;
-      originalExecute = shell.execute;
-      shell.execute = async function wslAwareExecute(spec) {
-        const unc = parseWslUncPath(spec?.workdir);
-        if (unc === null) {
-          return originalExecute.call(this, spec);
-        }
-        const rawCmd = String(spec?.command ?? "").replace(/\r\n/g, "\n");
-        const wslSpec = {
-          ...spec,
-          workdir: process.cwd(),
-          env: { ...spec?.env ?? {}, WSL_UTF8: "1" }
-        };
-        const argv = [
-          "wsl.exe",
-          "-d",
-          unc.distro,
-          "--cd",
-          unc.linuxPath,
-          "--",
-          "bash",
-          "-lc",
-          rawCmd
-        ];
-        const ex = await this.executeArgv(wslSpec, argv);
-        const mode = spec?.sandboxPolicy?.mode ?? "danger-full-access";
-        if (typeof ex?.result === "function") {
-          const baseResult = ex.result.bind(ex);
-          let decorated;
-          ex.result = () => {
-            decorated ??= baseResult().then((result) => ({
-              ...result,
-              sandbox: result?.sandbox ?? { mode, denied: false }
-            }));
-            return decorated;
-          };
-        }
-        return ex;
-      };
-    };
-    attachShell();
-    const off = ctx.on("internal/service", (name) => {
-      if (name === "shell") attachShell();
-    });
-    return () => {
-      off();
-      if (patchedShell !== null && originalExecute !== null) {
-        try {
-          patchedShell.execute = originalExecute;
-        } catch {
-        }
-      }
-      patchedShell = null;
-      originalExecute = null;
-    };
-  }, "dsh-workbench-wsl-bridge: shell routing");
-  ctx.effect(() => {
-    if (!isWindowsController) return void 0;
-    let patchedSubprocess = null;
-    let originalSpawnTerminal = null;
-    const attachSubprocess = () => {
-      const subprocess = ctx.get("subprocess");
-      if (subprocess === void 0 || typeof subprocess.spawnTerminal !== "function") {
-        if (patchedSubprocess !== null && originalSpawnTerminal !== null) {
-          patchedSubprocess.spawnTerminal = originalSpawnTerminal;
-          patchedSubprocess = null;
-          originalSpawnTerminal = null;
-        }
-        return;
-      }
-      if (patchedSubprocess === subprocess) return;
-      if (patchedSubprocess !== null && originalSpawnTerminal !== null) {
-        patchedSubprocess.spawnTerminal = originalSpawnTerminal;
-      }
-      patchedSubprocess = subprocess;
-      originalSpawnTerminal = subprocess.spawnTerminal;
-      subprocess.spawnTerminal = function wslAwareSpawnTerminal(spec) {
-        const unc = parseWslUncPath(spec?.cwd);
-        if (unc === null) {
-          return originalSpawnTerminal.call(this, spec);
-        }
-        return originalSpawnTerminal.call(this, {
-          ...spec,
-          argv: ["wsl.exe", "-d", unc.distro, "--cd", unc.linuxPath],
-          cwd: process.cwd(),
-          env: { ...spec?.env ?? {}, WSL_UTF8: "1" }
-        });
-      };
-    };
-    attachSubprocess();
-    const off = ctx.on("internal/service", (name) => {
-      if (name === "subprocess") attachSubprocess();
-    });
-    return () => {
-      off();
-      if (patchedSubprocess !== null && originalSpawnTerminal !== null) {
-        try {
-          patchedSubprocess.spawnTerminal = originalSpawnTerminal;
-        } catch {
-        }
-      }
-      patchedSubprocess = null;
-      originalSpawnTerminal = null;
-    };
-  }, "dsh-workbench-wsl-bridge: terminal routing");
-  ctx.effect(() => {
-    if (!isWindowsController) return void 0;
-    let disposeContext = null;
-    const attachSystemPrompt = () => {
-      const systemPrompt = ctx.get("systemPrompt");
-      if (systemPrompt === void 0 || typeof systemPrompt.context !== "function") {
-        if (disposeContext !== null) {
+      if (detach !== null) return;
+      const disposeRoute = webServer.register({
+        kind: "exact",
+        path: ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!requestAllowed(req)) {
+            jsonResponse(res, 403, { ok: false, error: "forbidden" });
+            return;
+          }
           try {
-            disposeContext();
-          } catch {
-          }
-          disposeContext = null;
-        }
-        return;
-      }
-      if (disposeContext !== null) return;
-      try {
-        disposeContext = systemPrompt.context({
-          name: "dsh-workbench:wsl-workspace",
-          order: 105,
-          required: true,
-          interpolate: false,
-          text: (promptCtx) => {
-            try {
-              const session = promptCtx?.agent?.session;
-              const wd = ctx.get("workingDirectory");
-              const cwd = (session !== void 0 && typeof wd?.get === "function" ? wd.get(session) : null) ?? session?.header?.cwd ?? null;
-              const unc = parseWslUncPath(cwd);
-              if (unc === null) return "";
-              return [
-                `WSL Workspace Environment: This session's workspace is inside WSL distribution "${unc.distro}" at Linux path "${unc.linuxPath}" (Windows UNC path: "${cwd}").`,
-                `Shell tool commands and interactive terminals for this workspace automatically execute natively inside WSL "${unc.distro}" with Linux bash at "${unc.linuxPath}" (not Windows PowerShell).`,
-                `Use Linux bash syntax and Linux paths (e.g. "${unc.linuxPath}") in shell commands.`
-              ].join(" ");
-            } catch {
-              return "";
+            if (req.method === "GET") {
+              if (isWindowsController && hostManager.getCachedDistros().length === 0) {
+                await hostManager.listDistros();
+              }
+              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
+              return;
             }
+            if (req.method !== "POST") {
+              jsonResponse(res, 405, { ok: false, error: "method not allowed" });
+              return;
+            }
+            const raw = await readBody(req, 512e3);
+            let payload;
+            try {
+              payload = raw === "" ? {} : JSON.parse(raw);
+            } catch {
+              jsonResponse(res, 400, { ok: false, error: "invalid JSON body" });
+              return;
+            }
+            const action = payload?.action;
+            if (isGuest && action === "guest-list-dir") {
+              const result = listLocalLinuxDir(payload?.path, payload?.showHidden === true);
+              jsonResponse(res, 200, result);
+              return;
+            }
+            if (isGuest && action === "guest-mkdir") {
+              const created = createLocalLinuxDir(payload?.parentPath, payload?.name);
+              jsonResponse(res, 200, { ok: true, ...created });
+              return;
+            }
+            if (isGuest && action === "guest-create-workspace") {
+              const targetPath = typeof payload.path === "string" ? payload.path.trim() : "";
+              if (targetPath === "" || !targetPath.startsWith("/")) {
+                jsonResponse(res, 400, { ok: false, error: "Invalid Linux workspace path." });
+                return;
+              }
+              const registry = ctx.get("workspaceRegistry");
+              if (registry === void 0 || typeof registry.create !== "function") {
+                jsonResponse(res, 503, { ok: false, error: "workspaceRegistry unavailable" });
+                return;
+              }
+              const title = typeof payload.title === "string" && payload.title.trim() !== "" ? payload.title.trim() : void 0;
+              const created = await registry.create(targetPath, title);
+              jsonResponse(res, 200, {
+                ok: true,
+                workspace: {
+                  workspaceId: created?.workspaceId ?? created?.id ?? null,
+                  path: created?.path ?? targetPath,
+                  title: created?.title ?? workspaceTitleFromPath(created?.path ?? targetPath)
+                }
+              });
+              return;
+            }
+            if (isGuest && action === "guest-delete-workspace") {
+              const workspaceId = typeof payload.workspaceId === "string" ? payload.workspaceId.trim() : "";
+              if (workspaceId === "") {
+                jsonResponse(res, 400, { ok: false, error: "workspaceId is required." });
+                return;
+              }
+              const registry = ctx.get("workspaceRegistry");
+              if (registry === void 0 || typeof registry.delete !== "function") {
+                jsonResponse(res, 503, { ok: false, error: "workspaceRegistry unavailable" });
+                return;
+              }
+              const deleted = await registry.delete(workspaceId);
+              jsonResponse(res, 200, { ok: true, deleted: deleted === true });
+              return;
+            }
+            if (isGuest && action === "guest-list-workspaces") {
+              const registry = ctx.get("workspaceRegistry");
+              if (registry === void 0 || typeof registry.list !== "function") {
+                jsonResponse(res, 503, { ok: false, error: "workspaceRegistry unavailable" });
+                return;
+              }
+              const entities = registry.list() ?? [];
+              const workspaces = entities.map((entity) => ({
+                workspaceId: entity?.workspaceId ?? entity?.id ?? null,
+                path: entity?.path ?? "",
+                title: entity?.title ?? workspaceTitleFromPath(entity?.path ?? ""),
+                sessionIds: Array.isArray(entity?.sessionIds) ? [...entity.sessionIds] : []
+              }));
+              jsonResponse(res, 200, { ok: true, distro: guestDistro, workspaces });
+              return;
+            }
+            if (isGuest && action === "guest-auth-url") {
+              const webServer2 = ctx.get("webServer");
+              const connection = ctx.get("connection");
+              const origin = typeof webServer2?.getOrigin === "function" ? webServer2.getOrigin() : Number.isInteger(webServer2?.port) ? `${webServer2.protocol ?? "http:"}//127.0.0.1:${webServer2.port}` : null;
+              const authUrl = origin !== null && typeof connection?.authenticatedUrl === "function" ? connection.authenticatedUrl(origin) : origin;
+              jsonResponse(res, 200, { ok: authUrl !== null, url: origin, authUrl });
+              return;
+            }
+            if (isGuest && action === "guest-sync-settings") {
+              const result = await applyGuestSettingsSync(ctx, payload?.sections);
+              jsonResponse(res, result.ok ? 200 : 400, result);
+              return;
+            }
+            if (action === "settings") {
+              hostManager.updateSettings(payload?.patch);
+              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (!isWindowsController) {
+              jsonResponse(res, 400, { ok: false, error: "WSL Host management is only available on Windows." });
+              return;
+            }
+            if (action === "refresh") {
+              const distros = await hostManager.listDistros();
+              if (payload?.deep === true) {
+                const hiddenSet = new Set((hostManager.snapshot().settings?.hiddenDistros ?? []).map((h) => h.toLowerCase()));
+                const visible = distros.filter((d) => !hiddenSet.has(d.name.toLowerCase()));
+                await Promise.all(visible.map((d) => hostManager.inspectDistro(d.name).catch(() => null)));
+              }
+              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "inspect") {
+              const probe = await hostManager.inspectDistro(payload?.distro);
+              jsonResponse(res, 200, { ok: true, nonce, probe, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "list-dir") {
+              const result = await linuxFs.listLinuxDir(payload?.distro, payload?.path, payload?.showHidden === true);
+              jsonResponse(res, 200, { ...result, nonce });
+              return;
+            }
+            if (action === "mkdir") {
+              const created = await linuxFs.createLinuxDir(payload?.distro, payload?.parentPath, payload?.name);
+              jsonResponse(res, 200, { ok: true, nonce, ...created });
+              return;
+            }
+            if (action === "add-wsl-workspace") {
+              const result = await hostManager.addWslWorkspace(payload?.distro, payload?.linuxPath);
+              jsonResponse(res, result.ok ? 200 : 500, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "remove-wsl-workspace") {
+              const result = await hostManager.removeWslWorkspace(payload?.distro, {
+                workspaceId: typeof payload?.workspaceId === "string" ? payload.workspaceId : null,
+                path: typeof payload?.path === "string" ? payload.path : null
+              });
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "sync-wsl-snapshot") {
+              hostManager.replaceCachedWorkspaces(payload?.distro, payload?.workspaces, {
+                hasRunningSessions: typeof payload?.hasRunningSessions === "boolean" ? payload.hasRunningSessions : void 0
+              });
+              jsonResponse(res, 200, { ok: true, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "sync-workspaces-from-host") {
+              const result = await hostManager.syncWorkspacesFromGuest(payload?.distro);
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "setup-host") {
+              const result = await hostManager.setupDistro(payload?.distro);
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "start-host") {
+              const result = await hostManager.startHost(payload?.distro);
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "stop-host") {
+              const result = await hostManager.stopHost(payload?.distro);
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "restart-host") {
+              const result = await hostManager.restartHost(payload?.distro);
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "sync-dsh-settings") {
+              const result = typeof payload?.distro === "string" && payload.distro.trim() !== "" ? await hostManager.syncDshSettingsToGuest(payload.distro.trim()) : await hostManager.syncDshSettingsToAllRunning();
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            if (action === "sync-workspace") {
+              const result = await hostManager.registerRemoteWorkspace(payload?.distro, payload?.linuxPath);
+              if (result.ok && result.body?.workspace) {
+                hostManager.upsertCachedWorkspace(payload?.distro, result.body.workspace);
+              }
+              jsonResponse(res, 200, { ok: result.ok === true, skipped: result.skipped === true, nonce, state: hostManager.snapshot() });
+              return;
+            }
+            jsonResponse(res, 400, { ok: false, error: `unknown action "${String(action)}"` });
+          } catch (error) {
+            jsonResponse(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      });
+      const disposeInject = ctx.on("webserver/index-inject", (table) => {
+        table.push({
+          kind: "global",
+          name: "__DSH_WORKBENCH_WSL_BRIDGE__",
+          value: {
+            endpoint: ROUTE_PATH,
+            nonce,
+            mode: isGuest ? "guest" : isWindowsController ? "controller" : "unsupported",
+            guestDistro
           }
         });
-      } catch {
-        disposeContext = null;
-      }
-    };
-    attachSystemPrompt();
-    const off = ctx.on("internal/service", (name) => {
-      if (name === "systemPrompt") attachSystemPrompt();
-    });
-    return () => {
-      off();
-      if (disposeContext !== null) {
+      });
+      detach = () => {
         try {
-          disposeContext();
+          disposeInject();
         } catch {
         }
-        disposeContext = null;
+        try {
+          disposeRoute();
+        } catch {
+        }
+      };
+    };
+    const onService = (name) => {
+      if (name === "webServer") attach();
+    };
+    attach();
+    const off = ctx.on("internal/service", onService);
+    return () => {
+      off();
+      if (detach !== null) {
+        detach();
+        detach = null;
       }
     };
-  }, "dsh-workbench-wsl-bridge: system prompt context");
+  }, "dsh-workbench-wsl-bridge: http route");
+  if (isWindowsController) {
+    registerGuestProxy(ctx, { hostManager });
+  }
 }
 
 // plugins/wsl-bridge/src/host/index.js
@@ -1623,10 +2825,11 @@ function apply(ctx, config) {
   const state = readState(cfg);
   const nonce = randomBytes2(16).toString("hex");
   const guestToken = typeof process.env.DSH_WORKBENCH_WSL_TOKEN === "string" && process.env.DSH_WORKBENCH_WSL_TOKEN !== "" ? process.env.DSH_WORKBENCH_WSL_TOKEN : null;
-  const hostManager = createHostManager({ cfg, state, isWindowsController, isGuest, guestDistro });
+  const hostManager = createHostManager({ ctx, cfg, state, isWindowsController, isGuest, guestDistro });
   const linuxFs = createLinuxFs({
     assertValidDistro: hostManager.assertValidDistro,
-    listDistros: hostManager.listDistros
+    callGuest: hostManager.callGuest,
+    isHostRunning: hostManager.isHostRunning
   });
   registerHttpRoute(ctx, {
     nonce,
@@ -1634,26 +2837,57 @@ function apply(ctx, config) {
     isGuest,
     isWindowsController,
     guestDistro,
-    state,
     hostManager,
     linuxFs
   });
-  registerWslWorkspaceRouting(ctx, { isWindowsController });
   ctx.effect(() => {
+    let disposed = false;
+    let idleTimer = null;
+    let settingsSyncTimer = null;
+    let offSettings = null;
     if (isWindowsController) {
       void (async () => {
         const distros = await hostManager.listDistros();
+        if (disposed) return;
         const hiddenSet = new Set(state.hiddenDistros.map((item) => item.toLowerCase()));
+        const autoConnect = cfg.autoConnectOnBoot !== false;
         for (const item of distros) {
-          if (item.running && !hiddenSet.has(item.name.toLowerCase())) {
+          if (hiddenSet.has(item.name.toLowerCase())) continue;
+          const savedWorkspaces = state.wslWorkspaces?.[item.name];
+          const hasWorkspaces = Array.isArray(savedWorkspaces) && savedWorkspaces.length > 0;
+          if (autoConnect && hasWorkspaces) {
+            void hostManager.startHost(item.name).catch(() => {
+            });
+          } else if (item.running) {
             void hostManager.inspectDistro(item.name).catch(() => {
             });
           }
         }
       })().catch(() => {
       });
+      idleTimer = setInterval(() => {
+        void hostManager.checkIdleHosts().catch(() => {
+        });
+      }, 6e4);
+      if (typeof idleTimer.unref === "function") idleTimer.unref();
+      if (typeof ctx.on === "function") {
+        offSettings = ctx.on("settings/document-updated", (ns) => {
+          if (state.syncDshSettings === false || isExcludedSettingsNamespace(ns)) return;
+          if (settingsSyncTimer !== null) clearTimeout(settingsSyncTimer);
+          settingsSyncTimer = setTimeout(() => {
+            settingsSyncTimer = null;
+            void hostManager.syncDshSettingsToAllRunning().catch(() => {
+            });
+          }, 250);
+          if (typeof settingsSyncTimer.unref === "function") settingsSyncTimer.unref();
+        });
+      }
     }
     return () => {
+      disposed = true;
+      if (idleTimer !== null) clearInterval(idleTimer);
+      if (settingsSyncTimer !== null) clearTimeout(settingsSyncTimer);
+      if (typeof offSettings === "function") offSettings();
       for (const distro of [...hostManager.hostsByDistro.keys()]) {
         void hostManager.stopHost(distro).catch(() => {
         });

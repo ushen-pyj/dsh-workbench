@@ -29,7 +29,7 @@ import {
   updateCommandFor,
   whichSync,
 } from './process.js'
-import { BROKEN_STUB_RE, parseSignInProbe, quickDetect } from './providers.js'
+import { BROKEN_STUB_RE, hasEnvCredential, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
 
 export function createDetectionService(rt, deps = {}) {
   const {
@@ -352,20 +352,23 @@ export function createDetectionService(rt, deps = {}) {
         }
 
         const probeRun = await probePromise
+        const envCredential = (typeof detected.credentialPath === 'string' && detected.credentialPath.startsWith('env:'))
+          || hasEnvCredential(provider)
         if (probeRun !== null) {
           signedIn = parseSignInProbe(probeRun)
-        } else if (discoverRun !== null) {
-          const discoverText = cleanOutput(`${discoverRun.out}\n${discoverRun.err}`)
-          if (!discoverRun.ok && /not (?:signed|logged) in|sign in|log ?in|unauthorized|api[_ ]key|authenticate|no account/i.test(discoverText)) {
-            signedIn = false
-          } else if (discoverRun.ok && discovered.length > 0) {
+          if (signedIn === false && envCredential && inferSignInFromDiscover(discoverRun, discovered) === true) {
             signedIn = true
           }
+        } else if (discoverRun !== null) {
+          signedIn = inferSignInFromDiscover(discoverRun, discovered)
         }
-        if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
+        if (signedIn === false) {
+          discovered = []
+        }
+        if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0 && signedIn !== false) {
           const usageRun = probeRun !== null && sameArgs(provider.probeArgs, provider.quotaArgs)
             ? probeRun
-            : await runCapture(detected.binPath, provider.quotaArgs, 20_000, provider)
+            : await runCapture(detected.binPath, provider.quotaArgs, 30_000, provider)
           if (usageRun.ok) quota = parseQuota(usageRun.out)
         } else if (provider.quotaSource === 'codex-app-server' && signedIn !== false) {
           quota = await fetchCodexQuota(detected.binPath, provider)
@@ -381,14 +384,24 @@ export function createDetectionService(rt, deps = {}) {
       setCachedModels(provider.id, null, discovered)
     }
 
+    const latestCached = probeCache.get(provider.id)
+    const finalQuota = (missing || broken || signedIn === false)
+      ? []
+      : (quota.length > 0 ? quota : (Array.isArray(latestCached?.quota) ? latestCached.quota : []))
+    const finalQuotaUpdatedAt = finalQuota.length > 0
+      ? (quota.length > 0
+        ? Date.now()
+        : (typeof latestCached?.quotaUpdatedAt === 'number' ? latestCached.quotaUpdatedAt : Date.now()))
+      : null
+
     probeCache.set(provider.id, {
       discovered,
       version,
       broken,
       missing,
       signedIn,
-      quota,
-      quotaUpdatedAt: quota.length > 0 ? Date.now() : null,
+      quota: finalQuota,
+      quotaUpdatedAt: finalQuotaUpdatedAt,
       configFastMode,
     })
 
@@ -397,7 +410,7 @@ export function createDetectionService(rt, deps = {}) {
     } else if (!publishedEarly && (discovered.length > 0 || isConnected(provider.route))) {
       emitModelsUpdated(provider.route)
     }
-    return { provider, detected, version, broken, discovered, signedIn, quota }
+    return { provider, detected, version, broken, discovered, signedIn, quota: finalQuota }
   }
 
   function providerSupportsQuota(provider) {
@@ -448,7 +461,7 @@ export function createDetectionService(rt, deps = {}) {
         const binPath = info?.broken ? null : (info?.binPath ?? null)
         if (binPath !== null && info?.signedIn !== false) {
           if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = await services.wslEnv.runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 20_000)
+            const usageRun = await services.wslEnv.runWslCapture(['-d', distro, '--', binPath, ...provider.quotaArgs], 30_000)
             if (usageRun.ok) quota = parseQuota(usageRun.out)
           } else if (provider.quotaSource === 'codex-app-server') {
             quota = await fetchCodexQuota(binPath, provider, distro)
@@ -467,7 +480,7 @@ export function createDetectionService(rt, deps = {}) {
         const binPath = cached?.broken ? null : detected.binPath
         if (binPath !== null && cached?.signedIn !== false) {
           if (Array.isArray(provider.quotaArgs) && provider.quotaArgs.length > 0) {
-            const usageRun = await runCapture(binPath, provider.quotaArgs, 20_000, provider)
+            const usageRun = await runCapture(binPath, provider.quotaArgs, 30_000, provider)
             if (usageRun.ok) quota = parseQuota(usageRun.out)
           } else if (provider.quotaSource === 'codex-app-server') {
             quota = await fetchCodexQuota(binPath, provider)

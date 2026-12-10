@@ -957,8 +957,58 @@ export function BridgePage({ t: tProp }) {
   ])
 }
 
+function patchProviderHiddenModels(state, route, distro, modelId, visible) {
+  const updateList = (list) => (list ?? []).map((provider) => {
+    if (provider.route !== route) return provider
+    const next = new Set(Array.isArray(provider.hiddenModels) ? provider.hiddenModels : [])
+    if (visible) next.delete(modelId)
+    else next.add(modelId)
+    return { ...provider, hiddenModels: [...next] }
+  })
+  if (distro !== null && distro !== undefined) {
+    return {
+      ...state,
+      wslProviders: {
+        ...state.wslProviders,
+        [distro]: updateList(state.wslProviders?.[distro]),
+      },
+    }
+  }
+  return { ...state, providers: updateList(state.providers) }
+}
+
+function replaceProvidersHiddenModels(state, hiddenByRoute) {
+  const updateList = (list) => (list ?? []).map((provider) => {
+    if (!hiddenByRoute.has(provider.route)) return provider
+    return { ...provider, hiddenModels: [...hiddenByRoute.get(provider.route)] }
+  })
+  const nextWsl = {}
+  for (const [distro, list] of Object.entries(state.wslProviders ?? {})) {
+    nextWsl[distro] = updateList(list)
+  }
+  return {
+    ...state,
+    providers: updateList(state.providers),
+    wslProviders: nextWsl,
+  }
+}
+
 export function BridgeFooter({ t }) {
   const [state, setState] = React.useState({ phase: 'loading', providers: [], wslProviders: {} })
+  const [expandedByRoute, setExpandedByRoute] = React.useState({})
+  const [pendingByKey, setPendingByKey] = React.useState({})
+  const [pendingByRoute, setPendingByRoute] = React.useState({})
+  const [bulkPending, setBulkPending] = React.useState(false)
+  const [actionError, setActionError] = React.useState(null)
+  const mountedRef = React.useRef(true)
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   React.useEffect(() => {
     let disposed = false
     void (async () => {
@@ -979,31 +1029,327 @@ export function BridgeFooter({ t }) {
       disposed = true
     }
   }, [])
+
   const connected = [
-    ...state.providers.filter((provider) => provider.connected).map((p) => ({ ...p, label: p.name })),
+    ...state.providers.filter((provider) => provider.connected).map((p) => ({ ...p, label: p.name, distro: null })),
     ...Object.entries(state.wslProviders ?? {}).flatMap(([distro, list]) =>
-      (list ?? []).filter((p) => p.connected).map((p) => ({ ...p, label: `${p.name} (WSL: ${distro})` }))),
+      (list ?? []).filter((p) => p.connected).map((p) => ({ ...p, label: `${p.name} (WSL: ${distro})`, distro }))),
   ]
+
+  const connectedEntries = connected.map((provider) => {
+    const models = provider.availableModels ?? provider.models ?? []
+    const hiddenSet = new Set(Array.isArray(provider.hiddenModels) ? provider.hiddenModels : [])
+    const totalCount = models.length
+    const visibleCount = models.filter((model) => !hiddenSet.has(model.id)).length
+    const toggleable = totalCount > 0 && provider.signedIn !== false
+    return { provider, models, hiddenSet, totalCount, visibleCount, toggleable }
+  })
+
+  const toggleableEntries = connectedEntries.filter((entry) => entry.toggleable)
+  const totalModelsAll = toggleableEntries.reduce((sum, entry) => sum + entry.totalCount, 0)
+  const visibleModelsAll = toggleableEntries.reduce((sum, entry) => sum + entry.visibleCount, 0)
+  const anySinglePending = Object.keys(pendingByKey).length > 0
+  const anyRoutePending = Object.keys(pendingByRoute).length > 0
+  const globalBusy = bulkPending || anyRoutePending || anySinglePending
+
+  const toggleExpand = (route) => {
+    setExpandedByRoute((current) => ({ ...current, [route]: current[route] !== true }))
+  }
+
+  const toggleModel = async (provider, modelId, nextVisible) => {
+    const key = `${provider.route}\0${modelId}`
+    if (bulkPending || pendingByRoute[provider.route] === true || pendingByKey[key] === true) return
+    setPendingByKey((current) => ({ ...current, [key]: true }))
+    setActionError(null)
+    setState((current) => patchProviderHiddenModels(current, provider.route, provider.distro, modelId, nextVisible))
+    try {
+      const payload = {
+        action: 'set-model-visibility',
+        route: provider.route,
+        modelId,
+        visible: nextVisible,
+        ...(provider.distro !== null && provider.distro !== undefined ? { distro: provider.distro } : {}),
+      }
+      const body = await request('POST', payload)
+      if (!mountedRef.current) return
+      if (body?.state !== undefined && body.state !== null) {
+        setState({
+          phase: 'ready',
+          providers: body.state.providers ?? [],
+          wslProviders: body.state.wslProviders ?? {},
+        })
+      }
+    } catch (error) {
+      if (!mountedRef.current) return
+      setState((current) => patchProviderHiddenModels(current, provider.route, provider.distro, modelId, !nextVisible))
+      setActionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (mountedRef.current) {
+        setPendingByKey((current) => {
+          if (!(key in current)) return current
+          const next = { ...current }
+          delete next[key]
+          return next
+        })
+      }
+    }
+  }
+
+  const toggleProviderModels = async (provider, models, nextVisible) => {
+    const routePrefix = `${provider.route}\0`
+    const hasPendingModel = Object.keys(pendingByKey).some((key) => key.startsWith(routePrefix))
+    if (bulkPending || pendingByRoute[provider.route] === true || hasPendingModel || models.length === 0) return
+    const prevHidden = Array.isArray(provider.hiddenModels) ? [...provider.hiddenModels] : []
+    const modelIds = models.map((model) => model.id)
+    const nextHidden = nextVisible ? [] : [...new Set([...prevHidden, ...modelIds])]
+    setPendingByRoute((current) => ({ ...current, [provider.route]: true }))
+    setActionError(null)
+    setState((current) => replaceProvidersHiddenModels(current, new Map([[provider.route, nextHidden]])))
+    try {
+      const payload = {
+        action: 'set-models-visibility',
+        route: provider.route,
+        visible: nextVisible,
+        ...(nextVisible ? {} : { modelIds }),
+        ...(provider.distro !== null && provider.distro !== undefined ? { distro: provider.distro } : {}),
+      }
+      const body = await request('POST', payload)
+      if (!mountedRef.current) return
+      if (body?.state !== undefined && body.state !== null) {
+        setState({
+          phase: 'ready',
+          providers: body.state.providers ?? [],
+          wslProviders: body.state.wslProviders ?? {},
+        })
+      }
+    } catch (error) {
+      if (!mountedRef.current) return
+      setState((current) => replaceProvidersHiddenModels(current, new Map([[provider.route, prevHidden]])))
+      setActionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (mountedRef.current) {
+        setPendingByRoute((current) => {
+          if (!(provider.route in current)) return current
+          const next = { ...current }
+          delete next[provider.route]
+          return next
+        })
+      }
+    }
+  }
+
+  const toggleAllProvidersModels = async (entries, nextVisible) => {
+    if (globalBusy || entries.length === 0) return
+    const prevMap = new Map()
+    const nextMap = new Map()
+    const targets = []
+    for (const { provider, models } of entries) {
+      const prevHidden = Array.isArray(provider.hiddenModels) ? [...provider.hiddenModels] : []
+      const modelIds = models.map((model) => model.id)
+      prevMap.set(provider.route, prevHidden)
+      nextMap.set(provider.route, nextVisible ? [] : [...new Set([...prevHidden, ...modelIds])])
+      targets.push({
+        route: provider.route,
+        ...(provider.distro !== null && provider.distro !== undefined ? { distro: provider.distro } : {}),
+        ...(nextVisible ? {} : { modelIds }),
+      })
+    }
+    setBulkPending(true)
+    setActionError(null)
+    setState((current) => replaceProvidersHiddenModels(current, nextMap))
+    try {
+      const body = await request('POST', {
+        action: 'set-models-visibility',
+        visible: nextVisible,
+        targets,
+      })
+      if (!mountedRef.current) return
+      if (body?.state !== undefined && body.state !== null) {
+        setState({
+          phase: 'ready',
+          providers: body.state.providers ?? [],
+          wslProviders: body.state.wslProviders ?? {},
+        })
+      }
+    } catch (error) {
+      if (!mountedRef.current) return
+      setState((current) => replaceProvidersHiddenModels(current, prevMap))
+      setActionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (mountedRef.current) setBulkPending(false)
+    }
+  }
+
   const body = state.phase === 'loading'
     ? h('div', { className: 'clib-loading', key: 'loading', role: 'status' }, t('readingHost'))
     : state.phase === 'error'
       ? h('div', { className: 'clib-loading', key: 'error', role: 'alert' }, t('loadFailed'))
-      : connected.length === 0
+      : connectedEntries.length === 0
         ? h('div', { className: 'clib-loading', key: 'empty' }, t('modelsEmpty'))
-        : h('div', { className: 'clib-footer-list', key: 'list' }, connected.map((provider) => {
-          const models = provider.availableModels ?? provider.models ?? []
-          return h('div', { className: 'clib-footer-row', key: provider.route }, [
-            h('span', { className: 'clib-footer-provider', key: 'p' }, provider.label),
-            h('span', { className: 'clib-footer-model', key: 'm' },
-              t('modelsCount', { count: models.length })),
+        : h('div', { className: 'clib-footer-list', key: 'list' }, connectedEntries.map(({ provider, models, hiddenSet, totalCount, visibleCount, toggleable }) => {
+          const expanded = expandedByRoute[provider.route] === true
+          const panelId = `clib-footer-models-${provider.route}`
+          const routePrefix = `${provider.route}\0`
+          const hasPendingModel = Object.keys(pendingByKey).some((key) => key.startsWith(routePrefix))
+          const providerBulkBusy = bulkPending || pendingByRoute[provider.route] === true
+          const providerActionBusy = providerBulkBusy || hasPendingModel
+          const countLabel = totalCount === 0 && provider.probed === false
+            ? t('modelsReading')
+            : hiddenSet.size > 0 && visibleCount < totalCount
+              ? t('modelsVisibleCount', { visible: visibleCount, total: totalCount })
+              : t('modelsCount', { count: totalCount })
+
+          const panelBody = totalCount === 0 && provider.probed === false
+            ? h('div', { className: 'clib-hint', key: 'reading', role: 'status', style: { padding: '6px 0' } }, t('modelsReading'))
+            : provider.signedIn === false
+              ? h('div', { className: 'clib-hint', key: 'signin', style: { padding: '6px 0' } }, t('modelsNeedSignIn', { cmd: provider.loginHint ?? provider.name }))
+              : totalCount === 0
+                ? h('div', { className: 'clib-hint', key: 'empty', style: { padding: '6px 0' } }, t('noModels'))
+                : h('div', { className: 'clib-footer-models', key: 'models' }, models.map((model) => {
+                  const visible = !hiddenSet.has(model.id)
+                  const key = `${provider.route}\0${model.id}`
+                  const pending = providerBulkBusy || pendingByKey[key] === true
+                  const display = modelName(model)
+                  const toggleLabel = t(visible ? 'modelToggleHide' : 'modelToggleShow', { name: display })
+                  return h('div', {
+                    className: 'clib-footer-model-row',
+                    key: model.id,
+                    'data-visible': visible ? 'true' : 'false',
+                  }, [
+                    h('div', { className: 'clib-footer-model-info', key: 'info' }, [
+                      h('span', { className: 'clib-footer-model-name', key: 'n' }, display),
+                      display === model.id
+                        ? null
+                        : h('span', { className: 'clib-footer-model-id', key: 'i' }, model.id),
+                    ]),
+                    h('button', {
+                      key: 'switch',
+                      type: 'button',
+                      role: 'switch',
+                      className: 'clib-model-switch',
+                      'aria-checked': visible ? 'true' : 'false',
+                      'aria-label': toggleLabel,
+                      title: toggleLabel,
+                      disabled: pending,
+                      onClick: () => void toggleModel(provider, model.id, !visible),
+                    }, h('span', { className: 'clib-model-switch-thumb', 'aria-hidden': true })),
+                  ])
+                }))
+
+          return h('div', {
+            className: 'clib-footer-group',
+            key: provider.route,
+            'data-expanded': expanded ? 'true' : 'false',
+          }, [
+            h('div', { className: 'clib-footer-group-head', key: 'head' }, [
+              h('button', {
+                key: 'trigger',
+                type: 'button',
+                className: 'clib-footer-trigger',
+                'aria-expanded': expanded ? 'true' : 'false',
+                'aria-controls': panelId,
+                onClick: () => toggleExpand(provider.route),
+              }, [
+                h('span', { className: 'clib-footer-provider', key: 'p' }, provider.label),
+                h('span', { className: 'clib-footer-trigger-meta', key: 'meta' }, [
+                  h('span', { className: 'clib-footer-model', key: 'm' }, countLabel),
+                  h('svg', {
+                    key: 'caret',
+                    className: 'clib-footer-caret',
+                    viewBox: '0 0 12 12',
+                    'aria-hidden': true,
+                    style: { transform: expanded ? 'rotate(180deg)' : 'none' },
+                  }, h('path', {
+                    d: 'M2.5 4.5L6 8l3.5-3.5',
+                    fill: 'none',
+                    stroke: 'currentColor',
+                    strokeWidth: 1.5,
+                    strokeLinecap: 'round',
+                    strokeLinejoin: 'round',
+                  })),
+                ]),
+              ]),
+              toggleable
+                ? h('div', { className: 'clib-footer-group-actions', key: 'actions' }, [
+                  visibleCount < totalCount
+                    ? h('button', {
+                      key: 'show-all',
+                      type: 'button',
+                      className: 'clib-footer-action',
+                      'data-action': 'provider-show-all',
+                      'aria-label': t('providerModelsShowAll', { name: provider.label }),
+                      title: t('providerModelsShowAll', { name: provider.label }),
+                      disabled: providerActionBusy,
+                      onClick: () => void toggleProviderModels(provider, models, true),
+                    }, t('modelsShowAll'))
+                    : null,
+                  visibleCount > 0
+                    ? h('button', {
+                      key: 'hide-all',
+                      type: 'button',
+                      className: 'clib-footer-action',
+                      'data-action': 'provider-hide-all',
+                      'aria-label': t('providerModelsHideAll', { name: provider.label }),
+                      title: t('providerModelsHideAll', { name: provider.label }),
+                      disabled: providerActionBusy,
+                      onClick: () => void toggleProviderModels(provider, models, false),
+                    }, t('modelsHideAll'))
+                    : null,
+                ])
+                : null,
+            ]),
+            expanded
+              ? h('div', {
+                key: 'panel',
+                id: panelId,
+                className: 'clib-footer-panel',
+                role: 'region',
+                'aria-label': provider.label,
+              }, panelBody)
+              : null,
           ])
         }))
   return h('div', { className: 'clib-footer-card' }, [
     h('style', { key: 'style' }, CSS),
     h('div', { className: 'clib-head', key: 'head' }, [
-      h('div', { className: 'clib-title', key: 't' }, t('modelsTitle')),
+      h('div', { className: 'clib-footer-head-row', key: 'row' }, [
+        h('div', { className: 'clib-title', key: 't' }, t('modelsTitle')),
+        state.phase === 'ready' && toggleableEntries.length > 1 && totalModelsAll > 0
+          ? h('div', { className: 'clib-footer-head-actions', key: 'actions' }, [
+            visibleModelsAll < totalModelsAll
+              ? h('button', {
+                key: 'show-all',
+                type: 'button',
+                className: 'clib-footer-action',
+                'data-action': 'all-show-all',
+                'aria-label': t('allCliModelsShowAll'),
+                title: t('allCliModelsShowAll'),
+                disabled: globalBusy,
+                onClick: () => void toggleAllProvidersModels(toggleableEntries, true),
+              }, t('modelsShowAll'))
+              : null,
+            visibleModelsAll > 0
+              ? h('button', {
+                key: 'hide-all',
+                type: 'button',
+                className: 'clib-footer-action',
+                'data-action': 'all-hide-all',
+                'aria-label': t('allCliModelsHideAll'),
+                title: t('allCliModelsHideAll'),
+                disabled: globalBusy,
+                onClick: () => void toggleAllProvidersModels(toggleableEntries, false),
+              }, t('modelsHideAll'))
+              : null,
+          ])
+          : null,
+      ]),
       h('div', { className: 'clib-desc', key: 'd' }, t('modelsDesc')),
     ]),
+    actionError !== null
+      ? h('div', { className: 'clib-error', key: 'actionerr', role: 'alert', title: actionError }, [
+        h('div', { key: 'm' }, t('saveFailed')),
+      ])
+      : null,
     body,
   ])
 }

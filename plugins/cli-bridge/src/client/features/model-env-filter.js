@@ -1,4 +1,4 @@
-import { envFilterEnabled } from '../api.js'
+import { envFilterEnabled, registerStateSync } from '../api.js'
 
 /** Normalize a WSL distro name to the route slug used by the Host half. */
 export function wslDistroSlug(distro) {
@@ -522,13 +522,33 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
   }
 }
 
+function hiddenModelsFingerprint(bridgeState) {
+  if (bridgeState === null || typeof bridgeState !== 'object') return null
+  const entries = []
+  const collect = (list) => {
+    if (!Array.isArray(list)) return
+    for (const provider of list) {
+      if (typeof provider?.route !== 'string') continue
+      const hidden = Array.isArray(provider.hiddenModels)
+        ? [...provider.hiddenModels].filter((id) => typeof id === 'string').sort()
+        : []
+      entries.push(`${provider.route}:${hidden.join(',')}`)
+    }
+  }
+  collect(bridgeState.providers)
+  if (bridgeState.wslProviders !== null && typeof bridgeState.wslProviders === 'object') {
+    for (const list of Object.values(bridgeState.wslProviders)) collect(list)
+  }
+  entries.sort()
+  return entries.join('|')
+}
+
 /**
  * Install the per-Session filter once the model-directory service exists.
  * Both services are optional here: a composition without model selection
  * simply never calls the patch.
  */
 export function installModelEnvironmentFilter(context) {
-  if (!envFilterEnabled) return
   try {
     let workspacesService
     const metaWatchers = new Set()
@@ -537,26 +557,28 @@ export function installModelEnvironmentFilter(context) {
         try { watcher() } catch { /* ignore */ }
       }
     }
-    try {
-      context.inject(['workspaces'], (wsScope) => {
-        const ws = wsScope.get('workspaces')
-        workspacesService = ws
-        notifyMetaWatchers()
-        let unsubWs
-        try {
-          unsubWs = ws?.list?.subscribe?.(notifyMetaWatchers)
-        } catch {
-          unsubWs = undefined
-        }
-        wsScope.effect(() => () => {
-          if (typeof unsubWs === 'function') {
-            try { unsubWs() } catch { /* ignore */ }
+    if (envFilterEnabled) {
+      try {
+        context.inject(['workspaces'], (wsScope) => {
+          const ws = wsScope.get('workspaces')
+          workspacesService = ws
+          notifyMetaWatchers()
+          let unsubWs
+          try {
+            unsubWs = ws?.list?.subscribe?.(notifyMetaWatchers)
+          } catch {
+            unsubWs = undefined
           }
-          if (workspacesService === ws) workspacesService = undefined
+          wsScope.effect(() => () => {
+            if (typeof unsubWs === 'function') {
+              try { unsubWs() } catch { /* ignore */ }
+            }
+            if (workspacesService === ws) workspacesService = undefined
+          })
         })
-      })
-    } catch {
-      /* workspaces service is optional */
+      } catch {
+        /* workspaces service is optional */
+      }
     }
 
     context.inject(['modelDirectories', 'sessions'], (scope) => {
@@ -564,8 +586,80 @@ export function installModelEnvironmentFilter(context) {
         const resolver = scope.get('modelDirectories')
         const sessions = scope.get('sessions')
         if (resolver === undefined || typeof resolver.directoryFor !== 'function') return
-        seedPrefsFromSessionList(sessions)
         const rawResolver = resolver[Symbol.for('cordis.original')] ?? resolver
+        const trackedRefs = new Set()
+        const trackDirectory = (directory) => {
+          if (directory === null || directory === undefined) return
+          if (typeof WeakRef === 'function') {
+            for (const ref of trackedRefs) {
+              const value = ref.deref()
+              if (value === undefined) trackedRefs.delete(ref)
+              else if (value === directory) return
+            }
+            trackedRefs.add(new WeakRef(directory))
+          } else {
+            trackedRefs.add(directory)
+          }
+        }
+        const collectLiveDirectories = () => {
+          const dirs = new Set()
+          for (const entry of trackedRefs) {
+            if (typeof WeakRef === 'function' && entry instanceof WeakRef) {
+              const value = entry.deref()
+              if (value === undefined) trackedRefs.delete(entry)
+              else dirs.add(value)
+            } else if (entry !== null && entry !== undefined) {
+              dirs.add(entry)
+            }
+          }
+          try {
+            const liveDirs = rawResolver?.live?.directories?.values
+            if (liveDirs !== undefined && typeof liveDirs[Symbol.iterator] === 'function') {
+              for (const dir of liveDirs) {
+                if (dir !== null && dir !== undefined) dirs.add(dir)
+              }
+            }
+          } catch {
+            /* private field layout changed */
+          }
+          try {
+            const byId = sessions?.list?.getSnapshot?.()?.byId ?? {}
+            for (const id of Object.keys(byId)) {
+              if (sessions?.scope?.(id) === undefined || sessions?.binding?.(id) === undefined) continue
+              try {
+                const dir = resolver.directoryFor(id)
+                if (dir !== null && dir !== undefined) dirs.add(dir)
+              } catch { /* ignore */ }
+            }
+          } catch {
+            /* ignore */
+          }
+          return dirs
+        }
+        let lastHiddenFp = null
+        const unsubVisibilitySync = registerStateSync((bridgeState) => {
+          const nextFp = hiddenModelsFingerprint(bridgeState)
+          if (nextFp === null) return
+          if (lastHiddenFp === null) {
+            lastHiddenFp = nextFp
+            return
+          }
+          if (nextFp === lastHiddenFp) return
+          lastHiddenFp = nextFp
+          for (const dir of collectLiveDirectories()) {
+            try { void dir.load?.().catch?.(() => {}) } catch { /* ignore */ }
+          }
+        })
+
+        if (!envFilterEnabled) {
+          scope.effect(() => () => {
+            unsubVisibilitySync()
+            trackedRefs.clear()
+          })
+          return
+        }
+
+        seedPrefsFromSessionList(sessions)
         const getWorkspaces = () => workspacesService ?? scope.get('workspaces')
         const original = rawResolver.directoryFor
         const hasOwnOriginal = Object.prototype.hasOwnProperty.call(rawResolver, 'directoryFor')
@@ -577,6 +671,7 @@ export function installModelEnvironmentFilter(context) {
             if (directory === undefined || directory === null || typeof id !== 'string' || id === '') return
             if (wrapped.has(directory)) return
             wrapped.add(directory)
+            trackDirectory(directory)
             const already = directory.store?.__dshWorkbenchEnvFilter === true
             wrapDirectory(directory, id, sessions, getWorkspaces, metaWatchers)
             if (!already) {
@@ -606,6 +701,7 @@ export function installModelEnvironmentFilter(context) {
         const patched = function directoryFor(sessionId) {
           const directory = original.call(this, sessionId)
           try {
+            trackDirectory(directory)
             wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers)
           } catch {
             /* leave that directory unfiltered */
@@ -616,6 +712,8 @@ export function installModelEnvironmentFilter(context) {
           rawResolver.directoryFor = patched
           wrapExisting()
           return () => {
+            unsubVisibilitySync()
+            trackedRefs.clear()
             if (rawResolver.directoryFor === patched) {
               if (hasOwnOriginal) rawResolver.directoryFor = original
               else delete rawResolver.directoryFor

@@ -17,12 +17,12 @@ export const MODELS_CACHE_FILE = join(process.env.DSH_HOME ?? join(homedir(), '.
 export const ROUTE_PATH = '/plugin/dsh-workbench/cli-bridge'
 
 /**
- * A vendor CLI is a full agent: a real coding request can take many minutes and
- * dozens of steps, so the default hard limit is generous. The provider's own
- * `--print-timeout` ends the turn just before this, which keeps the CLI in
- * control of its own shutdown.
+ * A vendor CLI is a full agent: a real coding request can run for an arbitrary
+ * duration and dozens of steps, and the user can stop it at any time from DSH
+ * (which aborts via `AbortSignal` and kills the subprocess). `0` disables any
+ * per-turn hard timeout by default; users can still set a positive `config.timeoutMs`.
  */
-export const DEFAULT_TIMEOUT_MS = 30 * 60_000
+export const DEFAULT_TIMEOUT_MS = 0
 export const INSTALL_TIMEOUT_MS = 5 * 60_000
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 export const DEFAULT_MAX_TOKENS = 32_000

@@ -5,7 +5,7 @@
 #     - id: dsh-workbench-cli-bridge
 #       name: '@dsh-workbench/cli-bridge'
 #       config:
-#         timeoutMs: 1800000         # per-request CLI timeout (30 min; a CLI agent can run long)
+#         timeoutMs: 0               # per-request CLI timeout in ms (0 = no timeout; stop from DSH UI)
 #         maxPromptChars: 120000     # transcript characters sent to the CLI
 #         contextWindow: 200000      # advertised context window
 #         maxOutputTokens: 32000     # advertised output cap

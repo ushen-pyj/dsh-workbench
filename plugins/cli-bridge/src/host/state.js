@@ -5,11 +5,35 @@ import { MODELS_CACHE_FILE, ROUTE_PREFIX, STATE_FILE } from './constants.js'
 import { isDefaultModel } from './process.js'
 import { BUILTIN } from './providers.js'
 
-/** The plugin's own durable state: which local & WSL routes the user connected, plus per-route fast mode. */
-export function readState() {
+/** Sanitize a list of hidden model ids into a deduplicated, JSON-safe string array. */
+export function sanitizeHiddenModelsList(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (id === '' || isDefaultModel(id) || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+/** The plugin's own durable state: which local & WSL routes the user connected, fast mode, and hidden models. */
+export function readState(filePath = STATE_FILE) {
   const knownIds = new Set(BUILTIN.map((provider) => provider.id))
   const knownRoutes = new Set(BUILTIN.map((provider) => `${ROUTE_PREFIX}${provider.id}`))
   const fastCapableIds = new Set(BUILTIN.filter((provider) => provider.supportsFastMode === true).map((provider) => provider.id))
+  const isKnownOrWslRoute = (route) => {
+    if (typeof route !== 'string' || !route.startsWith(ROUTE_PREFIX)) return false
+    if (knownRoutes.has(route)) return true
+    if (!route.startsWith(`${ROUTE_PREFIX}wsl-`)) return false
+    for (const id of knownIds) {
+      if (route.endsWith(`-${id}`)) return true
+    }
+    return false
+  }
   const isFastRoute = (route) => {
     if (typeof route !== 'string' || !route.startsWith(ROUTE_PREFIX)) return false
     for (const id of fastCapableIds) {
@@ -18,8 +42,8 @@ export function readState() {
     }
     return false
   }
-  const raw = readJson(STATE_FILE)
-  const state = { connected: {}, wslConnected: {}, fastMode: {} }
+  const raw = readJson(filePath)
+  const state = { connected: {}, wslConnected: {}, fastMode: {}, hiddenModels: {} }
   const connected = raw?.connected
   if (connected !== null && typeof connected === 'object') {
     for (const [route, value] of Object.entries(connected)) {
@@ -43,13 +67,21 @@ export function readState() {
       if (typeof value === 'boolean' && isFastRoute(route)) state.fastMode[route] = value
     }
   }
+  const hiddenModels = raw?.hiddenModels
+  if (hiddenModels !== null && typeof hiddenModels === 'object') {
+    for (const [route, list] of Object.entries(hiddenModels)) {
+      if (!isKnownOrWslRoute(route)) continue
+      const clean = sanitizeHiddenModelsList(list)
+      if (clean.length > 0) state.hiddenModels[route] = clean
+    }
+  }
   return state
 }
 
-export function writeState(state) {
+export function writeState(state, filePath = STATE_FILE) {
   try {
-    mkdirSync(join(STATE_FILE, '..'), { recursive: true })
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8')
+    mkdirSync(join(filePath, '..'), { recursive: true })
+    writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8')
     return true
   } catch {
     return false

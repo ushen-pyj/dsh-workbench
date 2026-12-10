@@ -52,10 +52,19 @@ function createNonceTransport({
     return raw !== null && typeof raw === "object" ? raw : {};
   })();
   let requestNonce = typeof bootInfo2.nonce === "string" ? bootInfo2.nonce : null;
+  function resolveEndpointUrl() {
+    if (typeof routePath === "string" && routePath.startsWith("/") && typeof document !== "undefined" && typeof document?.baseURI === "string" && document.baseURI !== "") {
+      try {
+        return new URL(routePath.replace(/^\/+/, ""), document.baseURI).href;
+      } catch {
+      }
+    }
+    return routePath;
+  }
   async function send2(method, payload, nonce) {
     const headers = { [headerName]: nonce ?? "", accept: "application/json" };
     if (method === "POST") headers["content-type"] = "application/json";
-    return fetch(routePath, {
+    return fetch(resolveEndpointUrl(), {
       method,
       headers,
       credentials: "same-origin",
@@ -426,7 +435,7 @@ function syncQuotaFromState(hostState) {
       if (provider === null || typeof provider !== "object" || typeof provider.route !== "string") continue;
       const prev = nextByRoute[provider.route];
       const nextRows = Array.isArray(provider.quota) ? provider.quota : Array.isArray(prev?.quota) ? prev.quota : [];
-      const supportsQuota = provider.supportsQuota === true || nextRows.length > 0 || provider.id === "codex" || provider.id === "antigravity";
+      const supportsQuota = provider.supportsQuota === true || nextRows.length > 0 || provider.id === "codex" || provider.id === "antigravity" || provider.id === "grok";
       nextByRoute[provider.route] = {
         id: provider.id,
         name: provider.name,
@@ -925,7 +934,7 @@ function QuotaBlock({ quota, t, now }) {
 }
 
 // plugins/cli-bridge/src/client/styles/settings.css
-var settings_default = '.clib-page { display: flex; flex-direction: column; gap: 14px; max-width: 760px; }\n.clib-head { display: flex; flex-direction: column; gap: 6px; }\n.clib-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.clib-desc { margin: 0; font-size: 14px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.clib-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n.clib-count { font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.clib-list { display: flex; flex-direction: column; gap: 10px; }\n.clib-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.clib-card[data-connected="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 40%, var(--dsw-alias-border-l2)); }\n.clib-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.clib-card-head[data-expandable="true"] { cursor: pointer; }\n.clib-card-head .clib-card-top { flex: 1; min-width: 0; }\n.clib-card-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px; }\n.clib-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .clib-card-head[data-expandable="true"]:hover .clib-expand-btn,\n  .clib-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.clib-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.clib-card-body {\n  display: flex; flex-direction: column; gap: 10px;\n  padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.clib-id { display: flex; align-items: center; gap: 8px; min-width: 0; }\n.clib-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.clib-dot[data-status="found"] { background: var(--dsw-alias-state-warn-primary); }\n.clib-dot[data-status="ready"] { background: var(--dsw-alias-state-success-primary); }\n.clib-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-vendor-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 1px; }\n.clib-vendor { font-size: 12.5px; color: var(--dsw-alias-label-secondary); }\n.clib-version {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary); opacity: .85;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.clib-side { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; }\n.clib-notice {\n  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;\n  font-size: 12.5px; line-height: 1.45;\n  padding: 8px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  overflow-wrap: anywhere;\n}\n.clib-notice[data-tone="success"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-success-primary);\n}\n.clib-notice[data-tone="warn"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-warn-primary);\n}\n.clib-notice[data-tone="error"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-error-primary);\n}\n.clib-notice-close {\n  flex: none; border: none; background: transparent; color: inherit; opacity: .7;\n  cursor: pointer; font: inherit; font-size: 14px; line-height: 1; padding: 0 2px;\n}\n@media (hover: hover) { .clib-notice-close:hover { opacity: 1; } }\n.clib-notice-close:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 4px; }\n.clib-notice-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }\n.clib-login-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.clib-login-cmd {\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.35;\n  padding: 4px 8px; border-radius: 6px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  color: var(--dsw-alias-label-primary);\n  user-select: all; overflow-wrap: anywhere;\n}\n.clib-login-wait { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }\n.clib-pill {\n  font-size: 11.5px; padding: 2px 9px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary);\n}\n.clib-pill[data-on="true"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l1));\n}\n.clib-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.clib-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n@media (hover: hover) { .clib-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.clib-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-btn:disabled { opacity: .55; cursor: default; }\n.clib-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.clib-select {\n  display: flex; align-items: center; gap: 8px; width: 100%;\n  font: inherit; font-size: 12.5px; text-align: left;\n  padding: 7px 10px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n@media (hover: hover) { .clib-select:hover { border-color: var(--dsw-alias-brand-primary); } }\n.clib-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-select-label { color: var(--dsw-alias-label-secondary); }\n.clib-select-count {\n  font-size: 11.5px; padding: 1px 7px; border-radius: 999px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n}\n.clib-select-caret { margin-left: auto; width: 10px; height: 10px; color: var(--dsw-alias-label-secondary); }\n.clib-picker { display: flex; flex-direction: column; gap: 8px; }\n.clib-models {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));\n  gap: 4px; padding: 2px;\n}\n.clib-model { display: flex; flex-direction: column; gap: 1px; padding: 3px 6px; border-radius: 6px; }\n.clib-model-name { font-size: 12.5px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.clib-model-id { font-size: 11px; color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }\n.clib-hint { font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.clib-quota {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  border-radius: 10px;\n  padding: 2px 12px;\n}\n.clib-quota-scope { font-size: 11px; letter-spacing: .04em; color: var(--dsw-alias-label-secondary); padding-top: 8px; }\n.clib-quota-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 0; }\n.clib-quota-row + .clib-quota-row { border-top: 1px solid var(--dsw-alias-border-l1); }\n.clib-quota-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }\n.clib-quota-label { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-quota-detail { font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }\n.clib-quota-meter { display: flex; align-items: center; gap: 10px; flex: none; }\n.clib-quota-percent { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }\n.clib-ring { display: block; }\n.clib-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 10px; padding: 10px 12px;\n  display: flex; flex-direction: column; gap: 8px; align-items: flex-start;\n}\n.clib-loading { font-size: 12.5px; color: var(--dsw-alias-label-secondary); }\n.clib-detail {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.clib-caps { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 3px; }\n.clib-cap {\n  font-size: 10.5px; line-height: 15px; padding: 0 6px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.clib-cap[data-accent="true"] {\n  color: var(--dsw-alias-brand-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l2));\n}\n.clib-hint { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }\n.clib-ext {\n  display: flex; flex-direction: column; gap: 8px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 8px 10px;\n}\n.clib-ext-group { display: flex; flex-direction: column; gap: 3px; margin-top: 8px; }\n.clib-ext-title { font-size: 11.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-ext-list { display: flex; flex-direction: column; gap: 2px; }\n.clib-ext-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; }\n.clib-ext-name { color: var(--dsw-alias-label-primary); }\n.clib-ext-desc { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-secondary); }\n.clib-footer-card {\n  margin-top: 14px; border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1); border-radius: 12px; padding: 12px 14px;\n  display: flex; flex-direction: column; gap: 8px; max-width: 760px;\n}\n.clib-footer-list { display: flex; flex-direction: column; gap: 6px; }\n.clib-footer-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; font-size: 12.5px; }\n.clib-footer-provider { font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-footer-model { color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }\n.clib-env-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.clib-env-tab {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n@media (hover: hover) { .clib-env-tab:hover { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); } }\n.clib-env-tab[data-active="true"] {\n  border-color: var(--dsw-alias-brand-primary);\n  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--dsw-alias-bg-layer-2));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.clib-env-badge {\n  font-size: 11px; padding: 1px 7px; border-radius: 999px;\n  color: #10B981;\n  background: color-mix(in srgb, #10B981 14%, transparent);\n  border: 1px solid color-mix(in srgb, #10B981 36%, transparent);\n}\n.clib-env-note {\n  font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary);\n  padding: 8px 11px; border-radius: 9px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n}\n';
+var settings_default = '.clib-page { display: flex; flex-direction: column; gap: 14px; max-width: 760px; }\n.clib-head { display: flex; flex-direction: column; gap: 6px; }\n.clib-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.clib-desc { margin: 0; font-size: 14px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.clib-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n.clib-count { font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.clib-list { display: flex; flex-direction: column; gap: 10px; }\n.clib-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.clib-card[data-connected="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 40%, var(--dsw-alias-border-l2)); }\n.clib-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.clib-card-head[data-expandable="true"] { cursor: pointer; }\n.clib-card-head .clib-card-top { flex: 1; min-width: 0; }\n.clib-card-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px; }\n.clib-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .clib-card-head[data-expandable="true"]:hover .clib-expand-btn,\n  .clib-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.clib-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.clib-card-body {\n  display: flex; flex-direction: column; gap: 10px;\n  padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.clib-id { display: flex; align-items: center; gap: 8px; min-width: 0; }\n.clib-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.clib-dot[data-status="found"] { background: var(--dsw-alias-state-warn-primary); }\n.clib-dot[data-status="ready"] { background: var(--dsw-alias-state-success-primary); }\n.clib-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-vendor-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 1px; }\n.clib-vendor { font-size: 12.5px; color: var(--dsw-alias-label-secondary); }\n.clib-version {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary); opacity: .85;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.clib-side { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; }\n.clib-notice {\n  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;\n  font-size: 12.5px; line-height: 1.45;\n  padding: 8px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  overflow-wrap: anywhere;\n}\n.clib-notice[data-tone="success"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-success-primary);\n}\n.clib-notice[data-tone="warn"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-warn-primary);\n}\n.clib-notice[data-tone="error"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n  color: var(--dsw-alias-state-error-primary);\n}\n.clib-notice-close {\n  flex: none; border: none; background: transparent; color: inherit; opacity: .7;\n  cursor: pointer; font: inherit; font-size: 14px; line-height: 1; padding: 0 2px;\n}\n@media (hover: hover) { .clib-notice-close:hover { opacity: 1; } }\n.clib-notice-close:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 4px; }\n.clib-notice-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }\n.clib-login-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.clib-login-cmd {\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.35;\n  padding: 4px 8px; border-radius: 6px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  color: var(--dsw-alias-label-primary);\n  user-select: all; overflow-wrap: anywhere;\n}\n.clib-login-wait { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }\n.clib-pill {\n  font-size: 11.5px; padding: 2px 9px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary);\n}\n.clib-pill[data-on="true"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l1));\n}\n.clib-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.clib-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n@media (hover: hover) { .clib-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.clib-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-btn:disabled { opacity: .55; cursor: default; }\n.clib-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.clib-select {\n  display: flex; align-items: center; gap: 8px; width: 100%;\n  font: inherit; font-size: 12.5px; text-align: left;\n  padding: 7px 10px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n@media (hover: hover) { .clib-select:hover { border-color: var(--dsw-alias-brand-primary); } }\n.clib-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-select-label { color: var(--dsw-alias-label-secondary); }\n.clib-select-count {\n  font-size: 11.5px; padding: 1px 7px; border-radius: 999px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n}\n.clib-select-caret { margin-left: auto; width: 10px; height: 10px; color: var(--dsw-alias-label-secondary); }\n.clib-picker { display: flex; flex-direction: column; gap: 8px; }\n.clib-models {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));\n  gap: 4px; padding: 2px;\n}\n.clib-model { display: flex; flex-direction: column; gap: 1px; padding: 3px 6px; border-radius: 6px; }\n.clib-model-name { font-size: 12.5px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.clib-model-id { font-size: 11px; color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }\n.clib-hint { font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.clib-quota {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  border-radius: 10px;\n  padding: 2px 12px;\n}\n.clib-quota-scope { font-size: 11px; letter-spacing: .04em; color: var(--dsw-alias-label-secondary); padding-top: 8px; }\n.clib-quota-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 0; }\n.clib-quota-row + .clib-quota-row { border-top: 1px solid var(--dsw-alias-border-l1); }\n.clib-quota-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }\n.clib-quota-label { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-quota-detail { font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }\n.clib-quota-meter { display: flex; align-items: center; gap: 10px; flex: none; }\n.clib-quota-percent { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }\n.clib-ring { display: block; }\n.clib-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 10px; padding: 10px 12px;\n  display: flex; flex-direction: column; gap: 8px; align-items: flex-start;\n}\n.clib-loading { font-size: 12.5px; color: var(--dsw-alias-label-secondary); }\n.clib-detail {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.clib-caps { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 3px; }\n.clib-cap {\n  font-size: 10.5px; line-height: 15px; padding: 0 6px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.clib-cap[data-accent="true"] {\n  color: var(--dsw-alias-brand-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l2));\n}\n.clib-hint { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }\n.clib-ext {\n  display: flex; flex-direction: column; gap: 8px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 8px 10px;\n}\n.clib-ext-group { display: flex; flex-direction: column; gap: 3px; margin-top: 8px; }\n.clib-ext-title { font-size: 11.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-ext-list { display: flex; flex-direction: column; gap: 2px; }\n.clib-ext-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; }\n.clib-ext-name { color: var(--dsw-alias-label-primary); }\n.clib-ext-desc { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-secondary); }\n.clib-footer-card {\n  margin-top: 14px; border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1); border-radius: 12px; padding: 12px 14px;\n  display: flex; flex-direction: column; gap: 10px; max-width: 760px;\n}\n.clib-footer-head-row {\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.clib-footer-head-actions {\n  display: inline-flex; align-items: center; gap: 6px; flex: none;\n}\n.clib-footer-list { display: flex; flex-direction: column; gap: 8px; }\n.clib-footer-group {\n  border: 1px solid var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-bg-layer-2);\n  border-radius: 10px;\n  overflow: hidden;\n}\n.clib-footer-group-head {\n  display: flex; align-items: center; gap: 4px;\n}\n.clib-footer-trigger {\n  flex: 1; min-width: 0; width: 100%;\n  display: flex; align-items: center; justify-content: space-between; gap: 10px;\n  padding: 9px 12px; border: none; background: transparent; cursor: pointer;\n  font: inherit; font-size: 13px; text-align: left; color: var(--dsw-alias-label-primary);\n  transition: background .12s ease;\n}\n@media (hover: hover) {\n  .clib-footer-trigger:hover { background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent)); }\n}\n.clib-footer-trigger:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }\n.clib-footer-group-actions {\n  display: inline-flex; align-items: center; gap: 5px; flex: none; padding-right: 10px;\n}\n.clib-footer-action {\n  flex: none; font: inherit; font-size: 11.5px; line-height: 1;\n  padding: 5px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  color: var(--dsw-alias-label-secondary);\n  transition: border-color .12s ease, color .12s ease, background .12s ease;\n}\n.clib-footer-head-actions .clib-footer-action {\n  background: var(--dsw-alias-bg-layer-2);\n}\n@media (hover: hover) {\n  .clib-footer-action:hover:not(:disabled) {\n    border-color: var(--dsw-alias-brand-primary);\n    color: var(--dsw-alias-label-primary);\n  }\n}\n.clib-footer-action:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }\n.clib-footer-action:disabled { opacity: .5; cursor: default; }\n.clib-footer-trigger-meta { display: inline-flex; align-items: center; gap: 8px; flex: none; }\n.clib-footer-caret { width: 12px; height: 12px; color: var(--dsw-alias-label-secondary); transition: transform .15s ease; }\n.clib-footer-provider { font-weight: 600; color: var(--dsw-alias-label-primary); }\n.clib-footer-model { font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }\n.clib-footer-panel {\n  border-top: 1px solid var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-bg-layer-1);\n  padding: 4px 12px 6px;\n}\n.clib-footer-models { display: flex; flex-direction: column; }\n.clib-footer-model-row {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 7px 0;\n}\n.clib-footer-model-row + .clib-footer-model-row { border-top: 1px solid var(--dsw-alias-border-l1); }\n.clib-footer-model-info {\n  display: flex; flex-direction: column; gap: 1px; min-width: 0;\n  transition: opacity .14s ease;\n}\n.clib-footer-model-row[data-visible="false"] .clib-footer-model-info { opacity: .52; }\n.clib-footer-model-name { font-size: 13px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }\n.clib-footer-model-id {\n  font-size: 11px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.clib-model-switch {\n  position: relative;\n  flex: none;\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  width: 32px;\n  height: 18px;\n  padding: 2px;\n  border: none;\n  border-radius: 999px;\n  background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.35));\n  cursor: pointer;\n  outline: none;\n  transition: background 140ms ease;\n}\n.clib-model-switch[aria-checked="true"] { background: var(--dsw-alias-brand-primary); }\n.clib-model-switch:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.clib-model-switch:disabled { opacity: .55; cursor: default; }\n.clib-model-switch-thumb {\n  display: block;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: #fff;\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);\n  transform: translateX(0);\n  transition: transform 140ms ease;\n}\n.clib-model-switch[aria-checked="true"] .clib-model-switch-thumb { transform: translateX(14px); }\n.clib-env-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.clib-env-tab {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n@media (hover: hover) { .clib-env-tab:hover { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); } }\n.clib-env-tab[data-active="true"] {\n  border-color: var(--dsw-alias-brand-primary);\n  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--dsw-alias-bg-layer-2));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.clib-env-badge {\n  font-size: 11px; padding: 1px 7px; border-radius: 999px;\n  color: #10B981;\n  background: color-mix(in srgb, #10B981 14%, transparent);\n  border: 1px solid color-mix(in srgb, #10B981 36%, transparent);\n}\n.clib-env-note {\n  font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary);\n  padding: 8px 11px; border-radius: 9px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n}\n';
 
 // plugins/cli-bridge/src/client/components/settings-page.js
 function StatusDot({ status, t }) {
@@ -1748,8 +1757,54 @@ function BridgePage({ t: tProp }) {
     })))
   ]);
 }
+function patchProviderHiddenModels(state, route, distro, modelId, visible) {
+  const updateList = (list) => (list ?? []).map((provider) => {
+    if (provider.route !== route) return provider;
+    const next = new Set(Array.isArray(provider.hiddenModels) ? provider.hiddenModels : []);
+    if (visible) next.delete(modelId);
+    else next.add(modelId);
+    return { ...provider, hiddenModels: [...next] };
+  });
+  if (distro !== null && distro !== void 0) {
+    return {
+      ...state,
+      wslProviders: {
+        ...state.wslProviders,
+        [distro]: updateList(state.wslProviders?.[distro])
+      }
+    };
+  }
+  return { ...state, providers: updateList(state.providers) };
+}
+function replaceProvidersHiddenModels(state, hiddenByRoute) {
+  const updateList = (list) => (list ?? []).map((provider) => {
+    if (!hiddenByRoute.has(provider.route)) return provider;
+    return { ...provider, hiddenModels: [...hiddenByRoute.get(provider.route)] };
+  });
+  const nextWsl = {};
+  for (const [distro, list] of Object.entries(state.wslProviders ?? {})) {
+    nextWsl[distro] = updateList(list);
+  }
+  return {
+    ...state,
+    providers: updateList(state.providers),
+    wslProviders: nextWsl
+  };
+}
 function BridgeFooter({ t }) {
   const [state, setState] = React.useState({ phase: "loading", providers: [], wslProviders: {} });
+  const [expandedByRoute, setExpandedByRoute] = React.useState({});
+  const [pendingByKey, setPendingByKey] = React.useState({});
+  const [pendingByRoute, setPendingByRoute] = React.useState({});
+  const [bulkPending, setBulkPending] = React.useState(false);
+  const [actionError, setActionError] = React.useState(null);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   React.useEffect(() => {
     let disposed = false;
     void (async () => {
@@ -1771,26 +1826,281 @@ function BridgeFooter({ t }) {
     };
   }, []);
   const connected = [
-    ...state.providers.filter((provider) => provider.connected).map((p) => ({ ...p, label: p.name })),
-    ...Object.entries(state.wslProviders ?? {}).flatMap(([distro, list]) => (list ?? []).filter((p) => p.connected).map((p) => ({ ...p, label: `${p.name} (WSL: ${distro})` })))
+    ...state.providers.filter((provider) => provider.connected).map((p) => ({ ...p, label: p.name, distro: null })),
+    ...Object.entries(state.wslProviders ?? {}).flatMap(([distro, list]) => (list ?? []).filter((p) => p.connected).map((p) => ({ ...p, label: `${p.name} (WSL: ${distro})`, distro })))
   ];
-  const body = state.phase === "loading" ? h("div", { className: "clib-loading", key: "loading", role: "status" }, t("readingHost")) : state.phase === "error" ? h("div", { className: "clib-loading", key: "error", role: "alert" }, t("loadFailed")) : connected.length === 0 ? h("div", { className: "clib-loading", key: "empty" }, t("modelsEmpty")) : h("div", { className: "clib-footer-list", key: "list" }, connected.map((provider) => {
+  const connectedEntries = connected.map((provider) => {
     const models = provider.availableModels ?? provider.models ?? [];
-    return h("div", { className: "clib-footer-row", key: provider.route }, [
-      h("span", { className: "clib-footer-provider", key: "p" }, provider.label),
-      h(
-        "span",
-        { className: "clib-footer-model", key: "m" },
-        t("modelsCount", { count: models.length })
-      )
+    const hiddenSet = new Set(Array.isArray(provider.hiddenModels) ? provider.hiddenModels : []);
+    const totalCount = models.length;
+    const visibleCount = models.filter((model) => !hiddenSet.has(model.id)).length;
+    const toggleable = totalCount > 0 && provider.signedIn !== false;
+    return { provider, models, hiddenSet, totalCount, visibleCount, toggleable };
+  });
+  const toggleableEntries = connectedEntries.filter((entry) => entry.toggleable);
+  const totalModelsAll = toggleableEntries.reduce((sum, entry) => sum + entry.totalCount, 0);
+  const visibleModelsAll = toggleableEntries.reduce((sum, entry) => sum + entry.visibleCount, 0);
+  const anySinglePending = Object.keys(pendingByKey).length > 0;
+  const anyRoutePending = Object.keys(pendingByRoute).length > 0;
+  const globalBusy = bulkPending || anyRoutePending || anySinglePending;
+  const toggleExpand = (route) => {
+    setExpandedByRoute((current) => ({ ...current, [route]: current[route] !== true }));
+  };
+  const toggleModel = async (provider, modelId, nextVisible) => {
+    const key = `${provider.route}\0${modelId}`;
+    if (bulkPending || pendingByRoute[provider.route] === true || pendingByKey[key] === true) return;
+    setPendingByKey((current) => ({ ...current, [key]: true }));
+    setActionError(null);
+    setState((current) => patchProviderHiddenModels(current, provider.route, provider.distro, modelId, nextVisible));
+    try {
+      const payload = {
+        action: "set-model-visibility",
+        route: provider.route,
+        modelId,
+        visible: nextVisible,
+        ...provider.distro !== null && provider.distro !== void 0 ? { distro: provider.distro } : {}
+      };
+      const body2 = await request("POST", payload);
+      if (!mountedRef.current) return;
+      if (body2?.state !== void 0 && body2.state !== null) {
+        setState({
+          phase: "ready",
+          providers: body2.state.providers ?? [],
+          wslProviders: body2.state.wslProviders ?? {}
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setState((current) => patchProviderHiddenModels(current, provider.route, provider.distro, modelId, !nextVisible));
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (mountedRef.current) {
+        setPendingByKey((current) => {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+  const toggleProviderModels = async (provider, models, nextVisible) => {
+    const routePrefix = `${provider.route}\0`;
+    const hasPendingModel = Object.keys(pendingByKey).some((key) => key.startsWith(routePrefix));
+    if (bulkPending || pendingByRoute[provider.route] === true || hasPendingModel || models.length === 0) return;
+    const prevHidden = Array.isArray(provider.hiddenModels) ? [...provider.hiddenModels] : [];
+    const modelIds = models.map((model) => model.id);
+    const nextHidden = nextVisible ? [] : [.../* @__PURE__ */ new Set([...prevHidden, ...modelIds])];
+    setPendingByRoute((current) => ({ ...current, [provider.route]: true }));
+    setActionError(null);
+    setState((current) => replaceProvidersHiddenModels(current, /* @__PURE__ */ new Map([[provider.route, nextHidden]])));
+    try {
+      const payload = {
+        action: "set-models-visibility",
+        route: provider.route,
+        visible: nextVisible,
+        ...nextVisible ? {} : { modelIds },
+        ...provider.distro !== null && provider.distro !== void 0 ? { distro: provider.distro } : {}
+      };
+      const body2 = await request("POST", payload);
+      if (!mountedRef.current) return;
+      if (body2?.state !== void 0 && body2.state !== null) {
+        setState({
+          phase: "ready",
+          providers: body2.state.providers ?? [],
+          wslProviders: body2.state.wslProviders ?? {}
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setState((current) => replaceProvidersHiddenModels(current, /* @__PURE__ */ new Map([[provider.route, prevHidden]])));
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (mountedRef.current) {
+        setPendingByRoute((current) => {
+          if (!(provider.route in current)) return current;
+          const next = { ...current };
+          delete next[provider.route];
+          return next;
+        });
+      }
+    }
+  };
+  const toggleAllProvidersModels = async (entries, nextVisible) => {
+    if (globalBusy || entries.length === 0) return;
+    const prevMap = /* @__PURE__ */ new Map();
+    const nextMap = /* @__PURE__ */ new Map();
+    const targets = [];
+    for (const { provider, models } of entries) {
+      const prevHidden = Array.isArray(provider.hiddenModels) ? [...provider.hiddenModels] : [];
+      const modelIds = models.map((model) => model.id);
+      prevMap.set(provider.route, prevHidden);
+      nextMap.set(provider.route, nextVisible ? [] : [.../* @__PURE__ */ new Set([...prevHidden, ...modelIds])]);
+      targets.push({
+        route: provider.route,
+        ...provider.distro !== null && provider.distro !== void 0 ? { distro: provider.distro } : {},
+        ...nextVisible ? {} : { modelIds }
+      });
+    }
+    setBulkPending(true);
+    setActionError(null);
+    setState((current) => replaceProvidersHiddenModels(current, nextMap));
+    try {
+      const body2 = await request("POST", {
+        action: "set-models-visibility",
+        visible: nextVisible,
+        targets
+      });
+      if (!mountedRef.current) return;
+      if (body2?.state !== void 0 && body2.state !== null) {
+        setState({
+          phase: "ready",
+          providers: body2.state.providers ?? [],
+          wslProviders: body2.state.wslProviders ?? {}
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setState((current) => replaceProvidersHiddenModels(current, prevMap));
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (mountedRef.current) setBulkPending(false);
+    }
+  };
+  const body = state.phase === "loading" ? h("div", { className: "clib-loading", key: "loading", role: "status" }, t("readingHost")) : state.phase === "error" ? h("div", { className: "clib-loading", key: "error", role: "alert" }, t("loadFailed")) : connectedEntries.length === 0 ? h("div", { className: "clib-loading", key: "empty" }, t("modelsEmpty")) : h("div", { className: "clib-footer-list", key: "list" }, connectedEntries.map(({ provider, models, hiddenSet, totalCount, visibleCount, toggleable }) => {
+    const expanded = expandedByRoute[provider.route] === true;
+    const panelId = `clib-footer-models-${provider.route}`;
+    const routePrefix = `${provider.route}\0`;
+    const hasPendingModel = Object.keys(pendingByKey).some((key) => key.startsWith(routePrefix));
+    const providerBulkBusy = bulkPending || pendingByRoute[provider.route] === true;
+    const providerActionBusy = providerBulkBusy || hasPendingModel;
+    const countLabel = totalCount === 0 && provider.probed === false ? t("modelsReading") : hiddenSet.size > 0 && visibleCount < totalCount ? t("modelsVisibleCount", { visible: visibleCount, total: totalCount }) : t("modelsCount", { count: totalCount });
+    const panelBody = totalCount === 0 && provider.probed === false ? h("div", { className: "clib-hint", key: "reading", role: "status", style: { padding: "6px 0" } }, t("modelsReading")) : provider.signedIn === false ? h("div", { className: "clib-hint", key: "signin", style: { padding: "6px 0" } }, t("modelsNeedSignIn", { cmd: provider.loginHint ?? provider.name })) : totalCount === 0 ? h("div", { className: "clib-hint", key: "empty", style: { padding: "6px 0" } }, t("noModels")) : h("div", { className: "clib-footer-models", key: "models" }, models.map((model) => {
+      const visible = !hiddenSet.has(model.id);
+      const key = `${provider.route}\0${model.id}`;
+      const pending = providerBulkBusy || pendingByKey[key] === true;
+      const display = modelName(model);
+      const toggleLabel = t(visible ? "modelToggleHide" : "modelToggleShow", { name: display });
+      return h("div", {
+        className: "clib-footer-model-row",
+        key: model.id,
+        "data-visible": visible ? "true" : "false"
+      }, [
+        h("div", { className: "clib-footer-model-info", key: "info" }, [
+          h("span", { className: "clib-footer-model-name", key: "n" }, display),
+          display === model.id ? null : h("span", { className: "clib-footer-model-id", key: "i" }, model.id)
+        ]),
+        h("button", {
+          key: "switch",
+          type: "button",
+          role: "switch",
+          className: "clib-model-switch",
+          "aria-checked": visible ? "true" : "false",
+          "aria-label": toggleLabel,
+          title: toggleLabel,
+          disabled: pending,
+          onClick: () => void toggleModel(provider, model.id, !visible)
+        }, h("span", { className: "clib-model-switch-thumb", "aria-hidden": true }))
+      ]);
+    }));
+    return h("div", {
+      className: "clib-footer-group",
+      key: provider.route,
+      "data-expanded": expanded ? "true" : "false"
+    }, [
+      h("div", { className: "clib-footer-group-head", key: "head" }, [
+        h("button", {
+          key: "trigger",
+          type: "button",
+          className: "clib-footer-trigger",
+          "aria-expanded": expanded ? "true" : "false",
+          "aria-controls": panelId,
+          onClick: () => toggleExpand(provider.route)
+        }, [
+          h("span", { className: "clib-footer-provider", key: "p" }, provider.label),
+          h("span", { className: "clib-footer-trigger-meta", key: "meta" }, [
+            h("span", { className: "clib-footer-model", key: "m" }, countLabel),
+            h("svg", {
+              key: "caret",
+              className: "clib-footer-caret",
+              viewBox: "0 0 12 12",
+              "aria-hidden": true,
+              style: { transform: expanded ? "rotate(180deg)" : "none" }
+            }, h("path", {
+              d: "M2.5 4.5L6 8l3.5-3.5",
+              fill: "none",
+              stroke: "currentColor",
+              strokeWidth: 1.5,
+              strokeLinecap: "round",
+              strokeLinejoin: "round"
+            }))
+          ])
+        ]),
+        toggleable ? h("div", { className: "clib-footer-group-actions", key: "actions" }, [
+          visibleCount < totalCount ? h("button", {
+            key: "show-all",
+            type: "button",
+            className: "clib-footer-action",
+            "data-action": "provider-show-all",
+            "aria-label": t("providerModelsShowAll", { name: provider.label }),
+            title: t("providerModelsShowAll", { name: provider.label }),
+            disabled: providerActionBusy,
+            onClick: () => void toggleProviderModels(provider, models, true)
+          }, t("modelsShowAll")) : null,
+          visibleCount > 0 ? h("button", {
+            key: "hide-all",
+            type: "button",
+            className: "clib-footer-action",
+            "data-action": "provider-hide-all",
+            "aria-label": t("providerModelsHideAll", { name: provider.label }),
+            title: t("providerModelsHideAll", { name: provider.label }),
+            disabled: providerActionBusy,
+            onClick: () => void toggleProviderModels(provider, models, false)
+          }, t("modelsHideAll")) : null
+        ]) : null
+      ]),
+      expanded ? h("div", {
+        key: "panel",
+        id: panelId,
+        className: "clib-footer-panel",
+        role: "region",
+        "aria-label": provider.label
+      }, panelBody) : null
     ]);
   }));
   return h("div", { className: "clib-footer-card" }, [
     h("style", { key: "style" }, settings_default),
     h("div", { className: "clib-head", key: "head" }, [
-      h("div", { className: "clib-title", key: "t" }, t("modelsTitle")),
+      h("div", { className: "clib-footer-head-row", key: "row" }, [
+        h("div", { className: "clib-title", key: "t" }, t("modelsTitle")),
+        state.phase === "ready" && toggleableEntries.length > 1 && totalModelsAll > 0 ? h("div", { className: "clib-footer-head-actions", key: "actions" }, [
+          visibleModelsAll < totalModelsAll ? h("button", {
+            key: "show-all",
+            type: "button",
+            className: "clib-footer-action",
+            "data-action": "all-show-all",
+            "aria-label": t("allCliModelsShowAll"),
+            title: t("allCliModelsShowAll"),
+            disabled: globalBusy,
+            onClick: () => void toggleAllProvidersModels(toggleableEntries, true)
+          }, t("modelsShowAll")) : null,
+          visibleModelsAll > 0 ? h("button", {
+            key: "hide-all",
+            type: "button",
+            className: "clib-footer-action",
+            "data-action": "all-hide-all",
+            "aria-label": t("allCliModelsHideAll"),
+            title: t("allCliModelsHideAll"),
+            disabled: globalBusy,
+            onClick: () => void toggleAllProvidersModels(toggleableEntries, false)
+          }, t("modelsHideAll")) : null
+        ]) : null
+      ]),
       h("div", { className: "clib-desc", key: "d" }, t("modelsDesc"))
     ]),
+    actionError !== null ? h("div", { className: "clib-error", key: "actionerr", role: "alert", title: actionError }, [
+      h("div", { key: "m" }, t("saveFailed"))
+    ]) : null,
     body
   ]);
 }
@@ -2269,8 +2579,25 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
   } catch {
   }
 }
+function hiddenModelsFingerprint(bridgeState) {
+  if (bridgeState === null || typeof bridgeState !== "object") return null;
+  const entries = [];
+  const collect = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const provider of list) {
+      if (typeof provider?.route !== "string") continue;
+      const hidden = Array.isArray(provider.hiddenModels) ? [...provider.hiddenModels].filter((id) => typeof id === "string").sort() : [];
+      entries.push(`${provider.route}:${hidden.join(",")}`);
+    }
+  };
+  collect(bridgeState.providers);
+  if (bridgeState.wslProviders !== null && typeof bridgeState.wslProviders === "object") {
+    for (const list of Object.values(bridgeState.wslProviders)) collect(list);
+  }
+  entries.sort();
+  return entries.join("|");
+}
 function installModelEnvironmentFilter(context) {
-  if (!envFilterEnabled) return;
   try {
     let workspacesService;
     const metaWatchers = /* @__PURE__ */ new Set();
@@ -2282,36 +2609,111 @@ function installModelEnvironmentFilter(context) {
         }
       }
     };
-    try {
-      context.inject(["workspaces"], (wsScope) => {
-        const ws = wsScope.get("workspaces");
-        workspacesService = ws;
-        notifyMetaWatchers();
-        let unsubWs;
-        try {
-          unsubWs = ws?.list?.subscribe?.(notifyMetaWatchers);
-        } catch {
-          unsubWs = void 0;
-        }
-        wsScope.effect(() => () => {
-          if (typeof unsubWs === "function") {
-            try {
-              unsubWs();
-            } catch {
-            }
+    if (envFilterEnabled) {
+      try {
+        context.inject(["workspaces"], (wsScope) => {
+          const ws = wsScope.get("workspaces");
+          workspacesService = ws;
+          notifyMetaWatchers();
+          let unsubWs;
+          try {
+            unsubWs = ws?.list?.subscribe?.(notifyMetaWatchers);
+          } catch {
+            unsubWs = void 0;
           }
-          if (workspacesService === ws) workspacesService = void 0;
+          wsScope.effect(() => () => {
+            if (typeof unsubWs === "function") {
+              try {
+                unsubWs();
+              } catch {
+              }
+            }
+            if (workspacesService === ws) workspacesService = void 0;
+          });
         });
-      });
-    } catch {
+      } catch {
+      }
     }
     context.inject(["modelDirectories", "sessions"], (scope) => {
       try {
         const resolver = scope.get("modelDirectories");
         const sessions = scope.get("sessions");
         if (resolver === void 0 || typeof resolver.directoryFor !== "function") return;
-        seedPrefsFromSessionList(sessions);
         const rawResolver = resolver[Symbol.for("cordis.original")] ?? resolver;
+        const trackedRefs = /* @__PURE__ */ new Set();
+        const trackDirectory = (directory) => {
+          if (directory === null || directory === void 0) return;
+          if (typeof WeakRef === "function") {
+            for (const ref of trackedRefs) {
+              const value = ref.deref();
+              if (value === void 0) trackedRefs.delete(ref);
+              else if (value === directory) return;
+            }
+            trackedRefs.add(new WeakRef(directory));
+          } else {
+            trackedRefs.add(directory);
+          }
+        };
+        const collectLiveDirectories = () => {
+          const dirs = /* @__PURE__ */ new Set();
+          for (const entry of trackedRefs) {
+            if (typeof WeakRef === "function" && entry instanceof WeakRef) {
+              const value = entry.deref();
+              if (value === void 0) trackedRefs.delete(entry);
+              else dirs.add(value);
+            } else if (entry !== null && entry !== void 0) {
+              dirs.add(entry);
+            }
+          }
+          try {
+            const liveDirs = rawResolver?.live?.directories?.values;
+            if (liveDirs !== void 0 && typeof liveDirs[Symbol.iterator] === "function") {
+              for (const dir of liveDirs) {
+                if (dir !== null && dir !== void 0) dirs.add(dir);
+              }
+            }
+          } catch {
+          }
+          try {
+            const byId = sessions?.list?.getSnapshot?.()?.byId ?? {};
+            for (const id of Object.keys(byId)) {
+              if (sessions?.scope?.(id) === void 0 || sessions?.binding?.(id) === void 0) continue;
+              try {
+                const dir = resolver.directoryFor(id);
+                if (dir !== null && dir !== void 0) dirs.add(dir);
+              } catch {
+              }
+            }
+          } catch {
+          }
+          return dirs;
+        };
+        let lastHiddenFp = null;
+        const unsubVisibilitySync = registerStateSync((bridgeState) => {
+          const nextFp = hiddenModelsFingerprint(bridgeState);
+          if (nextFp === null) return;
+          if (lastHiddenFp === null) {
+            lastHiddenFp = nextFp;
+            return;
+          }
+          if (nextFp === lastHiddenFp) return;
+          lastHiddenFp = nextFp;
+          for (const dir of collectLiveDirectories()) {
+            try {
+              void dir.load?.().catch?.(() => {
+              });
+            } catch {
+            }
+          }
+        });
+        if (!envFilterEnabled) {
+          scope.effect(() => () => {
+            unsubVisibilitySync();
+            trackedRefs.clear();
+          });
+          return;
+        }
+        seedPrefsFromSessionList(sessions);
         const getWorkspaces = () => workspacesService ?? scope.get("workspaces");
         const original = rawResolver.directoryFor;
         const hasOwnOriginal = Object.prototype.hasOwnProperty.call(rawResolver, "directoryFor");
@@ -2321,6 +2723,7 @@ function installModelEnvironmentFilter(context) {
             if (directory === void 0 || directory === null || typeof id !== "string" || id === "") return;
             if (wrapped.has(directory)) return;
             wrapped.add(directory);
+            trackDirectory(directory);
             const already = directory.store?.__dshWorkbenchEnvFilter === true;
             wrapDirectory(directory, id, sessions, getWorkspaces, metaWatchers);
             if (!already) {
@@ -2355,6 +2758,7 @@ function installModelEnvironmentFilter(context) {
         const patched = function directoryFor(sessionId) {
           const directory = original.call(this, sessionId);
           try {
+            trackDirectory(directory);
             wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers);
           } catch {
           }
@@ -2364,6 +2768,8 @@ function installModelEnvironmentFilter(context) {
           rawResolver.directoryFor = patched;
           wrapExisting();
           return () => {
+            unsubVisibilitySync();
+            trackedRefs.clear();
             if (rawResolver.directoryFor === patched) {
               if (hasOwnOriginal) rawResolver.directoryFor = original;
               else delete rawResolver.directoryFor;
@@ -2534,9 +2940,18 @@ var EN = {
   saveFailed: "The change did not apply.",
   needReload: "Reload the page to finish connecting.",
   modelsTitle: "CLI connections",
-  modelsDesc: "Models provided by the AI CLIs signed in on this machine.",
+  modelsDesc: "Models provided by the AI CLIs signed in on this machine. Expand a provider to toggle individual models, or hide/show all at once.",
   modelsEmpty: "No CLI is connected yet. Open Settings \u2192 CLI connections to connect one.",
   modelsCount: "{count} models",
+  modelsVisibleCount: "{visible} / {total} models",
+  modelToggleHide: "Hide {name} from sessions",
+  modelToggleShow: "Show {name} in sessions",
+  modelsHideAll: "Hide all",
+  modelsShowAll: "Show all",
+  allCliModelsHideAll: "Hide all CLI models from sessions",
+  allCliModelsShowAll: "Show all CLI models in sessions",
+  providerModelsHideAll: "Hide all models for {name}",
+  providerModelsShowAll: "Show all models for {name}",
   connectedCount: "{connected} of {total} connected",
   scopeGemini: "Gemini models",
   scopeClaude: "Claude and GPT models",
@@ -2676,9 +3091,18 @@ var ZH = {
   saveFailed: "\u4FEE\u6539\u6CA1\u6709\u751F\u6548\u3002",
   needReload: "\u8BF7\u5237\u65B0\u9875\u9762\u540E\u518D\u8FDE\u63A5\u3002",
   modelsTitle: "CLI \u8FDE\u63A5",
-  modelsDesc: "\u7531\u672C\u673A\u5DF2\u767B\u5F55\u7684 AI CLI \u63D0\u4F9B\u7684\u6A21\u578B\u3002",
+  modelsDesc: "\u7531\u672C\u673A\u5DF2\u767B\u5F55\u7684 AI CLI \u63D0\u4F9B\u7684\u6A21\u578B\u3002\u5C55\u5F00\u5382\u5546\u53EF\u5355\u72EC\u5F00\u5173\u5404\u6A21\u578B\uFF0C\u4E5F\u652F\u6301\u4E00\u952E\u5168\u90E8\u5173\u95ED\u6216\u5F00\u542F\uFF0C\u5173\u95ED\u540E\u5C06\u4E0D\u5728\u4F1A\u8BDD\u91CC\u663E\u793A\u3002",
   modelsEmpty: "\u8FD8\u6CA1\u6709\u8FDE\u63A5\u4EFB\u4F55 CLI\u3002\u5230\u300C\u8BBE\u7F6E \u2192 CLI \u8FDE\u63A5\u300D\u4E2D\u8FDE\u63A5\u4E00\u4E2A\u3002",
   modelsCount: "{count} \u4E2A\u6A21\u578B",
+  modelsVisibleCount: "{visible} / {total} \u4E2A\u6A21\u578B",
+  modelToggleHide: "\u9690\u85CF\u6A21\u578B {name}\uFF08\u4E0D\u5728\u4F1A\u8BDD\u4E2D\u663E\u793A\uFF09",
+  modelToggleShow: "\u663E\u793A\u6A21\u578B {name}\uFF08\u5728\u4F1A\u8BDD\u4E2D\u663E\u793A\uFF09",
+  modelsHideAll: "\u5168\u90E8\u5173\u95ED",
+  modelsShowAll: "\u5168\u90E8\u5F00\u542F",
+  allCliModelsHideAll: "\u4E00\u952E\u5173\u95ED\u5168\u90E8 CLI \u6A21\u578B\uFF08\u4E0D\u5728\u4F1A\u8BDD\u4E2D\u663E\u793A\uFF09",
+  allCliModelsShowAll: "\u4E00\u952E\u5F00\u542F\u5168\u90E8 CLI \u6A21\u578B\uFF08\u5728\u4F1A\u8BDD\u4E2D\u663E\u793A\uFF09",
+  providerModelsHideAll: "\u5173\u95ED {name} \u7684\u5168\u90E8\u6A21\u578B",
+  providerModelsShowAll: "\u5F00\u542F {name} \u7684\u5168\u90E8\u6A21\u578B",
   connectedCount: "{total} \u4E2A CLI \u4E2D\u5DF2\u8FDE\u63A5 {connected} \u4E2A",
   scopeGemini: "Gemini \u6A21\u578B",
   scopeClaude: "Claude \u4E0E GPT \u6A21\u578B",

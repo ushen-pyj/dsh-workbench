@@ -85,6 +85,27 @@ export function registerHttpRoute(rt) {
               jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce })
               return
             }
+            if (payload?.action === 'set-model-visibility') {
+              const result = await services.controller.setModelVisibility(
+                payload?.route,
+                payload?.modelId,
+                payload?.visible,
+                targetDistro,
+              )
+              jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce })
+              return
+            }
+            if (payload?.action === 'set-models-visibility') {
+              const result = await services.controller.setModelsVisibility({
+                route: payload?.route ?? null,
+                distro: targetDistro,
+                modelIds: Array.isArray(payload?.modelIds) ? payload.modelIds : null,
+                visible: payload?.visible,
+                targets: Array.isArray(payload?.targets) ? payload.targets : null,
+              })
+              jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce })
+              return
+            }
             if (payload?.action === 'quota') {
               const result = await services.detection.refreshProviderQuota(payload?.route, targetDistro, { force: payload?.force === true })
               jsonResponse(res, result.ok ? 200 : 400, { ...result, nonce })
