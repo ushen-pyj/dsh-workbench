@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { cleanOutput, isWindowsInteropDir } from '../../../../shared/wsl.js'
 import { CURRENT_WSL_DISTRO } from './constants.js'
 
@@ -406,7 +406,7 @@ export function installCommandFor(provider) {
 export function updateCommandFor(provider) {
   return process.platform === 'win32'
     ? (provider.update ?? provider.install ?? null)
-    : (provider.updateUnix ?? provider.update ?? provider.installUnix ?? provider.install ?? null)
+    : (provider.updateUnix ?? provider.installUnix ?? null)
 }
 
 /** Extract the first non-empty line from `--version` output. */
@@ -464,20 +464,10 @@ export function compareSemver(a, b) {
   return 0
 }
 
-/** Heuristic for whether a binary path belongs to a global npm-managed installation. */
-export function isNpmManaged(binPath) {
-  if (typeof binPath !== 'string' || binPath === '') return false
-  const normalized = binPath.replace(/\\/g, '/').toLowerCase()
-  return (
-    normalized.includes('/npm/')
-    || normalized.includes('/.npm-global/')
-    || normalized.includes('/node_modules/')
-    || normalized.includes('/nvm/')
-    || normalized.includes('/fnm/')
-    || normalized.includes('/volta/')
-    || normalized.includes('/pnpm/')
-    || normalized.endsWith('.cmd')
-  )
+/** Windows npm puts a global package next to its command shim. */
+export function isNpmManaged(binPath, npmPackage) {
+  return /\.cmd$/i.test(binPath)
+    && isAnyFile(join(dirname(binPath), 'node_modules', npmPackage, 'package.json'))
 }
 
 /** Pull a concise, readable error summary from multi-line installer/updater output. */

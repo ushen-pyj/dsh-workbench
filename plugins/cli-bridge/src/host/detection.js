@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { cleanOutput, readJson, WSL_CLEAN_PATH_SH } from '../../../../shared/wsl.js'
-import { INSTALL_TIMEOUT_MS } from './constants.js'
+import { CURRENT_WSL_DISTRO, INSTALL_TIMEOUT_MS } from './constants.js'
 import {
   parseCodexModelsCache,
   parseCodexRateLimits,
@@ -30,6 +30,7 @@ import {
   whichSync,
 } from './process.js'
 import { BROKEN_STUB_RE, hasEnvCredential, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
+import { CODEX_STORE_PACKAGE_ID, isCodexDesktopWslExecutable, isCodexStoreExecutable, isWinGetUpToDate, linuxUpdateScript, winGetPackageId } from './updates.js'
 
 export function createDetectionService(rt, deps = {}) {
   const {
@@ -90,7 +91,7 @@ export function createDetectionService(rt, deps = {}) {
       })
       child.on('close', (code) => {
         clearTimeout(timer)
-        resolveWait({ ok: code === 0, out, err })
+        resolveWait({ ok: code === 0, code, out, err })
       })
     })
   }
@@ -596,6 +597,21 @@ export function createDetectionService(rt, deps = {}) {
     }
   }
 
+  async function runWinGetUpgrade(provider, packageId, source) {
+    const winget = whichSync(['winget'], pathDirs()) ?? 'winget.exe'
+    const args = ['upgrade', '--id', packageId, '--exact', '--source', source, '--disable-interactivity']
+    const run = await runCapture(winget, args, INSTALL_TIMEOUT_MS, provider)
+    return isWinGetUpToDate(run.code) ? { ...run, ok: true, upToDate: true } : run
+  }
+
+  let codexStoreUpdate = null
+  function updateCodexStore(provider) {
+    // The Windows card and all Desktop-managed WSL cards update the same Store package.
+    codexStoreUpdate ??= runWinGetUpgrade(provider, CODEX_STORE_PACKAGE_ID, 'msstore')
+      .finally(() => { codexStoreUpdate = null })
+    return codexStoreUpdate
+  }
+
   /** Check for and apply an update for an installed CLI, reporting whether it updated or was already latest. */
   async function updateProvider(route) {
     const provider = byRoute.get(route)
@@ -614,12 +630,16 @@ export function createDetectionService(rt, deps = {}) {
       } else {
         const beforeVersion = (await probeVersion(detected.binPath, provider)).version
         const beforeSemver = extractSemver(beforeVersion)
+        const windows = process.platform === 'win32'
+        const store = windows && !provider.customUpdate && isCodexStoreExecutable(provider, detected.binPath)
+        const winGetId = windows && !store && !provider.customUpdate ? winGetPackageId(provider, detected.binPath) : null
         const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0
         const updateCmd = updateCommandFor(provider)
 
-        // Path 1: npm-managed package (e.g. Codex CLI) — check registry first so already-latest returns fast.
-        if (!provider.customUpdate && provider.npmPackage !== undefined && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
-          const npmBin = whichSync(['npm'], pathDirs())
+        // Check the registry first for a Windows npm installation.
+        if (windows && !store && winGetId === null && !provider.customUpdate && provider.npmPackage !== undefined
+          && (isNpmManaged(detected.binPath, provider.npmPackage) || !hasUpdateArgs)) {
+          const npmBin = whichSync(['npm'], [dirname(detected.binPath), ...pathDirs()])
           if (npmBin !== undefined) {
             let latestVersion = null
             const viewRun = await runCapture(npmBin, ['view', provider.npmPackage, 'version'], 15_000, provider)
@@ -666,21 +686,28 @@ export function createDetectionService(rt, deps = {}) {
           }
         }
 
-        // Path 2: built-in self-update subcommand (e.g. `agy update`, `codex update`, `grok update`),
-        // with fallback to the platform update/install command if the CLI lacks that subcommand.
         if (result === null) {
           let run = null
-          let combined = ''
-          if (!provider.customUpdate && hasUpdateArgs) {
+          if (store) {
+            run = await updateCodexStore(provider)
+          } else if (winGetId !== null) {
+            run = await runWinGetUpgrade(provider, winGetId, 'winget')
+          } else if (!windows && !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, detected.binPath)) {
+            run = { ok: false, out: '', err: 'This WSL CLI is managed by Codex Desktop. Update the Codex application on Windows and reopen it.' }
+          } else if (!windows && (hasUpdateArgs || updateCmd !== null)) {
+            run = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider)
+            if (!provider.customUpdateUnix && provider.npmPackage === undefined && updateCmd !== null
+              && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
+              const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}\n${updateCmd}`
+              run = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider)
+            }
+          } else if (windows && !provider.customUpdate && hasUpdateArgs) {
             run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
-            combined = cleanOutput(`${run.out}\n${run.err}`)
-            if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+            if (!run.ok && provider.npmPackage === undefined && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
               run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
-              combined = cleanOutput(`${run.out}\n${run.err}`)
             }
           } else if (updateCmd !== null) {
             run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
-            combined = cleanOutput(`${run.out}\n${run.err}`)
           } else {
             result = {
               action: 'update',
@@ -691,6 +718,7 @@ export function createDetectionService(rt, deps = {}) {
           }
 
           if (result === null && run !== null) {
+            const combined = cleanOutput(`${run.out}\n${run.err}`)
             if (!run.ok) {
               result = {
                 action: 'update',
@@ -701,7 +729,8 @@ export function createDetectionService(rt, deps = {}) {
             } else {
               await refreshSystemPath()
               const refreshed = await refreshProvider(provider)
-              const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+              let status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined })
+              if (store && !run.upToDate && status === 'up-to-date') status = 'updated-restart-needed'
               result = {
                 action: 'update',
                 status,
@@ -736,6 +765,7 @@ export function createDetectionService(rt, deps = {}) {
     refreshProviderQuota,
     refreshVersions,
     installProvider,
+    updateCodexStore,
     updateProvider,
   }
 }

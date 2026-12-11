@@ -35,6 +35,7 @@ import {
 } from './process.js'
 import { BROKEN_STUB_RE, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
 import { sanitizeHiddenModelsList } from './state.js'
+import { CLAUDE_APT_UPDATE_COMMAND, isCodexDesktopWslExecutable, linuxUpdateScript, needsClaudeAptAuthentication } from './updates.js'
 
 /**
  * Build the POSIX `sh -c` command that launches a vendor CLI interactively
@@ -126,6 +127,7 @@ export function createWslEnvService(rt, deps = {}) {
         clearTimeout(timer)
         resolveWait({
           ok: code === 0,
+          code,
           out: cleanOutput(decodeWslBuffer(Buffer.concat(outChunks))),
           err: cleanOutput(decodeWslBuffer(Buffer.concat(errChunks))),
         })
@@ -589,13 +591,17 @@ export function createWslEnvService(rt, deps = {}) {
     }
   }
 
-  /** Launch a visible interactive terminal window to guide the user through CLI sign-in. */
-  async function launchLoginTerminal({ provider, binPath, distro, displayCommand }) {
-    if (typeof deps.launchLoginTerminal === 'function') {
-      return deps.launchLoginTerminal({ provider, binPath, distro, displayCommand })
+  /** Launch a visible terminal for a CLI operation that needs user input. */
+  async function launchCliTerminal({ provider, binPath, distro, displayCommand, operation = 'sign-in', args = provider.loginArgs ?? [] }) {
+    if (typeof deps.launchCliTerminal === 'function') {
+      return deps.launchCliTerminal({ provider, binPath, distro, displayCommand, operation, args })
     }
-    const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : []
     const label = distro !== null ? `${provider.name} (WSL: ${distro})` : provider.name
+    const action = operation === 'update' ? 'Update' : 'Sign in to'
+    const title = operation === 'update' ? 'Update' : 'Sign in'
+    const completion = operation === 'update'
+      ? 'Update finished. Click Refresh in DeepSeek Harness to check the CLI version.'
+      : 'Sign-in finished. You can return to DeepSeek Harness.'
     const loginDir = join(tmpdir(), 'dsh-cli-bridge', 'login')
     mkdirSync(loginDir, { recursive: true })
     sweepOldLoginScripts(loginDir)
@@ -603,11 +609,11 @@ export function createWslEnvService(rt, deps = {}) {
 
     if (process.platform === 'win32') {
       const scriptPath = join(loginDir, `login-${stamp}.ps1`)
-      const psArgs = loginArgs.map(psSingleQuote).join(', ')
+      const psArgs = args.map(psSingleQuote).join(', ')
       const invokeLines = distro !== null
         ? [
           `$env:WSL_UTF8 = '1'`,
-          `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, loginArgs))}`,
+          `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, args))}`,
           `& wsl.exe -d ${psSingleQuote(distro)} -e sh -c $linuxCmd`,
         ]
         : [
@@ -619,22 +625,22 @@ export function createWslEnvService(rt, deps = {}) {
         '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
         'Remove-Item Env:CI -ErrorAction SilentlyContinue',
-        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in · ${label}`)}`,
+        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`${title} · ${label}`)}`,
         'try {',
         '  Write-Host ""',
         `  Write-Host ${psSingleQuote(`DeepSeek Harness · CLI Bridge`)} -ForegroundColor Cyan`,
-        `  Write-Host ${psSingleQuote(`Sign in to ${label}`)} -ForegroundColor White`,
+        `  Write-Host ${psSingleQuote(`${action} ${label}`)} -ForegroundColor White`,
         `  Write-Host ${psSingleQuote(`Command: ${displayCommand}`)} -ForegroundColor DarkGray`,
-        `  Write-Host 'Complete sign-in below. DeepSeek Harness will detect it automatically.' -ForegroundColor DarkGray`,
+        ...(operation === 'sign-in' ? ["  Write-Host 'Complete sign-in below. DeepSeek Harness will detect it automatically.' -ForegroundColor DarkGray"] : []),
         '  Write-Host ""',
         ...invokeLines.map((line) => `  ${line}`),
         '  $exitCode = $LASTEXITCODE',
         '  Write-Host ""',
         '  if ($null -eq $exitCode -or $exitCode -eq 0) {',
-        '    Write-Host "Sign-in finished. You can return to DeepSeek Harness." -ForegroundColor Green',
+        `    Write-Host ${psSingleQuote(completion)} -ForegroundColor Green`,
         '    Start-Sleep -Seconds 2',
         '  } else {',
-        '    Write-Host "Sign-in command exited with code $exitCode. Review the output above, then press Enter to close." -ForegroundColor Yellow',
+        `    Write-Host "${title} command exited with code $exitCode. Review the output above, then press Enter to close." -ForegroundColor Yellow`,
         '    Read-Host "Press Enter to close" | Out-Null',
         '  }',
         '} finally {',
@@ -678,10 +684,10 @@ export function createWslEnvService(rt, deps = {}) {
       const winPs = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
       const exactDistro = process.env.DSH_WORKBENCH_WSL_DISTRO?.trim() || process.env.WSL_DISTRO_NAME?.trim() || null
       if (isFile(winPs) && exactDistro !== null) {
-        const linuxCmd = buildLinuxLoginShellCommand(binPath, loginArgs)
+        const linuxCmd = buildLinuxLoginShellCommand(binPath, args)
         const psInner = [
           '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-          `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in · ${label}`)}`,
+          `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`${title} · ${label}`)}`,
           `$env:WSL_UTF8 = '1'`,
           `& wsl.exe -d ${psSingleQuote(exactDistro)} -e sh -c ${psSingleQuote(linuxCmd)}`,
           'if ($LASTEXITCODE -ne 0) { Read-Host "Press Enter to close" | Out-Null }',
@@ -694,7 +700,7 @@ export function createWslEnvService(rt, deps = {}) {
     }
 
     const scriptPath = join(loginDir, `login-${stamp}.sh`)
-    const shCmd = [shSingleQuote(binPath), ...loginArgs.map(shSingleQuote)].join(' ')
+    const shCmd = [shSingleQuote(binPath), ...args.map(shSingleQuote)].join(' ')
     const binDir = dirname(binPath)
     const shScript = [
       '#!/usr/bin/env sh',
@@ -702,16 +708,16 @@ export function createWslEnvService(rt, deps = {}) {
       'unset CI',
       `export PATH=${shSingleQuote(binDir)}:"$PATH"`,
       'printf "\\nDeepSeek Harness · CLI Bridge\\n"',
-      `printf "Sign in to %s\\n" ${shSingleQuote(label)}`,
+      `printf "%s\\n" ${shSingleQuote(`${action} ${label}`)}`,
       `printf "Command: %s\\n\\n" ${shSingleQuote(displayCommand)}`,
       shCmd,
       '_code=$?',
       'printf "\\n"',
       'if [ "$_code" -eq 0 ]; then',
-      '  printf "Sign-in finished. You can return to DeepSeek Harness.\\n"',
+      `  printf '%s\\n' ${shSingleQuote(completion)}`,
       '  sleep 2',
       'else',
-      '  printf "Sign-in exited with code %s. Press Enter to close...\\n" "$_code"',
+      `  printf "${title} exited with code %s. Press Enter to close...\\n" "$_code"`,
       '  read -r _dummy',
       'fi',
     ].join('\n')
@@ -774,7 +780,7 @@ export function createWslEnvService(rt, deps = {}) {
       if (detected.binPath === null) {
         result = { action: 'login', status: 'not-installed', command }
       } else {
-        const launch = await launchLoginTerminal({
+        const launch = await launchCliTerminal({
           provider,
           binPath: detected.binPath,
           distro: null,
@@ -819,7 +825,7 @@ export function createWslEnvService(rt, deps = {}) {
       if (!info?.binPath || info.broken) {
         result = { action: 'login', status: 'not-installed', command }
       } else {
-        const launch = await launchLoginTerminal({
+        const launch = await launchCliTerminal({
           provider,
           binPath: info.binPath,
           distro,
@@ -932,30 +938,40 @@ export function createWslEnvService(rt, deps = {}) {
       if (!before?.binPath) {
         result = { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null }
       } else {
-        const updateCmd = provider.updateUnix ?? provider.installUnix ?? null
-        let run = null
-        let combined = ''
-        if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
-          run = await runWslCapture(['-d', distro, '--', before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS)
-          combined = cleanOutput(`${run.out}\n${run.err}`)
-          if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
-            run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
-            combined = cleanOutput(`${run.out}\n${run.err}`)
-          }
-        } else if (updateCmd !== null) {
-          run = await runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}\n${updateCmd}`)
-          combined = cleanOutput(`${run.out}\n${run.err}`)
+        const usesDesktop = !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, before.binPath)
+        const runLinuxScript = (script) => runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, script)
+        let run
+        if (usesDesktop) {
+          run = await services.detection.updateCodexStore(provider)
         } else {
-          result = { action: 'update', status: 'failed', beforeVersion: before.version, error: `No update command configured for ${provider.name}.` }
-        }
-        if (result === undefined && run !== null) {
-          if (!run.ok) {
-            result = { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) }
-          } else {
-            const after = (await probeWslDistro(distro))?.providers?.[provider.id]
-            const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined })
-            result = { action: 'update', status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null }
+          run = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }))
+          const fallback = provider.updateUnix ?? provider.installUnix
+          if (!provider.customUpdateUnix && provider.npmPackage === undefined && fallback != null
+            && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
+            run = await runLinuxScript(`${WSL_CLEAN_PATH_SH}\n${fallback}`)
           }
+        }
+        const combined = cleanOutput(`${run.out}\n${run.err}`)
+        if (!provider.customUpdateUnix && provider.id === 'claude' && needsClaudeAptAuthentication(run)) {
+          const launch = await launchCliTerminal({
+            provider,
+            binPath: '/bin/sh',
+            distro,
+            displayCommand: CLAUDE_APT_UPDATE_COMMAND,
+            operation: 'update',
+            args: ['-c', CLAUDE_APT_UPDATE_COMMAND],
+          })
+          result = launch.status === 'launched'
+            ? { action: 'update', status: 'update-terminal-opened', beforeVersion: before.version }
+            : { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to launch ${provider.name} update in ${distro}.`) }
+        } else if (!run.ok) {
+          result = { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) }
+        } else {
+          const after = (await probeWslDistro(distro))?.providers?.[provider.id]
+          const afterVersion = after?.version ?? null
+          let status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion, output: combined })
+          if (usesDesktop && !run.upToDate && status === 'up-to-date') status = 'updated-restart-needed'
+          result = { action: 'update', status, beforeVersion: before.version, afterVersion, latestVersion: null }
         }
       }
     } finally {

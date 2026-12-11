@@ -1,3 +1,22 @@
+.clib-steering-status {
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
+  max-width: var(--dsh-composer-card-max-width, 760px);
+  margin: 0 auto;
+  padding-inline: var(--dsh-composer-dock-inset, 12px);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.clib-steering-status:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .clib-bolt { flex: none; display: block; color: var(--dsw-alias-label-tertiary); transition: color 120ms ease; }
 .clib-bolt[data-active="true"] { color: var(--dsw-alias-brand-primary); }
 .clib-fast-chip {

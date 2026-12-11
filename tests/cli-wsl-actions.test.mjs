@@ -4,9 +4,10 @@ import { createStateController } from '../plugins/cli-bridge/src/host/controller
 import { createDetectionService } from '../plugins/cli-bridge/src/host/detection.js'
 import { displayLoginCommand } from '../plugins/cli-bridge/src/host/process.js'
 import { createRuntimeContext } from '../plugins/cli-bridge/src/host/runtime-context.js'
+import { isCodexStoreExecutable, winGetPackageId } from '../plugins/cli-bridge/src/host/updates.js'
 import { buildLinuxLoginShellCommand, createWslEnvService } from '../plugins/cli-bridge/src/host/wsl-env.js'
 
-function createTestHarness({ runWslCapture, launchLoginTerminal, runCapture } = {}) {
+function createTestHarness({ runWslCapture, launchCliTerminal, runCapture, providers } = {}) {
   const ctx = {
     get: () => undefined,
     on: () => () => {},
@@ -14,14 +15,14 @@ function createTestHarness({ runWslCapture, launchLoginTerminal, runCapture } = 
     logger: { warn: () => {}, info: () => {} },
     effect: (fn) => fn(),
   }
-  const rt = createRuntimeContext(ctx, { modelCacheFile: null })
+  const rt = createRuntimeContext(ctx, { stateFile: null, modelCacheFile: null, providers })
   rt.setCachedWslDistros([{ name: 'Ubuntu', state: 'Running', running: true, version: 2, isDefault: true }])
   for (const provider of rt.providers) {
     rt.wslRouteMap.set(rt.wslRouteFor('Ubuntu', provider.id), { distro: 'Ubuntu', provider })
   }
   rt.services.controller = createStateController(rt)
   rt.services.detection = createDetectionService(rt, { runCapture })
-  rt.services.wslEnv = createWslEnvService(rt, { runWslCapture, launchLoginTerminal })
+  rt.services.wslEnv = createWslEnvService(rt, { runWslCapture, launchCliTerminal })
   rt.services.stream = { registerWslRoutes: () => {} }
   return rt
 }
@@ -52,12 +53,21 @@ test('displayLoginCommand uses full WSL binPath when outside standard /usr/bin p
   assert.equal(displayLoginCommand(agy, null, 'C:\\Users\\admn\\.gemini\\bin\\agy.exe'), 'agy')
 })
 
+test('Windows Store Codex and WinGet portable CLIs use their own package IDs', () => {
+  const storeBin = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe'
+  const winGetDir = 'C:\\Users\\example\\AppData\\Local\\Microsoft\\WinGet\\Packages'
+  assert.equal(isCodexStoreExecutable({ id: 'codex' }, storeBin), true)
+  assert.equal(winGetPackageId({ id: 'codex' }, storeBin), null)
+  assert.equal(winGetPackageId({ id: 'codex' }, `${winGetDir}\\OpenAI.Codex_Microsoft.Winget.Source_8wekyb3d8bbwe\\codex.exe`), 'OpenAI.Codex')
+  assert.equal(winGetPackageId({ id: 'claude' }, `${winGetDir}\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\\claude.exe`), 'Anthropic.ClaudeCode')
+})
+
 test('updateWslProvider releases inFlightActions before snapshotting returned state', async () => {
   if (process.platform !== 'win32') return
 
   let seenBusyDuringUpdate = null
   const rt = createTestHarness({
-    runWslCapture: async (args) => {
+    runWslCapture: async (args, _timeout, script) => {
       if (args.includes('sh') && args.includes('-s')) {
         return {
           ok: true,
@@ -72,7 +82,7 @@ test('updateWslProvider releases inFlightActions before snapshotting returned st
         }
       }
       if (args.includes('--version')) return { ok: true, out: '1.5.27\n', err: '' }
-      if (args.includes('update')) {
+      if (script?.includes('exec "$bin_path" \'update\'')) {
         seenBusyDuringUpdate = rt.inFlightActions.get('wsl:Ubuntu:antigravity') ?? null
         return { ok: true, out: 'Already on the latest version (1.5.27).\n', err: '' }
       }
@@ -98,6 +108,64 @@ test('updateWslProvider releases inFlightActions before snapshotting returned st
   const agySnap = res.state.wslProviders.Ubuntu.find((p) => p.id === 'antigravity')
   assert.ok(agySnap, 'returned state should include Ubuntu antigravity snapshot')
   assert.equal(agySnap.busyAction, null, 'returned snapshot must not stay stuck with busyAction="update"')
+})
+
+test('WSL Codex bundled with Desktop checks WinGet and handles its no-update exit code', { skip: process.platform !== 'win32' }, async () => {
+  const calls = []
+  let wingetCode = 0x8A15002B | 0
+  const binPath = '/home/ushen/.local/share/codex/desktop-cli/public/runtime-1/codex'
+  const rt = createTestHarness({
+    providers: { codex: { update: 'windows-only override' } },
+    runWslCapture: async (args) => {
+      assert.equal(args[1], 'Ubuntu')
+      if (args.includes('sh') && args.includes('-s')) {
+        return { ok: true, out: `HOME=/home/ushen\nPROV=codex\t${binPath}\t\n`, err: '' }
+      }
+      assert.ok(!args.includes('bash') && !args.includes('update'))
+      return { ok: true, out: args.includes('--version') ? 'codex-cli 0.174.0-alpha.17' : '', err: '' }
+    },
+    runCapture: async (bin, args) => {
+      calls.push([bin, args])
+      return { ok: wingetCode === 0, code: wingetCode, out: '', err: '' }
+    },
+  })
+  const route = rt.wslRouteFor('Ubuntu', 'codex')
+  const current = await rt.services.wslEnv.updateWslProvider('Ubuntu', route)
+  assert.equal(current.result.status, 'up-to-date')
+  assert.match(calls[0][0], /winget\.exe$/i)
+  assert.deepEqual(calls[0][1], ['upgrade', '--id', '9PLM9XGG6VKS', '--exact', '--source', 'msstore', '--disable-interactivity'])
+  wingetCode = 0
+  const upgraded = await rt.services.wslEnv.updateWslProvider('Ubuntu', route)
+  assert.equal(upgraded.result.status, 'updated-restart-needed')
+  assert.equal(calls.length, 2)
+})
+
+test('WSL APT-managed Claude opens an update terminal in the selected distro when sudo needs authentication', { skip: process.platform !== 'win32' }, async () => {
+  const terminalCalls = []
+  const rt = createTestHarness({
+    runWslCapture: async (args, _timeout, script) => {
+      if (args.includes('sh') && args.includes('-s')) {
+        return { ok: true, out: 'HOME=/home/ushen\nPROV=claude\t/usr/bin/claude\t\n', err: '' }
+      }
+      if (args.includes('bash') && args.includes('-s')) {
+        assert.equal(args[1], 'Ubuntu')
+        assert.match(script, /dpkg-query -S -- "\$bin_path"/)
+        assert.match(script, /apt-get install -y --only-upgrade claude-code/)
+        return { ok: false, code: 77, out: '', err: 'APT requires administrator authentication.' }
+      }
+      return { ok: true, out: args.includes('--version') ? '2.1.311 (Claude Code)' : '', err: '' }
+    },
+    launchCliTerminal: async (opts) => {
+      terminalCalls.push(opts)
+      return { status: 'launched' }
+    },
+  })
+  const res = await rt.services.wslEnv.updateWslProvider('Ubuntu', rt.wslRouteFor('Ubuntu', 'claude'))
+  assert.equal(res.result.status, 'update-terminal-opened')
+  assert.equal(terminalCalls.length, 1)
+  assert.equal(terminalCalls[0].distro, 'Ubuntu')
+  assert.equal(terminalCalls[0].operation, 'update')
+  assert.deepEqual(terminalCalls[0].args, ['-c', 'sudo apt-get update && sudo apt-get install --only-upgrade claude-code'])
 })
 
 test('loginWslProvider and installWslProvider clear busyAction in returned state', async () => {
@@ -126,7 +194,7 @@ test('loginWslProvider and installWslProvider clear busyAction in returned state
       if (args.includes('usage')) return { ok: false, out: '', err: 'Please sign in' }
       return { ok: false, out: '', err: '' }
     },
-    launchLoginTerminal: async (opts) => {
+    launchCliTerminal: async (opts) => {
       launched.push(opts)
       return { status: 'launched', terminal: 'powershell' }
     },

@@ -285,8 +285,8 @@ export function buildProviders(config) {
       installUnix: typeof extra.installUnix === 'string' && extra.installUnix.trim() !== '' ? extra.installUnix.trim() : base.installUnix,
       update: typeof extra.update === 'string' && extra.update.trim() !== '' ? extra.update.trim() : base.update,
       updateUnix: typeof extra.updateUnix === 'string' && extra.updateUnix.trim() !== '' ? extra.updateUnix.trim() : base.updateUnix,
-      customUpdate: (typeof extra.update === 'string' && extra.update.trim() !== '')
-        || (typeof extra.updateUnix === 'string' && extra.updateUnix.trim() !== ''),
+      customUpdate: typeof extra.update === 'string' && extra.update.trim() !== '',
+      customUpdateUnix: typeof extra.updateUnix === 'string' && extra.updateUnix.trim() !== '',
       updateArgs: Array.isArray(extra.updateArgs)
         ? extra.updateArgs.filter((arg) => typeof arg === 'string' && arg !== '')
         : base.updateArgs,

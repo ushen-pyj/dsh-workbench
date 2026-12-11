@@ -1,4 +1,6 @@
 export const ZH = {
+  steeringWaitingForStep: '插话已收到，等待当前步骤结束。',
+  steeringWaitingForSession: '插话已收到，等待会话继续。',
   sectionTitle: 'CLI 连接',
   sectionDesc: '把本机已登录的 AI 命令行工具当作模型使用。连接后，它的模型会出现在输入框的模型选择器里。',
   capabilitiesHint: 'CLI 模型使用自身的工具、插件与 MCP；各 CLI 及工作区中的自定义技能（含 WSL 软链接目录）也会同步显示在输入框 `/` 技能菜单里；输入框的权限模式会转成对应 CLI 的沙箱参数。',
@@ -56,6 +58,8 @@ export const ZH = {
   installedVersionSignIn: '安装完成（{version}）。如需登录，请在终端运行 {cmd}。',
   alreadyInstalled: '该 CLI 已安装。',
   installedRestartNeeded: '安装已完成，但暂未检测到可执行文件，请稍后点击「重新检测」或重启 DSH。',
+  codexDesktopUpdateRestart: 'Codex 桌面应用已更新。重新打开 Codex 后，点击「重新检测」查看随应用安装的 CLI 版本。',
+  updateTerminalOpened: '请在弹出的终端中完成管理员验证。更新结束后，点击「重新检测」查看版本。',
   updateNotInstalled: '该 CLI 尚未安装。',
   installFailed: '安装失败：{error}',
   updateFailed: '更新失败：{error}',

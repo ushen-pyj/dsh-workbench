@@ -204,7 +204,7 @@ test('cli-bridge client bundle loads and registers slots', () => {
     locale: { register: () => () => {}, bind: () => (k) => k, subscribe: () => () => {} },
     slots: {
       inject: (_name, fn) => fn(),
-      register: (meta) => { registeredSlots.push(meta); return () => {} },
+      register: (meta, view) => { registeredSlots.push({ ...meta, view }); return () => {} },
     },
     inject: () => {},
     get: () => undefined,
@@ -213,6 +213,23 @@ test('cli-bridge client bundle loads and registers slots', () => {
   assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-cli-bridge'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-codex-fast'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-cli-quota'))
+
+  const status = registeredSlots.find((s) => s.name === 'conversation.input.dock' && s.id === 'dsh-workbench-steering-status')
+  assert.ok(status)
+  const awaitingUser = { source: { kind: 'user' } }
+  const statusText = (inbox, running = true) => {
+    const translated = status.view({
+      useProjection: (key) => { assert.equal(key, 'inbox'); return inbox },
+      useSession: (select) => select({ running }),
+    })
+    const region = translated.type(translated.props)
+    assert.equal(region.props.role, 'status')
+    return region.children[0]
+  }
+  assert.equal(statusText({ 'next-step': [awaitingUser] }), 'Follow-up received. Waiting for the current step to finish.')
+  assert.equal(statusText({ 'next-step': [awaitingUser] }, false), 'Follow-up received. Waiting for the conversation to resume.')
+  assert.equal(statusText({ 'next-turn': [awaitingUser], 'next-step': [{ source: { kind: 'developer' } }] }), null)
+  assert.equal(statusText({ 'next-step': [] }), null)
 })
 
 test('wsl-bridge client bundle loads and registers slots', () => {

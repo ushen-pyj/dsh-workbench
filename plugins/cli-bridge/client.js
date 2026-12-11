@@ -1022,6 +1022,8 @@ function describeNotice(notice, provider, t) {
     return { tone: "error", text: t("installFailed", { error: notice.error || t("saveFailed") }) };
   }
   if (notice.action === "update") {
+    if (notice.status === "updated-restart-needed") return { tone: "info", text: t("codexDesktopUpdateRestart") };
+    if (notice.status === "update-terminal-opened") return { tone: "info", text: t("updateTerminalOpened") };
     if (notice.status === "up-to-date") {
       const version = notice.afterVersion || notice.beforeVersion || notice.latestVersion || provider?.version || null;
       return {
@@ -2144,6 +2146,18 @@ function BridgeIcon({ size }) {
   ]);
 }
 
+// plugins/cli-bridge/src/client/components/steering-status.js
+function SteeringStatus({ useProjection, useSession, t }) {
+  const inbox = useProjection("inbox");
+  const running = useSession((session) => session.running);
+  const pending = inbox?.["next-step"]?.some((message) => message.source.kind === "user");
+  return h(
+    "div",
+    { className: "clib-steering-status", role: "status" },
+    pending ? t(running ? "steeringWaitingForStep" : "steeringWaitingForSession") : null
+  );
+}
+
 // plugins/cli-bridge/src/client/features/model-env-filter.js
 function wslDistroSlug(distro) {
   return String(distro ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "wsl";
@@ -2377,7 +2391,9 @@ function resolveRoutableSelection(candidate, groups, { allowProviderFallback = f
   const group = groups.find((g) => g?.id === candidate.provider);
   if (group === void 0 || !Array.isArray(group.models) || group.models.length === 0) return null;
   const matched = findModelWithLegacyEffortFallback(group.models, candidate.model, candidate.reasoningEffort);
-  if (matched !== null) return buildSelectionForModel(group, matched.model, matched.effort);
+  if (matched !== null) {
+    return matched.effort === void 0 ? { provider: group.id, model: matched.model.id } : buildSelectionForModel(group, matched.model, matched.effort);
+  }
   if (allowProviderFallback) return buildSelectionForModel(group, group.models[0], candidate.reasoningEffort);
   return null;
 }
@@ -2414,8 +2430,6 @@ function pickFallbackSelectionForEnv(rawCurrent, matchingGroups, cwd, env) {
   if (firstAny !== void 0) return buildSelectionForModel(firstAny, firstAny.models[0], void 0);
   return null;
 }
-var autoSelectingSessions = /* @__PURE__ */ new Set();
-var lastAutoAttemptBySession = /* @__PURE__ */ new Map();
 function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers) {
   const store = directory?.store;
   if (store === null || typeof store !== "object" || typeof store.getSnapshot !== "function") return;
@@ -2427,77 +2441,104 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
   let cachedCwd;
   let cachedValue = null;
   let activeSubscribers = 0;
+  let syncQueued = false;
+  let autoSelecting = false;
+  let lastAutoAttempt = null;
+  let manualSelectionsInFlight = 0;
+  let manualSelectionVersion = 0;
+  let acceptedManualChoice = null;
   const currentCwd = () => resolveSessionCwd(sessionId, sessions, getWorkspaces());
-  const runWorkspaceModelSync = (raw) => {
+  const runWorkspaceModelSync = async () => {
     if (originalSelect === null) return;
-    if (activeSubscribers <= 0) return;
+    const cwd = currentCwd();
+    if (cwd === null) return;
+    const raw = originalGetSnapshot();
     if (raw === null || typeof raw !== "object") return;
+    if (acceptedManualChoice !== null && !acceptedManualChoice.remembered) {
+      recordWorkspacePreference(cwd, acceptedManualChoice.selection, raw.groups);
+      acceptedManualChoice.remembered = true;
+    }
+    if (activeSubscribers <= 0 || manualSelectionsInFlight > 0 || autoSelecting) return;
     if (raw.status !== "ready" || raw.pending !== null || raw.current === null) return;
     if (!Array.isArray(raw.groups) || raw.groups.length === 0) return;
     try {
       if (sessions?.subagentAddress?.(sessionId) !== void 0) return;
     } catch {
     }
-    const cwd = currentCwd();
-    if (cwd === null) return;
     const env = workspaceEnvironmentOf(cwd);
     if (env.kind === "unknown") return;
     const matchingGroups = matchingGroupsForEnv(raw.groups, env);
     if (matchingGroups.length === 0) return;
-    const current = raw.current;
+    let isBlank = false;
+    let recorded = null;
+    try {
+      const session = sessions?.binding?.(sessionId)?.session;
+      const listed = sessions?.list?.getSnapshot?.()?.byId?.[sessionId];
+      isBlank = (session?.getSnapshot?.()?.blank ?? listed?.blank) === true;
+      const projected = session?.projections?.faceOf?.("modelSelection")?.getSnapshot?.() ?? listed?.projectionValues?.modelSelection;
+      recorded = sanitizeSelection(projected?.next ?? projected?.pending ?? projected?.lastUsed);
+    } catch {
+    }
+    if (acceptedManualChoice !== null && !acceptedManualChoice.projected) {
+      if (sameSelection(recorded, acceptedManualChoice.selection)) {
+        acceptedManualChoice.projected = true;
+      } else if (selectionMatchesEnv(acceptedManualChoice.selection, env, raw.groups)) {
+        return;
+      }
+    }
+    const current = recorded ?? raw.current;
     const isCurrentCli = typeof current.provider === "string" && current.provider.startsWith("dsh-workbench-");
     const currentGroup = raw.groups.find((g) => g?.id === current.provider);
     const isCrossEnvMismatch = (env.kind === "windows" || env.kind === "wsl") && isCurrentCli && !groupMatchesEnvironment(currentGroup ?? { id: current.provider, name: "" }, env);
-    let isBlank = false;
-    let hasExplicitModel = false;
-    try {
-      const binding = sessions?.binding?.(sessionId);
-      isBlank = binding?.session?.getSnapshot?.()?.blank === true || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.blank === true;
-      const projected = binding?.session?.projections?.faceOf?.("modelSelection")?.getSnapshot?.();
-      hasExplicitModel = projected?.next != null;
-    } catch {
-    }
-    if (hasExplicitModel && !isCrossEnvMismatch) {
-      recordWorkspacePreference(cwd, current, raw.groups, { onlyIfEmpty: true });
+    if (recorded !== null && !isCrossEnvMismatch) {
+      recordWorkspacePreference(cwd, recorded, raw.groups, { onlyIfEmpty: true });
       return;
     }
     let target = null;
     if (isCrossEnvMismatch) {
       seedPrefsFromSessionList(sessions);
       target = pickFallbackSelectionForEnv(current, matchingGroups, cwd, env);
-    } else if (isBlank && !hasExplicitModel) {
+    } else if (isBlank) {
       seedPrefsFromSessionList(sessions);
-      const wsKey2 = normalizeWorkspaceKey(cwd);
+      const wsKey = normalizeWorkspaceKey(cwd);
       const envKey = envKeyOf(env);
-      target = (wsKey2 !== null ? resolveRoutableSelection(workspaceModelPrefs.byWorkspace[wsKey2], matchingGroups) : null) ?? (envKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byEnv[envKey], matchingGroups) : null);
+      target = (wsKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byWorkspace[wsKey], matchingGroups) : null) ?? (envKey !== null ? resolveRoutableSelection(workspaceModelPrefs.byEnv[envKey], matchingGroups) : null);
     }
     if (target === null || sameSelection(target, current)) return;
-    const wsKey = normalizeWorkspaceKey(cwd) ?? "";
-    const attemptKey = `${wsKey}|${current.provider}/${current.model}|${target.provider}/${target.model}/${target.reasoningEffort ?? ""}`;
-    if (autoSelectingSessions.has(sessionId) || lastAutoAttemptBySession.get(sessionId) === attemptKey) return;
-    autoSelectingSessions.add(sessionId);
-    lastAutoAttemptBySession.set(sessionId, attemptKey);
+    const attemptKey = JSON.stringify([normalizeWorkspaceKey(cwd), current, target]);
+    if (lastAutoAttempt === attemptKey) return;
+    lastAutoAttempt = attemptKey;
+    autoSelecting = true;
+    try {
+      await originalSelect(target);
+    } finally {
+      autoSelecting = false;
+    }
+  };
+  const scheduleWorkspaceModelSync = () => {
+    if (syncQueued) return;
+    syncQueued = true;
     queueMicrotask(() => {
-      void Promise.resolve(originalSelect(target)).catch(() => {
-      }).finally(() => {
-        autoSelectingSessions.delete(sessionId);
+      syncQueued = false;
+      void runWorkspaceModelSync().catch(() => {
       });
     });
   };
   if (originalSelect !== null && directory.__dshWorkbenchSelectWrapped !== true) {
     directory.select = async function wrappedSelect(selection) {
-      const result = await originalSelect(selection);
+      const version = ++manualSelectionVersion;
+      manualSelectionsInFlight += 1;
       try {
-        if (result === void 0 || result?.ok !== false) {
-          const cwd = currentCwd();
-          if (cwd !== null) {
-            const raw = originalGetSnapshot();
-            recordWorkspacePreference(cwd, selection, raw?.groups ?? null);
-          }
+        const result = await originalSelect(selection);
+        const clean = sanitizeSelection(selection);
+        if (clean !== null && result?.ok !== false && version > (acceptedManualChoice?.version ?? 0)) {
+          acceptedManualChoice = { version, selection: clean, remembered: false, projected: false };
         }
-      } catch {
+        return result;
+      } finally {
+        manualSelectionsInFlight -= 1;
+        scheduleWorkspaceModelSync();
       }
-      return result;
     };
     try {
       Object.defineProperty(directory, "__dshWorkbenchSelectWrapped", { value: true, enumerable: false });
@@ -2523,23 +2564,17 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
       activeSubscribers += 1;
       const unsubs = [];
       const onStoreChange = () => {
-        try {
-          runWorkspaceModelSync(originalGetSnapshot());
-        } catch {
-        }
+        scheduleWorkspaceModelSync();
         listener();
       };
       const unsubStore = originalSubscribe(onStoreChange);
       if (typeof unsubStore === "function") unsubs.push(unsubStore);
       let lastCwd = currentCwd();
       const onMetaChange = () => {
+        scheduleWorkspaceModelSync();
         const nextCwd = currentCwd();
         if (nextCwd === lastCwd) return;
         lastCwd = nextCwd;
-        try {
-          runWorkspaceModelSync(originalGetSnapshot());
-        } catch {
-        }
         listener();
       };
       const addSub = (observable) => {
@@ -2556,12 +2591,7 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
       } catch {
       }
       if (metaWatchers !== void 0) metaWatchers.add(onMetaChange);
-      queueMicrotask(() => {
-        try {
-          runWorkspaceModelSync(originalGetSnapshot());
-        } catch {
-        }
-      });
+      scheduleWorkspaceModelSync();
       return () => {
         activeSubscribers = Math.max(0, activeSubscribers - 1);
         if (metaWatchers !== void 0) metaWatchers.delete(onMetaChange);
@@ -2847,6 +2877,8 @@ function createI18n({ en, zh, namespace = null }) {
 
 // plugins/cli-bridge/src/client/i18n/en.js
 var EN = {
+  steeringWaitingForStep: "Follow-up received. Waiting for the current step to finish.",
+  steeringWaitingForSession: "Follow-up received. Waiting for the conversation to resume.",
   sectionTitle: "CLI connections",
   sectionDesc: "Use the AI CLIs already signed in on this machine as models. A connected CLI appears in the composer model picker.",
   capabilitiesHint: "CLI models run their own tools, plugins and MCP servers. Custom CLI and workspace skills (including WSL symlinks) are surfaced in the composer `/` menu; the composer permission mode is forwarded to each CLI's sandbox switches.",
@@ -2904,6 +2936,8 @@ var EN = {
   installedVersionSignIn: "Installed ({version}). Run `{cmd}` in your terminal to sign in.",
   alreadyInstalled: "This CLI is already installed.",
   installedRestartNeeded: "Installer finished, but the CLI was not detected yet. Click Refresh or restart DSH.",
+  codexDesktopUpdateRestart: "Codex Desktop was updated. Reopen it, then click Refresh to check the bundled CLI version.",
+  updateTerminalOpened: "The update is waiting for administrator authentication in the terminal. Click Refresh when it finishes.",
   updateNotInstalled: "This CLI is not installed yet.",
   installFailed: "Install failed: {error}",
   updateFailed: "Update failed: {error}",
@@ -2998,6 +3032,8 @@ var EN = {
 
 // plugins/cli-bridge/src/client/i18n/zh.js
 var ZH = {
+  steeringWaitingForStep: "\u63D2\u8BDD\u5DF2\u6536\u5230\uFF0C\u7B49\u5F85\u5F53\u524D\u6B65\u9AA4\u7ED3\u675F\u3002",
+  steeringWaitingForSession: "\u63D2\u8BDD\u5DF2\u6536\u5230\uFF0C\u7B49\u5F85\u4F1A\u8BDD\u7EE7\u7EED\u3002",
   sectionTitle: "CLI \u8FDE\u63A5",
   sectionDesc: "\u628A\u672C\u673A\u5DF2\u767B\u5F55\u7684 AI \u547D\u4EE4\u884C\u5DE5\u5177\u5F53\u4F5C\u6A21\u578B\u4F7F\u7528\u3002\u8FDE\u63A5\u540E\uFF0C\u5B83\u7684\u6A21\u578B\u4F1A\u51FA\u73B0\u5728\u8F93\u5165\u6846\u7684\u6A21\u578B\u9009\u62E9\u5668\u91CC\u3002",
   capabilitiesHint: "CLI \u6A21\u578B\u4F7F\u7528\u81EA\u8EAB\u7684\u5DE5\u5177\u3001\u63D2\u4EF6\u4E0E MCP\uFF1B\u5404 CLI \u53CA\u5DE5\u4F5C\u533A\u4E2D\u7684\u81EA\u5B9A\u4E49\u6280\u80FD\uFF08\u542B WSL \u8F6F\u94FE\u63A5\u76EE\u5F55\uFF09\u4E5F\u4F1A\u540C\u6B65\u663E\u793A\u5728\u8F93\u5165\u6846 `/` \u6280\u80FD\u83DC\u5355\u91CC\uFF1B\u8F93\u5165\u6846\u7684\u6743\u9650\u6A21\u5F0F\u4F1A\u8F6C\u6210\u5BF9\u5E94 CLI \u7684\u6C99\u7BB1\u53C2\u6570\u3002",
@@ -3055,6 +3091,8 @@ var ZH = {
   installedVersionSignIn: "\u5B89\u88C5\u5B8C\u6210\uFF08{version}\uFF09\u3002\u5982\u9700\u767B\u5F55\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C {cmd}\u3002",
   alreadyInstalled: "\u8BE5 CLI \u5DF2\u5B89\u88C5\u3002",
   installedRestartNeeded: "\u5B89\u88C5\u5DF2\u5B8C\u6210\uFF0C\u4F46\u6682\u672A\u68C0\u6D4B\u5230\u53EF\u6267\u884C\u6587\u4EF6\uFF0C\u8BF7\u7A0D\u540E\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u6216\u91CD\u542F DSH\u3002",
+  codexDesktopUpdateRestart: "Codex \u684C\u9762\u5E94\u7528\u5DF2\u66F4\u65B0\u3002\u91CD\u65B0\u6253\u5F00 Codex \u540E\uFF0C\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u67E5\u770B\u968F\u5E94\u7528\u5B89\u88C5\u7684 CLI \u7248\u672C\u3002",
+  updateTerminalOpened: "\u8BF7\u5728\u5F39\u51FA\u7684\u7EC8\u7AEF\u4E2D\u5B8C\u6210\u7BA1\u7406\u5458\u9A8C\u8BC1\u3002\u66F4\u65B0\u7ED3\u675F\u540E\uFF0C\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u67E5\u770B\u7248\u672C\u3002",
   updateNotInstalled: "\u8BE5 CLI \u5C1A\u672A\u5B89\u88C5\u3002",
   installFailed: "\u5B89\u88C5\u5931\u8D25\uFF1A{error}",
   updateFailed: "\u66F4\u65B0\u5931\u8D25\uFF1A{error}",
@@ -3155,7 +3193,26 @@ var { dictFor, makeTranslate, withTranslate } = createI18n({
 });
 
 // plugins/cli-bridge/src/client/styles/composer.css
-var composer_default = `.clib-bolt { flex: none; display: block; color: var(--dsw-alias-label-tertiary); transition: color 120ms ease; }
+var composer_default = `.clib-steering-status {
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
+  max-width: var(--dsh-composer-card-max-width, 760px);
+  margin: 0 auto;
+  padding-inline: var(--dsh-composer-dock-inset, 12px);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.clib-steering-status:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.clib-bolt { flex: none; display: block; color: var(--dsw-alias-label-tertiary); transition: color 120ms ease; }
 .clib-bolt[data-active="true"] { color: var(--dsw-alias-brand-primary); }
 .clib-fast-chip {
   box-sizing: border-box;
@@ -3425,6 +3482,7 @@ var index_default = {
     }
     const Page = withTranslate(context, BridgePage, {});
     const Footer = withTranslate(context, BridgeFooter, {});
+    const Status = withTranslate(context, SteeringStatus);
     const t = makeTranslate(context);
     context.slots.inject("settings.section", () => context.slots.register({
       name: "settings.section",
@@ -3444,6 +3502,11 @@ var index_default = {
       order: 40,
       label: () => t("modelsTitle")
     }, Footer));
+    context.slots.inject("conversation.input.dock", () => context.slots.register({
+      name: "conversation.input.dock",
+      id: "dsh-workbench-steering-status",
+      order: 10
+    }, Status));
     try {
       context.effect(() => {
         if (typeof document === "undefined" || !document.head) return void 0;

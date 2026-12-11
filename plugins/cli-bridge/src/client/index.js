@@ -4,6 +4,7 @@
 import { CodexFastComposerButton, CodexFastMenuOption } from './components/codex-fast.js'
 import { ComposerQuotaButton } from './components/composer-quota.js'
 import { BridgeFooter, BridgeIcon, BridgePage } from './components/settings-page.js'
+import { SteeringStatus } from './components/steering-status.js'
 import { installModelEnvironmentFilter } from './features/model-env-filter.js'
 import { EN, makeTranslate, withTranslate, ZH } from './i18n/index.js'
 import COMPOSER_CSS from './styles/composer.css'
@@ -22,6 +23,7 @@ export default {
 
     const Page = withTranslate(context, BridgePage, {})
     const Footer = withTranslate(context, BridgeFooter, {})
+    const Status = withTranslate(context, SteeringStatus)
     const t = makeTranslate(context)
 
     context.slots.inject('settings.section', () => context.slots.register({
@@ -44,6 +46,12 @@ export default {
       order: 40,
       label: () => t('modelsTitle'),
     }, Footer))
+
+    context.slots.inject('conversation.input.dock', () => context.slots.register({
+      name: 'conversation.input.dock',
+      id: 'dsh-workbench-steering-status',
+      order: 10,
+    }, Status))
 
     // Inject composer & switch styles once for the plugin's lifetime.
     try {

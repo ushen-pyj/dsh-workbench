@@ -298,7 +298,12 @@ function resolveRoutableSelection(candidate, groups, { allowProviderFallback = f
   const group = groups.find((g) => g?.id === candidate.provider)
   if (group === undefined || !Array.isArray(group.models) || group.models.length === 0) return null
   const matched = findModelWithLegacyEffortFallback(group.models, candidate.model, candidate.reasoningEffort)
-  if (matched !== null) return buildSelectionForModel(group, matched.model, matched.effort)
+  if (matched !== null) {
+    // An omitted effort is itself a preference to follow the provider default.
+    return matched.effort === undefined
+      ? { provider: group.id, model: matched.model.id }
+      : buildSelectionForModel(group, matched.model, matched.effort)
+  }
   if (allowProviderFallback) return buildSelectionForModel(group, group.models[0], candidate.reasoningEffort)
   return null
 }
@@ -340,9 +345,6 @@ function pickFallbackSelectionForEnv(rawCurrent, matchingGroups, cwd, env) {
   return null
 }
 
-const autoSelectingSessions = new Set()
-const lastAutoAttemptBySession = new Map()
-
 /** Wrap one Session directory's snapshot source & select verb (idempotent per directory). */
 function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatchers) {
   const store = directory?.store
@@ -357,12 +359,25 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
   let cachedCwd
   let cachedValue = null
   let activeSubscribers = 0
+  let syncQueued = false
+  let autoSelecting = false
+  let lastAutoAttempt = null
+  let manualSelectionsInFlight = 0
+  let manualSelectionVersion = 0
+  let acceptedManualChoice = null
   const currentCwd = () => resolveSessionCwd(sessionId, sessions, getWorkspaces())
 
-  const runWorkspaceModelSync = (raw) => {
+  const runWorkspaceModelSync = async () => {
     if (originalSelect === null) return
-    if (activeSubscribers <= 0) return
+    const cwd = currentCwd()
+    if (cwd === null) return
+    const raw = originalGetSnapshot()
     if (raw === null || typeof raw !== 'object') return
+    if (acceptedManualChoice !== null && !acceptedManualChoice.remembered) {
+      recordWorkspacePreference(cwd, acceptedManualChoice.selection, raw.groups)
+      acceptedManualChoice.remembered = true
+    }
+    if (activeSubscribers <= 0 || manualSelectionsInFlight > 0 || autoSelecting) return
     if (raw.status !== 'ready' || raw.pending !== null || raw.current === null) return
     if (!Array.isArray(raw.groups) || raw.groups.length === 0) return
     try {
@@ -370,35 +385,42 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
     } catch {
       /* ignore */
     }
-    const cwd = currentCwd()
-    if (cwd === null) return
     const env = workspaceEnvironmentOf(cwd)
     if (env.kind === 'unknown') return
     const matchingGroups = matchingGroupsForEnv(raw.groups, env)
     if (matchingGroups.length === 0) return
 
-    const current = raw.current
+    let isBlank = false
+    let recorded = null
+    try {
+      const session = sessions?.binding?.(sessionId)?.session
+      const listed = sessions?.list?.getSnapshot?.()?.byId?.[sessionId]
+      isBlank = (session?.getSnapshot?.()?.blank ?? listed?.blank) === true
+      const projected = session?.projections?.faceOf?.('modelSelection')?.getSnapshot?.()
+        ?? listed?.projectionValues?.modelSelection
+      recorded = sanitizeSelection(projected?.next ?? projected?.pending ?? projected?.lastUsed)
+    } catch {
+      /* ignore */
+    }
+    // The selection RPC can settle before its projection reaches this client.
+    if (acceptedManualChoice !== null && !acceptedManualChoice.projected) {
+      if (sameSelection(recorded, acceptedManualChoice.selection)) {
+        acceptedManualChoice.projected = true
+      } else if (selectionMatchesEnv(acceptedManualChoice.selection, env, raw.groups)) {
+        return
+      }
+    }
+
+    const current = recorded ?? raw.current
     const isCurrentCli = typeof current.provider === 'string' && current.provider.startsWith('dsh-workbench-')
     const currentGroup = raw.groups.find((g) => g?.id === current.provider)
     const isCrossEnvMismatch = (env.kind === 'windows' || env.kind === 'wsl')
       && isCurrentCli
       && !groupMatchesEnvironment(currentGroup ?? { id: current.provider, name: '' }, env)
 
-    let isBlank = false
-    let hasExplicitModel = false
-    try {
-      const binding = sessions?.binding?.(sessionId)
-      isBlank = binding?.session?.getSnapshot?.()?.blank === true
-        || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.blank === true
-      const projected = binding?.session?.projections?.faceOf?.('modelSelection')?.getSnapshot?.()
-      hasExplicitModel = projected?.next != null
-    } catch {
-      /* ignore */
-    }
-
     // Seed remembered preference from sessions that already have a valid explicit model.
-    if (hasExplicitModel && !isCrossEnvMismatch) {
-      recordWorkspacePreference(cwd, current, raw.groups, { onlyIfEmpty: true })
+    if (recorded !== null && !isCrossEnvMismatch) {
+      recordWorkspacePreference(cwd, recorded, raw.groups, { onlyIfEmpty: true })
       return
     }
 
@@ -406,7 +428,7 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
     if (isCrossEnvMismatch) {
       seedPrefsFromSessionList(sessions)
       target = pickFallbackSelectionForEnv(current, matchingGroups, cwd, env)
-    } else if (isBlank && !hasExplicitModel) {
+    } else if (isBlank) {
       seedPrefsFromSessionList(sessions)
       const wsKey = normalizeWorkspaceKey(cwd)
       const envKey = envKeyOf(env)
@@ -415,35 +437,41 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
     }
 
     if (target === null || sameSelection(target, current)) return
-    const wsKey = normalizeWorkspaceKey(cwd) ?? ''
-    const attemptKey = `${wsKey}|${current.provider}/${current.model}|${target.provider}/${target.model}/${target.reasoningEffort ?? ''}`
-    if (autoSelectingSessions.has(sessionId) || lastAutoAttemptBySession.get(sessionId) === attemptKey) return
-    autoSelectingSessions.add(sessionId)
-    lastAutoAttemptBySession.set(sessionId, attemptKey)
+    const attemptKey = JSON.stringify([normalizeWorkspaceKey(cwd), current, target])
+    if (lastAutoAttempt === attemptKey) return
+    lastAutoAttempt = attemptKey
+    autoSelecting = true
+    try {
+      await originalSelect(target)
+    } finally {
+      autoSelecting = false
+    }
+  }
+
+  const scheduleWorkspaceModelSync = () => {
+    if (syncQueued) return
+    syncQueued = true
     queueMicrotask(() => {
-      void Promise.resolve(originalSelect(target))
-        .catch(() => {})
-        .finally(() => {
-          autoSelectingSessions.delete(sessionId)
-        })
+      syncQueued = false
+      void runWorkspaceModelSync().catch(() => {})
     })
   }
 
   if (originalSelect !== null && directory.__dshWorkbenchSelectWrapped !== true) {
     directory.select = async function wrappedSelect(selection) {
-      const result = await originalSelect(selection)
+      const version = ++manualSelectionVersion
+      manualSelectionsInFlight += 1
       try {
-        if (result === undefined || result?.ok !== false) {
-          const cwd = currentCwd()
-          if (cwd !== null) {
-            const raw = originalGetSnapshot()
-            recordWorkspacePreference(cwd, selection, raw?.groups ?? null)
-          }
+        const result = await originalSelect(selection)
+        const clean = sanitizeSelection(selection)
+        if (clean !== null && result?.ok !== false && version > (acceptedManualChoice?.version ?? 0)) {
+          acceptedManualChoice = { version, selection: clean, remembered: false, projected: false }
         }
-      } catch {
-        /* ignore */
+        return result
+      } finally {
+        manualSelectionsInFlight -= 1
+        scheduleWorkspaceModelSync()
       }
-      return result
     }
     try {
       Object.defineProperty(directory, '__dshWorkbenchSelectWrapped', { value: true, enumerable: false })
@@ -472,17 +500,17 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
       activeSubscribers += 1
       const unsubs = []
       const onStoreChange = () => {
-        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
+        scheduleWorkspaceModelSync()
         listener()
       }
       const unsubStore = originalSubscribe(onStoreChange)
       if (typeof unsubStore === 'function') unsubs.push(unsubStore)
       let lastCwd = currentCwd()
       const onMetaChange = () => {
+        scheduleWorkspaceModelSync()
         const nextCwd = currentCwd()
         if (nextCwd === lastCwd) return
         lastCwd = nextCwd
-        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
         listener()
       }
       const addSub = (observable) => {
@@ -502,9 +530,7 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
       }
       if (metaWatchers !== undefined) metaWatchers.add(onMetaChange)
       // Check immediately on mount (e.g. switching to another workspace's blank session).
-      queueMicrotask(() => {
-        try { runWorkspaceModelSync(originalGetSnapshot()) } catch { /* ignore */ }
-      })
+      scheduleWorkspaceModelSync()
       return () => {
         activeSubscribers = Math.max(0, activeSubscribers - 1)
         if (metaWatchers !== undefined) metaWatchers.delete(onMetaChange)

@@ -1,4 +1,6 @@
 export const EN = {
+  steeringWaitingForStep: 'Follow-up received. Waiting for the current step to finish.',
+  steeringWaitingForSession: 'Follow-up received. Waiting for the conversation to resume.',
   sectionTitle: 'CLI connections',
   sectionDesc:
     'Use the AI CLIs already signed in on this machine as models. A connected CLI appears in the composer model picker.',
@@ -58,6 +60,8 @@ export const EN = {
   installedVersionSignIn: 'Installed ({version}). Run `{cmd}` in your terminal to sign in.',
   alreadyInstalled: 'This CLI is already installed.',
   installedRestartNeeded: 'Installer finished, but the CLI was not detected yet. Click Refresh or restart DSH.',
+  codexDesktopUpdateRestart: 'Codex Desktop was updated. Reopen it, then click Refresh to check the bundled CLI version.',
+  updateTerminalOpened: 'The update is waiting for administrator authentication in the terminal. Click Refresh when it finishes.',
   updateNotInstalled: 'This CLI is not installed yet.',
   installFailed: 'Install failed: {error}',
   updateFailed: 'Update failed: {error}',

@@ -102,6 +102,8 @@ export function describeNotice(notice, provider, t) {
     return { tone: 'error', text: t('installFailed', { error: notice.error || t('saveFailed') }) }
   }
   if (notice.action === 'update') {
+    if (notice.status === 'updated-restart-needed') return { tone: 'info', text: t('codexDesktopUpdateRestart') }
+    if (notice.status === 'update-terminal-opened') return { tone: 'info', text: t('updateTerminalOpened') }
     if (notice.status === 'up-to-date') {
       const version = notice.afterVersion || notice.beforeVersion || notice.latestVersion || provider?.version || null
       return {

@@ -951,7 +951,7 @@ function describeAcpToolCall(update) {
 import { spawn } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { delimiter, join as join2 } from "node:path";
+import { delimiter, dirname, join as join2 } from "node:path";
 function isDefaultModel(model) {
   return model === void 0 || model === null || model === "" || model === "default";
 }
@@ -1268,7 +1268,7 @@ function installCommandFor(provider) {
   return process.platform === "win32" ? provider.install ?? null : provider.installUnix ?? provider.install ?? null;
 }
 function updateCommandFor(provider) {
-  return process.platform === "win32" ? provider.update ?? provider.install ?? null : provider.updateUnix ?? provider.update ?? provider.installUnix ?? provider.install ?? null;
+  return process.platform === "win32" ? provider.update ?? provider.install ?? null : provider.updateUnix ?? provider.installUnix ?? null;
 }
 function parseVersionLine(text) {
   return cleanOutput(text ?? "").split("\n").map((line) => line.trim()).find((line) => line !== "")?.slice(0, 120) ?? null;
@@ -1312,10 +1312,8 @@ function compareSemver(a, b) {
   }
   return 0;
 }
-function isNpmManaged(binPath) {
-  if (typeof binPath !== "string" || binPath === "") return false;
-  const normalized = binPath.replace(/\\/g, "/").toLowerCase();
-  return normalized.includes("/npm/") || normalized.includes("/.npm-global/") || normalized.includes("/node_modules/") || normalized.includes("/nvm/") || normalized.includes("/fnm/") || normalized.includes("/volta/") || normalized.includes("/pnpm/") || normalized.endsWith(".cmd");
+function isNpmManaged(binPath, npmPackage) {
+  return /\.cmd$/i.test(binPath) && isAnyFile(join2(dirname(binPath), "node_modules", npmPackage, "package.json"));
 }
 function conciseError(text, fallback) {
   const lines = cleanOutput(text ?? "").split("\n").map((line) => line.trim()).filter((line) => line !== "");
@@ -2267,7 +2265,8 @@ function buildProviders(config) {
       installUnix: typeof extra.installUnix === "string" && extra.installUnix.trim() !== "" ? extra.installUnix.trim() : base.installUnix,
       update: typeof extra.update === "string" && extra.update.trim() !== "" ? extra.update.trim() : base.update,
       updateUnix: typeof extra.updateUnix === "string" && extra.updateUnix.trim() !== "" ? extra.updateUnix.trim() : base.updateUnix,
-      customUpdate: typeof extra.update === "string" && extra.update.trim() !== "" || typeof extra.updateUnix === "string" && extra.updateUnix.trim() !== "",
+      customUpdate: typeof extra.update === "string" && extra.update.trim() !== "",
+      customUpdateUnix: typeof extra.updateUnix === "string" && extra.updateUnix.trim() !== "",
       updateArgs: Array.isArray(extra.updateArgs) ? extra.updateArgs.filter((arg) => typeof arg === "string" && arg !== "") : base.updateArgs,
       loginArgs: Array.isArray(extra.loginArgs) ? extra.loginArgs.filter((arg) => typeof arg === "string") : base.loginArgs ?? [],
       probeArgs: Array.isArray(extra.probeArgs) ? extra.probeArgs.filter((arg) => typeof arg === "string" && arg !== "") : base.probeArgs,
@@ -2346,7 +2345,7 @@ ${discoverRun.err ?? ""}`);
 
 // plugins/cli-bridge/src/host/state.js
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join as join5 } from "node:path";
+import { dirname as dirname2, join as join5 } from "node:path";
 function sanitizeHiddenModelsList(list) {
   if (!Array.isArray(list)) return [];
   const seen = /* @__PURE__ */ new Set();
@@ -2509,7 +2508,7 @@ function readModelCache(filePath = MODELS_CACHE_FILE) {
 }
 function writeModelCache(cache, filePath = MODELS_CACHE_FILE) {
   try {
-    mkdirSync(dirname(filePath), { recursive: true });
+    mkdirSync(dirname2(filePath), { recursive: true });
     const payload = JSON.stringify({
       version: 1,
       local: cache?.local ?? {},
@@ -2895,7 +2894,7 @@ function createStateController(rt) {
 // plugins/cli-bridge/src/host/detection.js
 import { spawn as spawn3 } from "node:child_process";
 import { homedir as homedir5 } from "node:os";
-import { join as join6 } from "node:path";
+import { dirname as dirname3, join as join6 } from "node:path";
 
 // plugins/cli-bridge/src/host/parsers.js
 import { readFileSync as readFileSync3 } from "node:fs";
@@ -3513,6 +3512,80 @@ function parseCodexRateLimits(result) {
   return quota;
 }
 
+// plugins/cli-bridge/src/host/updates.js
+import { realpathSync } from "node:fs";
+var CODEX_STORE_PACKAGE_ID = "9PLM9XGG6VKS";
+var CLAUDE_APT_UPDATE_COMMAND = "sudo apt-get update && sudo apt-get install --only-upgrade claude-code";
+var APT_AUTH_REQUIRED = "APT requires administrator authentication.";
+function needsClaudeAptAuthentication(run) {
+  return run.code === 77 && run.err.includes(APT_AUTH_REQUIRED);
+}
+function isWinGetUpToDate(code) {
+  return code != null && code >>> 0 === 2316632107;
+}
+function isCodexStoreExecutable(provider, binPath) {
+  return provider.id === "codex" && /[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+[\\/]app[\\/]resources[\\/]codex\.exe$/i.test(binPath);
+}
+function winGetPackageId(provider, binPath) {
+  const id = { codex: "OpenAI.Codex", claude: "Anthropic.ClaudeCode" }[provider.id];
+  if (id === void 0) return null;
+  let resolved = binPath;
+  try {
+    resolved = realpathSync(binPath);
+  } catch {
+  }
+  const normalized = resolved.replace(/\\/g, "/").toLowerCase();
+  return normalized.includes(`/winget/packages/${id.toLowerCase()}_`) ? id : null;
+}
+function isCodexDesktopWslExecutable(provider, binPath) {
+  return provider.id === "codex" && /\/\.local\/share\/codex\/(?:desktop-cli\/public\/)?runtime-[^/]+\/codex$/.test(binPath);
+}
+function linuxUpdateScript(provider, binPath, { wsl = false } = {}) {
+  const updateArgs = provider.updateArgs ?? [];
+  const fallback = provider.updateUnix ?? provider.installUnix ?? null;
+  const script = [
+    wsl ? WSL_CLEAN_PATH_SH : "",
+    `bin_path=${shSingleQuote(binPath)}`,
+    'PATH="${bin_path%/*}:$PATH"',
+    "export PATH"
+  ];
+  if (provider.customUpdateUnix || updateArgs.length === 0) {
+    return [...script, fallback ?? "exit 1"].join("\n");
+  }
+  if (provider.id === "claude") {
+    script.push(
+      "if command -v dpkg-query >/dev/null && command -v apt-get >/dev/null &&",
+      '  dpkg-query -S -- "$bin_path" 2>/dev/null | grep -Fxq "claude-code: $bin_path"; then',
+      '  if [ "$(id -u)" -eq 0 ]; then',
+      "    apt-get update && exec apt-get install -y --only-upgrade claude-code",
+      "  fi",
+      "  if ! sudo -n true; then",
+      `    echo "${APT_AUTH_REQUIRED} In this distro, run: ${CLAUDE_APT_UPDATE_COMMAND}" >&2`,
+      "    exit 77",
+      "  fi",
+      "  sudo -n apt-get update && exec sudo -n apt-get install -y --only-upgrade claude-code",
+      "  exit $?",
+      "fi"
+    );
+  }
+  if (provider.npmPackage !== void 0) {
+    script.push(
+      `package=${shSingleQuote(provider.npmPackage)}`,
+      "if command -v npm >/dev/null && npm_root=$(npm root -g 2>/dev/null); then",
+      '  target=$(readlink -f -- "$bin_path")',
+      '  package_dir=$(readlink -f -- "$npm_root/$package")',
+      '  if [ -n "$package_dir" ]; then',
+      '    case "$target" in',
+      '      "$package_dir"/*) exec npm install -g "${package}@latest" ;;',
+      "    esac",
+      "  fi",
+      "fi"
+    );
+  }
+  script.push(`exec "$bin_path" ${updateArgs.map(shSingleQuote).join(" ")}`);
+  return script.join("\n");
+}
+
 // plugins/cli-bridge/src/host/detection.js
 function createDetectionService(rt, deps = {}) {
   const {
@@ -3569,7 +3642,7 @@ function createDetectionService(rt, deps = {}) {
       });
       child.on("close", (code) => {
         clearTimeout(timer);
-        resolveWait({ ok: code === 0, out, err });
+        resolveWait({ ok: code === 0, code, out, err });
       });
     });
   }
@@ -4014,6 +4087,19 @@ ${run.err}`);
       state: services.controller.fullStateSnapshot()
     };
   }
+  async function runWinGetUpgrade(provider, packageId, source) {
+    const winget = whichSync(["winget"], pathDirs()) ?? "winget.exe";
+    const args = ["upgrade", "--id", packageId, "--exact", "--source", source, "--disable-interactivity"];
+    const run = await runCapture(winget, args, INSTALL_TIMEOUT_MS, provider);
+    return isWinGetUpToDate(run.code) ? { ...run, ok: true, upToDate: true } : run;
+  }
+  let codexStoreUpdate = null;
+  function updateCodexStore(provider) {
+    codexStoreUpdate ??= runWinGetUpgrade(provider, CODEX_STORE_PACKAGE_ID, "msstore").finally(() => {
+      codexStoreUpdate = null;
+    });
+    return codexStoreUpdate;
+  }
   async function updateProvider(route) {
     const provider = byRoute.get(route);
     if (provider === void 0) return { httpStatus: 400, ok: false, error: `Unknown provider "${String(route)}".` };
@@ -4031,10 +4117,13 @@ ${run.err}`);
       } else {
         const beforeVersion = (await probeVersion(detected.binPath, provider)).version;
         const beforeSemver = extractSemver(beforeVersion);
+        const windows = process.platform === "win32";
+        const store = windows && !provider.customUpdate && isCodexStoreExecutable(provider, detected.binPath);
+        const winGetId = windows && !store && !provider.customUpdate ? winGetPackageId(provider, detected.binPath) : null;
         const hasUpdateArgs = Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0;
         const updateCmd = updateCommandFor(provider);
-        if (!provider.customUpdate && provider.npmPackage !== void 0 && (isNpmManaged(detected.binPath) || !hasUpdateArgs)) {
-          const npmBin = whichSync(["npm"], pathDirs());
+        if (windows && !store && winGetId === null && !provider.customUpdate && provider.npmPackage !== void 0 && (isNpmManaged(detected.binPath, provider.npmPackage) || !hasUpdateArgs)) {
+          const npmBin = whichSync(["npm"], [dirname3(detected.binPath), ...pathDirs()]);
           if (npmBin !== void 0) {
             let latestVersion = null;
             const viewRun = await runCapture(npmBin, ["view", provider.npmPackage, "version"], 15e3, provider);
@@ -4083,20 +4172,28 @@ ${upgradeRun.err}`);
         }
         if (result === null) {
           let run = null;
-          let combined = "";
-          if (!provider.customUpdate && hasUpdateArgs) {
+          if (store) {
+            run = await updateCodexStore(provider);
+          } else if (winGetId !== null) {
+            run = await runWinGetUpgrade(provider, winGetId, "winget");
+          } else if (!windows && !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, detected.binPath)) {
+            run = { ok: false, out: "", err: "This WSL CLI is managed by Codex Desktop. Update the Codex application on Windows and reopen it." };
+          } else if (!windows && (hasUpdateArgs || updateCmd !== null)) {
+            run = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider);
+            if (!provider.customUpdateUnix && provider.npmPackage === void 0 && updateCmd !== null && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
+${run.err}`)) {
+              const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}
+${updateCmd}`;
+              run = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider);
+            }
+          } else if (windows && !provider.customUpdate && hasUpdateArgs) {
             run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider);
-            combined = cleanOutput(`${run.out}
-${run.err}`);
-            if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
+            if (!run.ok && provider.npmPackage === void 0 && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
+${run.err}`)) {
               run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
-              combined = cleanOutput(`${run.out}
-${run.err}`);
             }
           } else if (updateCmd !== null) {
             run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
-            combined = cleanOutput(`${run.out}
-${run.err}`);
           } else {
             result = {
               action: "update",
@@ -4106,6 +4203,8 @@ ${run.err}`);
             };
           }
           if (result === null && run !== null) {
+            const combined = cleanOutput(`${run.out}
+${run.err}`);
             if (!run.ok) {
               result = {
                 action: "update",
@@ -4116,7 +4215,8 @@ ${run.err}`);
             } else {
               await refreshSystemPath();
               const refreshed = await refreshProvider(provider);
-              const status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined });
+              let status = classifyUpdateOutcome({ beforeVersion, afterVersion: refreshed.version, output: combined });
+              if (store && !run.upToDate && status === "up-to-date") status = "updated-restart-needed";
               result = {
                 action: "update",
                 status,
@@ -4149,6 +4249,7 @@ ${run.err}`);
     refreshProviderQuota,
     refreshVersions,
     installProvider,
+    updateCodexStore,
     updateProvider
   };
 }
@@ -5514,7 +5615,7 @@ function createRuntimeContext(ctx, config) {
 // plugins/cli-bridge/src/host/skills.js
 import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
 import { homedir as homedir7 } from "node:os";
-import { dirname as dirname2, join as join9 } from "node:path";
+import { dirname as dirname4, join as join9 } from "node:path";
 function createSkillsService(rt) {
   const {
     ctx,
@@ -5733,7 +5834,7 @@ fi
       } catch {
         break;
       }
-      const parent = dirname2(cur);
+      const parent = dirname4(cur);
       if (parent === cur) break;
       cur = parent;
     }
@@ -7047,7 +7148,7 @@ import { spawn as spawn4 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname3, join as join11 } from "node:path";
+import { dirname as dirname5, join as join11 } from "node:path";
 function buildLinuxLoginShellCommand(binPath, loginArgs) {
   const binDir = posixDirname(binPath);
   const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(" ");
@@ -7131,6 +7232,7 @@ function createWslEnvService(rt, deps = {}) {
         clearTimeout(timer);
         resolveWait({
           ok: code === 0,
+          code,
           out: cleanOutput(decodeWslBuffer(Buffer.concat(outChunks))),
           err: cleanOutput(decodeWslBuffer(Buffer.concat(errChunks)))
         });
@@ -7553,22 +7655,24 @@ ${verRun.err}`);
     } catch {
     }
   }
-  async function launchLoginTerminal({ provider, binPath, distro, displayCommand }) {
-    if (typeof deps.launchLoginTerminal === "function") {
-      return deps.launchLoginTerminal({ provider, binPath, distro, displayCommand });
+  async function launchCliTerminal({ provider, binPath, distro, displayCommand, operation = "sign-in", args = provider.loginArgs ?? [] }) {
+    if (typeof deps.launchCliTerminal === "function") {
+      return deps.launchCliTerminal({ provider, binPath, distro, displayCommand, operation, args });
     }
-    const loginArgs = Array.isArray(provider.loginArgs) ? provider.loginArgs : [];
     const label = distro !== null ? `${provider.name} (WSL: ${distro})` : provider.name;
+    const action = operation === "update" ? "Update" : "Sign in to";
+    const title = operation === "update" ? "Update" : "Sign in";
+    const completion = operation === "update" ? "Update finished. Click Refresh in DeepSeek Harness to check the CLI version." : "Sign-in finished. You can return to DeepSeek Harness.";
     const loginDir = join11(tmpdir2(), "dsh-cli-bridge", "login");
     mkdirSync3(loginDir, { recursive: true });
     sweepOldLoginScripts(loginDir);
     const stamp = `${provider.id}-${Date.now()}-${randomBytes3(3).toString("hex")}`;
     if (process.platform === "win32") {
       const scriptPath2 = join11(loginDir, `login-${stamp}.ps1`);
-      const psArgs = loginArgs.map(psSingleQuote).join(", ");
+      const psArgs = args.map(psSingleQuote).join(", ");
       const invokeLines = distro !== null ? [
         `$env:WSL_UTF8 = '1'`,
-        `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, loginArgs))}`,
+        `$linuxCmd = ${psSingleQuote(buildLinuxLoginShellCommand(binPath, args))}`,
         `& wsl.exe -d ${psSingleQuote(distro)} -e sh -c $linuxCmd`
       ] : [
         `$bin = ${psSingleQuote(binPath)}`,
@@ -7579,22 +7683,22 @@ ${verRun.err}`);
         "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
         "Remove-Item Env:CI -ErrorAction SilentlyContinue",
-        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in \xB7 ${label}`)}`,
+        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`${title} \xB7 ${label}`)}`,
         "try {",
         '  Write-Host ""',
         `  Write-Host ${psSingleQuote(`DeepSeek Harness \xB7 CLI Bridge`)} -ForegroundColor Cyan`,
-        `  Write-Host ${psSingleQuote(`Sign in to ${label}`)} -ForegroundColor White`,
+        `  Write-Host ${psSingleQuote(`${action} ${label}`)} -ForegroundColor White`,
         `  Write-Host ${psSingleQuote(`Command: ${displayCommand}`)} -ForegroundColor DarkGray`,
-        `  Write-Host 'Complete sign-in below. DeepSeek Harness will detect it automatically.' -ForegroundColor DarkGray`,
+        ...operation === "sign-in" ? ["  Write-Host 'Complete sign-in below. DeepSeek Harness will detect it automatically.' -ForegroundColor DarkGray"] : [],
         '  Write-Host ""',
         ...invokeLines.map((line) => `  ${line}`),
         "  $exitCode = $LASTEXITCODE",
         '  Write-Host ""',
         "  if ($null -eq $exitCode -or $exitCode -eq 0) {",
-        '    Write-Host "Sign-in finished. You can return to DeepSeek Harness." -ForegroundColor Green',
+        `    Write-Host ${psSingleQuote(completion)} -ForegroundColor Green`,
         "    Start-Sleep -Seconds 2",
         "  } else {",
-        '    Write-Host "Sign-in command exited with code $exitCode. Review the output above, then press Enter to close." -ForegroundColor Yellow',
+        `    Write-Host "${title} command exited with code $exitCode. Review the output above, then press Enter to close." -ForegroundColor Yellow`,
         '    Read-Host "Press Enter to close" | Out-Null',
         "  }",
         "} finally {",
@@ -7648,10 +7752,10 @@ ${verRun.err}`);
       const winPs = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
       const exactDistro = process.env.DSH_WORKBENCH_WSL_DISTRO?.trim() || process.env.WSL_DISTRO_NAME?.trim() || null;
       if (isFile(winPs) && exactDistro !== null) {
-        const linuxCmd = buildLinuxLoginShellCommand(binPath, loginArgs);
+        const linuxCmd = buildLinuxLoginShellCommand(binPath, args);
         const psInner = [
           "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-          `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`Sign in \xB7 ${label}`)}`,
+          `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(`${title} \xB7 ${label}`)}`,
           `$env:WSL_UTF8 = '1'`,
           `& wsl.exe -d ${psSingleQuote(exactDistro)} -e sh -c ${psSingleQuote(linuxCmd)}`,
           'if ($LASTEXITCODE -ne 0) { Read-Host "Press Enter to close" | Out-Null }'
@@ -7663,24 +7767,24 @@ ${verRun.err}`);
       }
     }
     const scriptPath = join11(loginDir, `login-${stamp}.sh`);
-    const shCmd = [shSingleQuote(binPath), ...loginArgs.map(shSingleQuote)].join(" ");
-    const binDir = dirname3(binPath);
+    const shCmd = [shSingleQuote(binPath), ...args.map(shSingleQuote)].join(" ");
+    const binDir = dirname5(binPath);
     const shScript = [
       "#!/usr/bin/env sh",
       `trap 'rm -f "$0"' EXIT`,
       "unset CI",
       `export PATH=${shSingleQuote(binDir)}:"$PATH"`,
       'printf "\\nDeepSeek Harness \xB7 CLI Bridge\\n"',
-      `printf "Sign in to %s\\n" ${shSingleQuote(label)}`,
+      `printf "%s\\n" ${shSingleQuote(`${action} ${label}`)}`,
       `printf "Command: %s\\n\\n" ${shSingleQuote(displayCommand)}`,
       shCmd,
       "_code=$?",
       'printf "\\n"',
       'if [ "$_code" -eq 0 ]; then',
-      '  printf "Sign-in finished. You can return to DeepSeek Harness.\\n"',
+      `  printf '%s\\n' ${shSingleQuote(completion)}`,
       "  sleep 2",
       "else",
-      '  printf "Sign-in exited with code %s. Press Enter to close...\\n" "$_code"',
+      `  printf "${title} exited with code %s. Press Enter to close...\\n" "$_code"`,
       "  read -r _dummy",
       "fi"
     ].join("\n");
@@ -7748,7 +7852,7 @@ ${verRun.err}`);
       if (detected.binPath === null) {
         result = { action: "login", status: "not-installed", command };
       } else {
-        const launch = await launchLoginTerminal({
+        const launch = await launchCliTerminal({
           provider,
           binPath: detected.binPath,
           distro: null,
@@ -7791,7 +7895,7 @@ ${verRun.err}`);
       if (!info?.binPath || info.broken) {
         result = { action: "login", status: "not-installed", command };
       } else {
-        const launch = await launchLoginTerminal({
+        const launch = await launchCliTerminal({
           provider,
           binPath: info.binPath,
           distro,
@@ -7902,35 +8006,40 @@ ${run.err}`);
       if (!before?.binPath) {
         result = { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null };
       } else {
-        const updateCmd = provider.updateUnix ?? provider.installUnix ?? null;
-        let run = null;
-        let combined = "";
-        if (Array.isArray(provider.updateArgs) && provider.updateArgs.length > 0 && !provider.customUpdate) {
-          run = await runWslCapture(["-d", distro, "--", before.binPath, ...provider.updateArgs], INSTALL_TIMEOUT_MS);
-          combined = cleanOutput(`${run.out}
-${run.err}`);
-          if (!run.ok && UNKNOWN_UPDATE_CMD_RE.test(combined) && updateCmd !== null) {
-            run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
-${updateCmd}`);
-            combined = cleanOutput(`${run.out}
-${run.err}`);
-          }
-        } else if (updateCmd !== null) {
-          run = await runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, `${WSL_CLEAN_PATH_SH}
-${updateCmd}`);
-          combined = cleanOutput(`${run.out}
-${run.err}`);
+        const usesDesktop = !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, before.binPath);
+        const runLinuxScript = (script) => runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, script);
+        let run;
+        if (usesDesktop) {
+          run = await services.detection.updateCodexStore(provider);
         } else {
-          result = { action: "update", status: "failed", beforeVersion: before.version, error: `No update command configured for ${provider.name}.` };
-        }
-        if (result === void 0 && run !== null) {
-          if (!run.ok) {
-            result = { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) };
-          } else {
-            const after = (await probeWslDistro(distro))?.providers?.[provider.id];
-            const status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion: after?.version ?? null, output: combined });
-            result = { action: "update", status, beforeVersion: before.version, afterVersion: after?.version ?? null, latestVersion: null };
+          run = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }));
+          const fallback = provider.updateUnix ?? provider.installUnix;
+          if (!provider.customUpdateUnix && provider.npmPackage === void 0 && fallback != null && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
+${run.err}`)) {
+            run = await runLinuxScript(`${WSL_CLEAN_PATH_SH}
+${fallback}`);
           }
+        }
+        const combined = cleanOutput(`${run.out}
+${run.err}`);
+        if (!provider.customUpdateUnix && provider.id === "claude" && needsClaudeAptAuthentication(run)) {
+          const launch = await launchCliTerminal({
+            provider,
+            binPath: "/bin/sh",
+            distro,
+            displayCommand: CLAUDE_APT_UPDATE_COMMAND,
+            operation: "update",
+            args: ["-c", CLAUDE_APT_UPDATE_COMMAND]
+          });
+          result = launch.status === "launched" ? { action: "update", status: "update-terminal-opened", beforeVersion: before.version } : { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to launch ${provider.name} update in ${distro}.`) };
+        } else if (!run.ok) {
+          result = { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) };
+        } else {
+          const after = (await probeWslDistro(distro))?.providers?.[provider.id];
+          const afterVersion = after?.version ?? null;
+          let status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion, output: combined });
+          if (usesDesktop && !run.upToDate && status === "up-to-date") status = "updated-restart-needed";
+          result = { action: "update", status, beforeVersion: before.version, afterVersion, latestVersion: null };
         }
       }
     } finally {
