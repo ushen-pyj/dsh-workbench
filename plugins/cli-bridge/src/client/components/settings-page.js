@@ -104,6 +104,7 @@ export function describeNotice(notice, provider, t) {
   if (notice.action === 'update') {
     if (notice.status === 'updated-restart-needed') return { tone: 'info', text: t('codexDesktopUpdateRestart') }
     if (notice.status === 'update-terminal-opened') return { tone: 'info', text: t('updateTerminalOpened') }
+    if (notice.status === 'update-in-progress') return { tone: 'info', text: t('updateInProgress') }
     if (notice.status === 'up-to-date') {
       const version = notice.afterVersion || notice.beforeVersion || notice.latestVersion || provider?.version || null
       return {

@@ -16,6 +16,7 @@ import {
   ensureDistroMounted,
   expectedFrameKey,
   getSharedState,
+  inferStartPhase,
   isDistroConnecting,
   PANEL_ID,
   refreshState,
@@ -80,11 +81,9 @@ export default {
       if (!distro) return
       if (nav !== null) pendingNavByDistro.set(distro, nav)
 
-      const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro)
-      const phase = distroInfo?.host?.status === 'deploying' || (distroInfo?.probe && !distroInfo.probe.dshReady)
-        ? 'deploying'
-        : 'starting'
-      setDistroConnecting(distro, phase)
+      const sharedData = getSharedState().data
+      const distroInfo = (sharedData?.distros ?? []).find((d) => d.name === distro)
+      setDistroConnecting(distro, inferStartPhase(distroInfo, sharedData))
 
       if (startInFlightByDistro.has(distro)) return
 
@@ -183,7 +182,7 @@ export default {
           if (pluginDisposed) return
           const info = (fresh?.distros ?? []).find((d) => d.name === distro)
           const status = info?.host?.status ?? 'stopped'
-          if (status === 'deploying' || status === 'starting') return
+          if (status === 'deploying' || status === 'updating' || status === 'starting') return
           clearInterval(id)
           bootPollTimers.delete(distro)
           if (status === 'running' && info?.host?.url) {
@@ -230,10 +229,8 @@ export default {
               if (key !== null && prev.readyFrameKeyByDistro?.[distro] !== key) {
                 nextWarming[distro] = true
               }
-            } else if (rawStatus === 'stopped' || rawStatus === 'starting' || rawStatus === 'deploying') {
-              nextConnecting[distro] = (rawStatus === 'deploying' || (info?.probe && !info.probe.dshReady))
-                ? 'deploying'
-                : 'starting'
+            } else if (rawStatus === 'stopped' || rawStatus === 'starting' || rawStatus === 'deploying' || rawStatus === 'updating') {
+              nextConnecting[distro] = inferStartPhase(info, data)
             }
           }
           return {
@@ -252,7 +249,7 @@ export default {
         const rawStatus = info?.host?.status ?? 'stopped'
         if (rawStatus === 'stopped' || rawStatus === 'starting') {
           startDistroHost(distro, { nav: null, warmFrame: true })
-        } else if (rawStatus === 'deploying') {
+        } else if (rawStatus === 'deploying' || rawStatus === 'updating') {
           watchDeployingDistro(distro)
         }
       }
@@ -439,7 +436,7 @@ export default {
       const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro)
       const alreadyRunning = distroInfo?.host?.status === 'running' && Boolean(distroInfo?.host?.url)
       if (!alreadyRunning) {
-        setDistroConnecting(distro, distroInfo?.probe && !distroInfo.probe.dshReady ? 'deploying' : 'starting')
+        setDistroConnecting(distro, inferStartPhase(distroInfo, getSharedState().data))
       }
       try {
         const res = await api('POST', { action: 'start-host', distro })

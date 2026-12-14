@@ -62,6 +62,7 @@ export const EN = {
   installedRestartNeeded: 'Installer finished, but the CLI was not detected yet. Click Refresh or restart DSH.',
   codexDesktopUpdateRestart: 'Codex Desktop was updated. Reopen it, then click Refresh to check the bundled CLI version.',
   updateTerminalOpened: 'The update is waiting for administrator authentication in the terminal. Click Refresh when it finishes.',
+  updateInProgress: 'A background update is already in progress. Wait a moment, then click Refresh to check the latest version.',
   updateNotInstalled: 'This CLI is not installed yet.',
   installFailed: 'Install failed: {error}',
   updateFailed: 'Update failed: {error}',

@@ -30,7 +30,18 @@ import {
   whichSync,
 } from './process.js'
 import { BROKEN_STUB_RE, hasEnvCredential, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
-import { CODEX_STORE_PACKAGE_ID, isCodexDesktopWslExecutable, isCodexStoreExecutable, isWinGetUpToDate, linuxUpdateScript, winGetPackageId } from './updates.js'
+import {
+  CODEX_STORE_PACKAGE_ID,
+  fetchLatestCodexVersion,
+  isCodexDesktopWslExecutable,
+  isCodexStoreExecutable,
+  isUpdateAlreadyInProgress,
+  isWinGetUpToDate,
+  linuxUpdateScript,
+  runUpdateWithBusyRetry,
+  syncCodexDesktopRuntime,
+  winGetPackageId,
+} from './updates.js'
 
 export function createDetectionService(rt, deps = {}) {
   const {
@@ -628,7 +639,7 @@ export function createDetectionService(rt, deps = {}) {
         await refreshProvider(provider)
         result = { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null }
       } else {
-        const beforeVersion = (await probeVersion(detected.binPath, provider)).version
+        const beforeVersion = (await probeVersion(detected.binPath, provider)).version ?? probeCache.get(provider.id)?.version ?? null
         const beforeSemver = extractSemver(beforeVersion)
         const windows = process.platform === 'win32'
         const store = windows && !provider.customUpdate && isCodexStoreExecutable(provider, detected.binPath)
@@ -688,24 +699,59 @@ export function createDetectionService(rt, deps = {}) {
 
         if (result === null) {
           let run = null
+          const busyRetryOptions = {
+            ...(typeof deps.updateBusyRetryMs === 'number' ? { waitMs: deps.updateBusyRetryMs } : {}),
+            ...(typeof deps.updateBusyMaxWaitMs === 'number' ? { maxWaitMs: deps.updateBusyMaxWaitMs } : {}),
+            ...(typeof deps.sleep === 'function' ? { sleep: deps.sleep } : {}),
+            ...(typeof deps.now === 'function' ? { now: deps.now } : {}),
+          }
           if (store) {
             run = await updateCodexStore(provider)
           } else if (winGetId !== null) {
             run = await runWinGetUpgrade(provider, winGetId, 'winget')
           } else if (!windows && !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, detected.binPath)) {
-            run = { ok: false, out: '', err: 'This WSL CLI is managed by Codex Desktop. Update the Codex application on Windows and reopen it.' }
+            const fetchImpl = typeof deps.fetch === 'function' ? deps.fetch : globalThis.fetch
+            const syncFn = typeof deps.syncCodexDesktopRuntime === 'function'
+              ? deps.syncCodexDesktopRuntime
+              : syncCodexDesktopRuntime
+            try {
+              const targetVersion = typeof deps.fetchLatestCodexVersion === 'function'
+                ? await deps.fetchLatestCodexVersion()
+                : await fetchLatestCodexVersion({ fetchImpl })
+              const cmp = beforeSemver !== null ? compareSemver(beforeSemver, targetVersion) : null
+              if (cmp !== null && cmp >= 0) {
+                run = { ok: true, code: 0, out: '', err: '', upToDate: true }
+              } else {
+                run = await syncFn({
+                  version: targetVersion,
+                  runLinux: (script, timeout = INSTALL_TIMEOUT_MS) => runShellCommand(script, timeout, provider),
+                  fromWindowsPath: false,
+                  fetchImpl,
+                })
+              }
+            } catch (error) {
+              run = { ok: false, code: 1, out: '', err: error instanceof Error ? error.message : String(error) }
+            }
           } else if (!windows && (hasUpdateArgs || updateCmd !== null)) {
-            run = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider)
-            if (!provider.customUpdateUnix && provider.npmPackage === undefined && updateCmd !== null
-              && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
-              const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}\n${updateCmd}`
-              run = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider)
-            }
+            const retried = await runUpdateWithBusyRetry(async () => {
+              let attempt = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider)
+              if (!provider.customUpdateUnix && provider.npmPackage === undefined && updateCmd !== null
+                && !attempt.ok && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}\n${attempt.err}`)) {
+                const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}\n${updateCmd}`
+                attempt = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider)
+              }
+              return attempt
+            }, busyRetryOptions)
+            run = retried.run
           } else if (windows && !provider.customUpdate && hasUpdateArgs) {
-            run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
-            if (!run.ok && provider.npmPackage === undefined && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
-              run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
-            }
+            const retried = await runUpdateWithBusyRetry(async () => {
+              let attempt = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider)
+              if (!attempt.ok && provider.npmPackage === undefined && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}\n${attempt.err}`)) {
+                attempt = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
+              }
+              return attempt
+            }, busyRetryOptions)
+            run = retried.run
           } else if (updateCmd !== null) {
             run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider)
           } else {
@@ -719,7 +765,26 @@ export function createDetectionService(rt, deps = {}) {
 
           if (result === null && run !== null) {
             const combined = cleanOutput(`${run.out}\n${run.err}`)
-            if (!run.ok) {
+            if (!run.ok && isUpdateAlreadyInProgress(run)) {
+              await refreshSystemPath()
+              const refreshed = await refreshProvider(provider)
+              if (beforeVersion !== null && refreshed.version !== null && beforeVersion !== refreshed.version) {
+                result = {
+                  action: 'update',
+                  status: 'updated',
+                  beforeVersion,
+                  afterVersion: refreshed.version,
+                  latestVersion: null,
+                }
+              } else {
+                result = {
+                  action: 'update',
+                  status: 'update-in-progress',
+                  beforeVersion,
+                  afterVersion: refreshed.version ?? beforeVersion,
+                }
+              }
+            } else if (!run.ok) {
               result = {
                 action: 'update',
                 status: 'failed',

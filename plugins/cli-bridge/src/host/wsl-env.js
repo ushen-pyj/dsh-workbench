@@ -20,9 +20,11 @@ import {
 } from './parsers.js'
 import {
   classifyUpdateOutcome,
+  compareSemver,
   conciseError,
   displayLoginCommand,
   envWithDiscoveredPath,
+  extractSemver,
   isFile,
   parseVersionLine,
   pathDirs,
@@ -35,7 +37,15 @@ import {
 } from './process.js'
 import { BROKEN_STUB_RE, inferSignInFromDiscover, parseSignInProbe, quickDetect } from './providers.js'
 import { sanitizeHiddenModelsList } from './state.js'
-import { CLAUDE_APT_UPDATE_COMMAND, isCodexDesktopWslExecutable, linuxUpdateScript, needsClaudeAptAuthentication } from './updates.js'
+import {
+  CLAUDE_APT_UPDATE_COMMAND,
+  isCodexDesktopWslExecutable,
+  isUpdateAlreadyInProgress,
+  linuxUpdateScript,
+  needsClaudeAptAuthentication,
+  runUpdateWithBusyRetry,
+  syncCodexDesktopRuntime,
+} from './updates.js'
 
 /**
  * Build the POSIX `sh -c` command that launches a vendor CLI interactively
@@ -67,6 +77,7 @@ export function createWslEnvService(rt, deps = {}) {
     saveState,
     timeoutMs,
     contextWindow,
+    probeCache,
     inFlightActions,
     wslProbeCache,
     services,
@@ -939,17 +950,50 @@ export function createWslEnvService(rt, deps = {}) {
         result = { action: 'update', status: 'not-installed', beforeVersion: null, afterVersion: null }
       } else {
         const usesDesktop = !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, before.binPath)
-        const runLinuxScript = (script) => runWslCapture(['-d', distro, '--', 'bash', '-s'], INSTALL_TIMEOUT_MS, script)
+        const runLinuxScript = (script, timeout = INSTALL_TIMEOUT_MS) => runWslCapture(['-d', distro, '--', 'bash', '-s'], timeout, script)
+        const busyRetryOptions = {
+          ...(typeof deps.updateBusyRetryMs === 'number' ? { waitMs: deps.updateBusyRetryMs } : {}),
+          ...(typeof deps.updateBusyMaxWaitMs === 'number' ? { maxWaitMs: deps.updateBusyMaxWaitMs } : {}),
+          ...(typeof deps.sleep === 'function' ? { sleep: deps.sleep } : {}),
+          ...(typeof deps.now === 'function' ? { now: deps.now } : {}),
+        }
         let run
+        let syncedDesktopRuntime = false
         if (usesDesktop) {
           run = await services.detection.updateCodexStore(provider)
-        } else {
-          run = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }))
-          const fallback = provider.updateUnix ?? provider.installUnix
-          if (!provider.customUpdateUnix && provider.npmPackage === undefined && fallback != null
-            && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}\n${run.err}`)) {
-            run = await runLinuxScript(`${WSL_CLEAN_PATH_SH}\n${fallback}`)
+          if (run.ok) {
+            if (!run.upToDate && probeCache.has(provider.id)) {
+              await services.detection.refreshSystemPath()
+              await services.detection.refreshProvider(provider)
+            }
+            const localVersion = probeCache.get(provider.id)?.version ?? null
+            const wslSemver = extractSemver(before.version)
+            const localSemver = extractSemver(localVersion)
+            const behindDesktop = localSemver !== null && (wslSemver === null || compareSemver(wslSemver, localSemver) < 0)
+            if (behindDesktop) {
+              const syncFn = typeof deps.syncCodexDesktopRuntime === 'function'
+                ? deps.syncCodexDesktopRuntime
+                : syncCodexDesktopRuntime
+              run = await syncFn({
+                version: localSemver,
+                runLinux: runLinuxScript,
+                fromWindowsPath: true,
+                ...(typeof deps.fetch === 'function' ? { fetchImpl: deps.fetch } : {}),
+              })
+              syncedDesktopRuntime = true
+            }
           }
+        } else {
+          const retried = await runUpdateWithBusyRetry(async () => {
+            let attempt = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }))
+            const fallback = provider.updateUnix ?? provider.installUnix
+            if (!provider.customUpdateUnix && provider.npmPackage === undefined && fallback != null
+              && !attempt.ok && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}\n${attempt.err}`)) {
+              attempt = await runLinuxScript(`${WSL_CLEAN_PATH_SH}\n${fallback}`)
+            }
+            return attempt
+          }, busyRetryOptions)
+          run = retried.run
         }
         const combined = cleanOutput(`${run.out}\n${run.err}`)
         if (!provider.customUpdateUnix && provider.id === 'claude' && needsClaudeAptAuthentication(run)) {
@@ -964,13 +1008,27 @@ export function createWslEnvService(rt, deps = {}) {
           result = launch.status === 'launched'
             ? { action: 'update', status: 'update-terminal-opened', beforeVersion: before.version }
             : { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to launch ${provider.name} update in ${distro}.`) }
+        } else if (!run.ok && isUpdateAlreadyInProgress(run)) {
+          const after = (await probeWslDistro(distro))?.providers?.[provider.id]
+          const afterVersion = after?.version ?? null
+          if (before.version !== null && afterVersion !== null && before.version !== afterVersion) {
+            result = { action: 'update', status: 'updated', beforeVersion: before.version, afterVersion, latestVersion: null }
+          } else {
+            result = { action: 'update', status: 'update-in-progress', beforeVersion: before.version, afterVersion: afterVersion ?? before.version }
+          }
         } else if (!run.ok) {
           result = { action: 'update', status: 'failed', beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) }
         } else {
           const after = (await probeWslDistro(distro))?.providers?.[provider.id]
           const afterVersion = after?.version ?? null
           let status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion, output: combined })
-          if (usesDesktop && !run.upToDate && status === 'up-to-date') status = 'updated-restart-needed'
+          if (usesDesktop && !syncedDesktopRuntime && status === 'up-to-date') {
+            const localVersion = probeCache.get(provider.id)?.version ?? null
+            const wslSemver = extractSemver(afterVersion)
+            const localSemver = extractSemver(localVersion)
+            const behindDesktop = wslSemver !== null && localSemver !== null && compareSemver(wslSemver, localSemver) < 0
+            if (!run.upToDate || behindDesktop) status = 'updated-restart-needed'
+          }
           result = { action: 'update', status, beforeVersion: before.version, afterVersion, latestVersion: null }
         }
       }

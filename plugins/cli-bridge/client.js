@@ -1024,6 +1024,7 @@ function describeNotice(notice, provider, t) {
   if (notice.action === "update") {
     if (notice.status === "updated-restart-needed") return { tone: "info", text: t("codexDesktopUpdateRestart") };
     if (notice.status === "update-terminal-opened") return { tone: "info", text: t("updateTerminalOpened") };
+    if (notice.status === "update-in-progress") return { tone: "info", text: t("updateInProgress") };
     if (notice.status === "up-to-date") {
       const version = notice.afterVersion || notice.beforeVersion || notice.latestVersion || provider?.version || null;
       return {
@@ -2938,6 +2939,7 @@ var EN = {
   installedRestartNeeded: "Installer finished, but the CLI was not detected yet. Click Refresh or restart DSH.",
   codexDesktopUpdateRestart: "Codex Desktop was updated. Reopen it, then click Refresh to check the bundled CLI version.",
   updateTerminalOpened: "The update is waiting for administrator authentication in the terminal. Click Refresh when it finishes.",
+  updateInProgress: "A background update is already in progress. Wait a moment, then click Refresh to check the latest version.",
   updateNotInstalled: "This CLI is not installed yet.",
   installFailed: "Install failed: {error}",
   updateFailed: "Update failed: {error}",
@@ -3093,6 +3095,7 @@ var ZH = {
   installedRestartNeeded: "\u5B89\u88C5\u5DF2\u5B8C\u6210\uFF0C\u4F46\u6682\u672A\u68C0\u6D4B\u5230\u53EF\u6267\u884C\u6587\u4EF6\uFF0C\u8BF7\u7A0D\u540E\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u6216\u91CD\u542F DSH\u3002",
   codexDesktopUpdateRestart: "Codex \u684C\u9762\u5E94\u7528\u5DF2\u66F4\u65B0\u3002\u91CD\u65B0\u6253\u5F00 Codex \u540E\uFF0C\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u67E5\u770B\u968F\u5E94\u7528\u5B89\u88C5\u7684 CLI \u7248\u672C\u3002",
   updateTerminalOpened: "\u8BF7\u5728\u5F39\u51FA\u7684\u7EC8\u7AEF\u4E2D\u5B8C\u6210\u7BA1\u7406\u5458\u9A8C\u8BC1\u3002\u66F4\u65B0\u7ED3\u675F\u540E\uFF0C\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u67E5\u770B\u7248\u672C\u3002",
+  updateInProgress: "\u540E\u53F0\u66F4\u65B0\u6B63\u5728\u8FDB\u884C\u4E2D\uFF0C\u8BF7\u7A0D\u5019\u7247\u523B\u540E\u70B9\u51FB\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u67E5\u770B\u6700\u65B0\u7248\u672C\u53F7\u3002",
   updateNotInstalled: "\u8BE5 CLI \u5C1A\u672A\u5B89\u88C5\u3002",
   installFailed: "\u5B89\u88C5\u5931\u8D25\uFF1A{error}",
   updateFailed: "\u66F4\u65B0\u5931\u8D25\uFF1A{error}",

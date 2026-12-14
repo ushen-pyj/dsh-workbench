@@ -3140,8 +3140,14 @@ var EMBED_CSS = `
 html[data-sshb-embedded="1"] [class*="sidebarCol"],
 html[data-sshb-embedded="1"] [class*="handle"][data-side="sidebar"],
 html[data-sshb-embedded="1"] [data-shell-leading],
-html[data-sshb-embedded="1"] [data-sidebar-mask] {
+html[data-sshb-embedded="1"] [data-sidebar-mask],
+html[data-sshb-embedded="1"] [data-windows-menu] {
   display: none !important;
+}
+html[data-sshb-embedded="1"] {
+  --dsh-windows-titlebar-height: 0px !important;
+  --dsh-frame-top-clearance: 0px !important;
+  --dsh-frame-chrome-top: 0px !important;
 }
 html[data-sshb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   grid-column: 1 / 3 !important;
@@ -3149,7 +3155,11 @@ html[data-sshb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   border-left: none !important;
 }
 html[data-sshb-embedded="1"] [class*="frame"] {
+  padding-top: 0 !important;
   --dsh-frame-leading-clearance: 0px !important;
+}
+html[data-sshb-embedded="1"] [class*="frame"]::before {
+  display: none !important;
 }
 `;
 function normalizePath(value) {
@@ -4115,6 +4125,7 @@ var index_default = {
         return out;
       }
     }), "dsh-workbench-remote-ssh: remote provider registry");
+    const workspaceSlotPriority = -99;
     const desktopPicker = globalThis.__DSH_DIRECTORY_PICKER__;
     const nativePick = desktopPicker !== void 0 && typeof desktopPicker.pick === "function" ? () => desktopPicker.pick() : () => context.uiWorkspace.pickDirectory();
     const HeroWorkspacePicker = withTranslate(context, SshHeroWorkspacePicker, {
@@ -4125,16 +4136,16 @@ var index_default = {
     });
     context.slots.inject("conversation.hero.workspace", () => context.slots.register({
       name: "conversation.hero.workspace",
-      priority: -100
+      priority: workspaceSlotPriority
     }, HeroWorkspacePicker));
     const DirectoryFlow = withTranslate(context, SshDirectoryFlow, { nativePick, openSshWorkspace });
     context.slots.inject("sidebar.workspaces.directoryFlow", () => context.slots.register({
       name: "sidebar.workspaces.directoryFlow",
-      priority: -100
+      priority: workspaceSlotPriority
     }, DirectoryFlow));
     context.slots.inject("workspace.picker.directoryFlow", () => context.slots.register({
       name: "workspace.picker.directoryFlow",
-      priority: -100
+      priority: workspaceSlotPriority
     }, DirectoryFlow));
     const Workbench = withTranslate(context, SshWorkbenchPanel, {});
     context.slots.inject("main", () => context.slots.register({

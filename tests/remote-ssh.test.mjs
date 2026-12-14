@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import vm from 'node:vm'
-import { parseGuestProxyPath, patchGuestIndexHtml, registerGuestProxy } from '../plugins/remote-ssh/src/host/guest-proxy.js'
+import { parseGuestProxyPath, patchGuestEntryScript, patchGuestIndexHtml, registerGuestProxy } from '../plugins/remote-ssh/src/host/guest-proxy.js'
 import { registerHttpRoute } from '../plugins/remote-ssh/src/host/http.js'
 import { createLocalLinuxDir, createRemoteFs, listLocalLinuxDir } from '../plugins/remote-ssh/src/host/linux-fs.js'
 import {
@@ -553,6 +553,11 @@ test('wsl-bridge and remote-ssh coexist cleanly via shared remote provider regis
   vm.runInNewContext(sshCode, sandbox, { filename: 'plugins/remote-ssh/client.js' })
   assert.equal(specs.length, 2)
 
+  const singleSlots = new Map([
+    ['conversation.hero.workspace', new Set()],
+    ['sidebar.workspaces.directoryFlow', new Set()],
+    ['workspace.picker.directoryFlow', new Set()],
+  ])
   const context = {
     effect: (fn) => { fn() },
     locale: { getLocale: () => ({ active: 'zh' }), subscribe: () => () => {} },
@@ -562,7 +567,14 @@ test('wsl-bridge and remote-ssh coexist cleanly via shared remote provider regis
     contextMenus: { register: () => () => {} },
     slots: {
       inject: (_name, fn) => { fn() },
-      register: () => () => {},
+      register: ({ name, priority }) => {
+        const priorities = singleSlots.get(name)
+        if (priorities) {
+          assert.ok(!priorities.has(priority), `${name} already has a registration at priority ${priority}`)
+          priorities.add(priority)
+        }
+        return () => { priorities?.delete(priority) }
+      },
     },
   }
 
@@ -574,6 +586,10 @@ test('wsl-bridge and remote-ssh coexist cleanly via shared remote provider regis
     }).apply(context)
   }
 
+  for (const [name, priorities] of singleSlots) {
+    assert.equal(priorities.size, 2, `both bridges must register ${name}`)
+  }
+
   const registry = sandbox.globalThis.__DSH_WORKBENCH_REMOTE_REGISTRY__
   assert.ok(typeof registry?.providers?.get === 'function', 'shared remote registry must be populated')
   assert.ok(registry.providers.has('wsl'), 'wsl provider must be registered')
@@ -582,4 +598,60 @@ test('wsl-bridge and remote-ssh coexist cleanly via shared remote provider regis
   assert.equal(typeof registry.providers.get('ssh').DirectoryTab, 'function')
   assert.equal(registry.providers.get('wsl').getTabLabel(), 'WSL Linux 目录')
   assert.equal(registry.providers.get('ssh').getTabLabel(), 'SSH 远程目录')
+})
+
+test('remote-ssh guest-proxy neutralizes Electron preload bridges and guest route admits valid ssh token', async () => {
+  assert.equal(
+    patchGuestEntryScript('const qt=globalThis.dshDesktopBoot;const l=globalThis.__DSH_LOCALE__;const d=`dshDesktop`in globalThis;const k=window.dshDesktop?.keyboard;'),
+    'const qt=undefined;const l=undefined;const d=(false);const k=undefined?.keyboard;',
+  )
+  const { registerHttpRoute } = await import('../plugins/remote-ssh/src/host/http.js')
+  let registered = null
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') {
+        return { register(route) { registered = route; return () => {} } }
+      }
+      return undefined
+    },
+    effect(fn) { fn() },
+    on() { return () => {} },
+  }
+  registerHttpRoute(ctx, {
+    nonce: 'n1',
+    guestToken: 'ssh-secret',
+    isGuest: true,
+    isController: false,
+    guestHost: 'devbox',
+    guestHostLabel: 'devbox',
+    hostManager: { hostsById: new Map(), onHostChange: () => () => {} },
+    remoteFs: {},
+  })
+  assert.equal(typeof registered?.auth, 'function')
+  assert.equal(registered.auth({ headers: { 'x-dsh-workbench-ssh-token': 'ssh-secret' } }), 'anonymous')
+  assert.equal(registered.auth({ headers: { 'x-dsh-workbench-ssh-token': 'bad' } }), 'required')
+})
+
+test('remote-ssh admitProxyRequest trusts webServer-admitted peer without calling connection.admit', async () => {
+  const { admitProxyRequest } = await import('../plugins/remote-ssh/src/host/guest-proxy.js')
+  const throwingCtx = {
+    get(name) {
+      if (name === 'connection') {
+        return {
+          admit() {
+            throw new Error('cannot get property "connection.authentication" without inject')
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  assert.deepEqual(admitProxyRequest(throwingCtx, { headers: { host: '127.0.0.1:56241' } }, { signal: { aborted: false } }), {
+    ok: true,
+    status: 200,
+  })
+  assert.deepEqual(admitProxyRequest(throwingCtx, { headers: { host: '127.0.0.1:56241' } }, { signal: { aborted: true } }), {
+    ok: false,
+    status: 401,
+  })
 })

@@ -371,6 +371,8 @@ export default {
     }), 'dsh-workbench-remote-ssh: remote provider registry')
 
     // 5. Shadow the hero workspace picker & directoryFlow slots (cooperating with other registered providers).
+    // WSL uses -100 and renders both providers when installed. SSH takes over when WSL is absent.
+    const workspaceSlotPriority = -99
     const desktopPicker = globalThis.__DSH_DIRECTORY_PICKER__
     const nativePick = desktopPicker !== undefined && typeof desktopPicker.pick === 'function'
       ? () => desktopPicker.pick()
@@ -384,17 +386,17 @@ export default {
     })
     context.slots.inject('conversation.hero.workspace', () => context.slots.register({
       name: 'conversation.hero.workspace',
-      priority: -100,
+      priority: workspaceSlotPriority,
     }, HeroWorkspacePicker))
 
     const DirectoryFlow = withTranslate(context, SshDirectoryFlow, { nativePick, openSshWorkspace })
     context.slots.inject('sidebar.workspaces.directoryFlow', () => context.slots.register({
       name: 'sidebar.workspaces.directoryFlow',
-      priority: -100,
+      priority: workspaceSlotPriority,
     }, DirectoryFlow))
     context.slots.inject('workspace.picker.directoryFlow', () => context.slots.register({
       name: 'workspace.picker.directoryFlow',
-      priority: -100,
+      priority: workspaceSlotPriority,
     }, DirectoryFlow))
 
     // 6. Global main view stage for frameless Remote SSH workspaces.

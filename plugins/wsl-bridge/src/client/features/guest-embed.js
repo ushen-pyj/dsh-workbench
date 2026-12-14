@@ -9,8 +9,14 @@ const EMBED_CSS = `
 html[data-wslb-embedded="1"] [class*="sidebarCol"],
 html[data-wslb-embedded="1"] [class*="handle"][data-side="sidebar"],
 html[data-wslb-embedded="1"] [data-shell-leading],
-html[data-wslb-embedded="1"] [data-sidebar-mask] {
+html[data-wslb-embedded="1"] [data-sidebar-mask],
+html[data-wslb-embedded="1"] [data-windows-menu] {
   display: none !important;
+}
+html[data-wslb-embedded="1"] {
+  --dsh-windows-titlebar-height: 0px !important;
+  --dsh-frame-top-clearance: 0px !important;
+  --dsh-frame-chrome-top: 0px !important;
 }
 html[data-wslb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   grid-column: 1 / 3 !important;
@@ -18,7 +24,11 @@ html[data-wslb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   border-left: none !important;
 }
 html[data-wslb-embedded="1"] [class*="frame"] {
+  padding-top: 0 !important;
   --dsh-frame-leading-clearance: 0px !important;
+}
+html[data-wslb-embedded="1"] [class*="frame"]::before {
+  display: none !important;
 }
 `
 

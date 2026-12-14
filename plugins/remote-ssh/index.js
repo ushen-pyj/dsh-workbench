@@ -42,6 +42,7 @@ for _p in $PATH; do
 done
 unset IFS
 _extra="${extraBins.join(":")}"
+[ -d "$HOME/.local/share/codex/desktop-cli/public/current" ] && _extra="$_extra:$HOME/.local/share/codex/desktop-cli/public/current"
 for _codex_rt in $(ls -1dt "$HOME"/.local/share/codex/desktop-cli/public/runtime-* "$HOME"/.local/share/codex/runtime-* 2>/dev/null); do
   [ -d "$_codex_rt" ] && _extra="$_extra:$_codex_rt"
 done
@@ -108,6 +109,7 @@ function detectCurrentSshHostLabel() {
 function buildRemoteLinuxPathSh(extraBins) {
   return `
 _extra="${extraBins.join(":")}"
+[ -d "$HOME/.local/share/codex/desktop-cli/public/current" ] && _extra="$_extra:$HOME/.local/share/codex/desktop-cli/public/current"
 for _codex_rt in $(ls -1dt "$HOME"/.local/share/codex/desktop-cli/public/runtime-* "$HOME"/.local/share/codex/runtime-* 2>/dev/null); do
   [ -d "$_codex_rt" ] && _extra="$_extra:$_codex_rt"
 done
@@ -1442,11 +1444,15 @@ function createHostManager({
       return { ok: false, skipped: true, status: 0, body: null };
     }
     touchActivity(hostId);
+    const headers = { "x-dsh-workbench-ssh-token": host.token };
+    if (typeof host.authCookie === "string" && host.authCookie !== "") {
+      headers.cookie = host.authCookie;
+    }
     return postLoopbackJson(
       host.port,
       ROUTE_PATH,
       payload,
-      { "x-dsh-workbench-ssh-token": host.token },
+      headers,
       timeoutMs,
       { remotePort: host.remotePort ?? host.port }
     );
@@ -2525,6 +2531,25 @@ function createRequestAllowed({ ctx, headerName, nonce, extraCheck = null }) {
 import http2 from "node:http";
 var REMOTE_STREAM_MUX_PATH = "/api/remote.mux";
 var WS_HANDSHAKE_TIMEOUT_MS = 1e4;
+var PATCHABLE_SCRIPT_PATH_RE = /^(?:\/assets\/.+\.m?js|\/plugins(?:\/|$))/i;
+var DESKTOP_PRELOAD_GLOBALS = [
+  "dshDesktopBoot",
+  "__DSH_LOCALE__",
+  "dshOnboarding",
+  "dshPlatform",
+  "__DSH_DIRECTORY_PICKER__",
+  "__DSH_HOST_PATHS__",
+  "dshDesktop"
+];
+var DESKTOP_GLOBALS_ALT = DESKTOP_PRELOAD_GLOBALS.join("|");
+var DESKTOP_GLOBAL_IN_RE = new RegExp(
+  `(['"\`])(?:${DESKTOP_GLOBALS_ALT})\\1\\s*in\\s+(?:globalThis|window|self)\\b`,
+  "g"
+);
+var DESKTOP_GLOBAL_PROP_RE = new RegExp(
+  `\\b(?:globalThis|window|self)(?:(?:\\?\\.|\\.)(?:${DESKTOP_GLOBALS_ALT})\\b|(?:\\?\\.)?\\[(['"\`])(?:${DESKTOP_GLOBALS_ALT})\\1\\])(?!\\s*=(?!=))`,
+  "g"
+);
 var HOP_BY_HOP_REQ_HEADERS = /* @__PURE__ */ new Set([
   "connection",
   "keep-alive",
@@ -2581,11 +2606,23 @@ function parseGuestProxyPath(pathname) {
 }
 function patchGuestIndexHtml(html, { localOrigin, proxyPrefix }) {
   const streamTarget = JSON.stringify(`${localOrigin}${proxyPrefix}`).replaceAll("<", "\\u003c");
-  const script = `<script>(function(){var p=location.protocol;globalThis.__DSH_TRANSPORT__={ownsHost:true,streamBaseUrl:(p==="http:"||p==="https:")?document.baseURI:${streamTarget}};})()</script>`;
+  const headInjection = `<script>(function(){var p=location.protocol;globalThis.__DSH_TRANSPORT__={ownsHost:true,streamBaseUrl:(p==="http:"||p==="https:")?document.baseURI:${streamTarget}};var r=document.documentElement;function c(){if(!r)return;if(r.hasAttribute("data-platform"))r.removeAttribute("data-platform");if(r.hasAttribute("data-windows-titlebar"))r.removeAttribute("data-windows-titlebar");if(r.hasAttribute("data-fullscreen"))r.removeAttribute("data-fullscreen");if(r.style&&r.style.getPropertyValue("--dsh-windows-titlebar-height"))r.style.removeProperty("--dsh-windows-titlebar-height");}c();try{if(r&&typeof MutationObserver==="function")new MutationObserver(c).observe(r,{attributes:true,attributeFilter:["data-platform","data-windows-titlebar","data-fullscreen","style"]});}catch(e){}if(typeof window!=="undefined"&&typeof window.addEventListener==="function")window.addEventListener("DOMContentLoaded",c);})()</script><style>[data-windows-menu]{display:none!important}</style>`;
   const openHead = /<head(?:\s[^>]*)?>/i.exec(html);
-  if (openHead === null) return `${script}${html}`;
+  if (openHead === null) return `${headInjection}${html}`;
   const insertAt = openHead.index + openHead[0].length;
-  return `${html.slice(0, insertAt)}${script}${html.slice(insertAt)}`;
+  return `${html.slice(0, insertAt)}${headInjection}${html.slice(insertAt)}`;
+}
+function patchGuestEntryScript(source) {
+  if (typeof source !== "string") return source;
+  let hasMatch = false;
+  for (const name of DESKTOP_PRELOAD_GLOBALS) {
+    if (source.includes(name)) {
+      hasMatch = true;
+      break;
+    }
+  }
+  if (!hasMatch) return source;
+  return source.replace(DESKTOP_GLOBAL_IN_RE, "(false)").replace(DESKTOP_GLOBAL_PROP_RE, "undefined");
 }
 function isLoopbackHostHeader(hostHeader) {
   if (typeof hostHeader !== "string" || hostHeader === "") return false;
@@ -2596,7 +2633,13 @@ function isLoopbackHostHeader(hostHeader) {
     return false;
   }
 }
-function admitProxyRequest(ctx, req) {
+function admitProxyRequest(ctx, req, peer = void 0) {
+  if (peer !== void 0 && peer !== null) {
+    if (peer.signal?.aborted) {
+      return { ok: false, status: 401 };
+    }
+    return { ok: true, status: 200 };
+  }
   const connection = ctx.get("connection");
   if (connection !== void 0 && typeof connection.admit === "function") {
     const admission = connection.admit(req);
@@ -2613,11 +2656,12 @@ function admitProxyRequest(ctx, req) {
 function resolveUpstreamPort(target) {
   return Number.isInteger(target.remotePort) ? target.remotePort : target.port;
 }
-function buildUpstreamRequestHeaders(reqHeaders, target) {
+function buildUpstreamRequestHeaders(reqHeaders, target, { stripConditional = false } = {}) {
   const out = {};
   for (const [rawKey, rawValue] of Object.entries(reqHeaders ?? {})) {
     const key = rawKey.toLowerCase();
     if (HOP_BY_HOP_REQ_HEADERS.has(key) || rawValue === void 0) continue;
+    if (stripConditional && (key === "if-none-match" || key === "if-modified-since")) continue;
     out[key] = rawValue;
   }
   const upstreamPort = resolveUpstreamPort(target);
@@ -2689,8 +2733,8 @@ function registerGuestProxy(ctx, { hostManager }) {
       if (cookieRefreshes.get(hostId) === refresh) cookieRefreshes.delete(hostId);
     }
   }
-  async function proxyHttpRequest(webServer, req, res) {
-    const admitted = admitProxyRequest(ctx, req);
+  async function proxyHttpRequest(webServer, req, res, peer) {
+    const admitted = admitProxyRequest(ctx, req, peer);
     if (!admitted.ok) {
       res.writeHead(admitted.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
       res.end(admitted.status === 401 ? "unauthorized" : "forbidden");
@@ -2726,6 +2770,8 @@ function registerGuestProxy(ctx, { hostManager }) {
     }
     const method = req.method ?? "GET";
     const canRetryOn401 = method === "GET" || method === "HEAD";
+    const isIndexPath = method === "GET" && (parsed.upstreamPath === "/" || parsed.upstreamPath === "/index.html");
+    const isPatchableScriptPath = method === "GET" && PATCHABLE_SCRIPT_PATH_RE.test(parsed.upstreamPath);
     const upstreamPathWithSearch = `${parsed.upstreamPath}${parsedUrl.search}`;
     const proxyPrefix = buildGuestProxyPath(parsed.hostId);
     const localOrigin = resolveLocalOrigin(webServer, req);
@@ -2741,7 +2787,9 @@ function registerGuestProxy(ctx, { hostManager }) {
         port: currentTarget.port,
         path: upstreamPathWithSearch,
         method,
-        headers: buildUpstreamRequestHeaders(req.headers, currentTarget)
+        headers: buildUpstreamRequestHeaders(req.headers, currentTarget, {
+          stripConditional: isIndexPath || isPatchableScriptPath
+        })
       }, (upstreamRes) => {
         const status = upstreamRes.statusCode ?? 502;
         if (status === 401 && allowRetry && typeof hostManager.ensureGuestCookie === "function") {
@@ -2764,8 +2812,9 @@ function registerGuestProxy(ctx, { hostManager }) {
           return;
         }
         const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
-        const isIndexHtml = method === "GET" && status === 200 && (parsed.upstreamPath === "/" || parsed.upstreamPath === "/index.html") && contentType.includes("text/html");
-        if (isIndexHtml) {
+        const isIndexHtml = isIndexPath && status === 200 && contentType.includes("text/html");
+        const isPatchableScript = isPatchableScriptPath && status === 200 && (contentType.includes("javascript") || contentType.includes("ecmascript"));
+        if (isIndexHtml || isPatchableScript) {
           const chunks = [];
           upstreamRes.on("data", (chunk) => chunks.push(chunk));
           upstreamRes.on("error", () => {
@@ -2778,8 +2827,8 @@ function registerGuestProxy(ctx, { hostManager }) {
             done();
           });
           upstreamRes.on("end", () => {
-            const rawHtml = Buffer.concat(chunks).toString("utf8");
-            const patched = patchGuestIndexHtml(rawHtml, { localOrigin, proxyPrefix });
+            const rawText = Buffer.concat(chunks).toString("utf8");
+            const patched = isIndexHtml ? patchGuestIndexHtml(rawText, { localOrigin, proxyPrefix }) : patchGuestEntryScript(rawText);
             const buf = Buffer.from(patched, "utf8");
             const headers2 = filterUpstreamResponseHeaders(upstreamRes.headers, { stripCaching: true });
             headers2["cache-control"] = "no-store";
@@ -2832,8 +2881,8 @@ function registerGuestProxy(ctx, { hostManager }) {
     });
     await forwardOnce(target, canRetryOn401);
   }
-  async function proxyUpgradeRequest(hostId, req, clientSocket, head) {
-    const admitted = admitProxyRequest(ctx, req);
+  async function proxyUpgradeRequest(hostId, req, clientSocket, head, peer) {
+    const admitted = admitProxyRequest(ctx, req, peer);
     if (!admitted.ok) {
       writeSocketRejection(clientSocket, admitted.status);
       return;
@@ -2947,7 +2996,7 @@ function registerGuestProxy(ctx, { hostManager }) {
       try {
         const dispose = activeWebServer.registerUpgrade({
           path: upgradePath,
-          handler: (req, socket, head) => proxyUpgradeRequest(hostId, req, socket, head)
+          handler: (req, socket, head, peer) => proxyUpgradeRequest(hostId, req, socket, head, peer)
         });
         upgradeDisposers.set(hostId, dispose);
       } catch {
@@ -2980,7 +3029,7 @@ function registerGuestProxy(ctx, { hostManager }) {
       disposePrefix = webServer.register({
         kind: "prefix",
         path: GUEST_PROXY_PREFIX,
-        handler: (req, res) => proxyHttpRequest(webServer, req, res)
+        handler: (req, res, peer) => proxyHttpRequest(webServer, req, res, peer)
       });
       if (hostManager.hostsById instanceof Map) {
         for (const [hostId, entry] of hostManager.hostsById.entries()) {
@@ -3323,6 +3372,10 @@ function registerHttpRoute(ctx, {
       const disposeRoute = webServer.register({
         kind: "exact",
         path: ROUTE_PATH,
+        auth: isGuest ? (req) => {
+          const provided = req?.headers instanceof Headers ? req.headers.get("x-dsh-workbench-ssh-token") : req?.headers?.["x-dsh-workbench-ssh-token"];
+          return guestToken !== null && typeof provided === "string" && provided === guestToken ? "anonymous" : "required";
+        } : "required",
         handler: async (req, res) => {
           if (!requestAllowed(req)) {
             jsonResponse(res, 403, { ok: false, error: "forbidden" });
@@ -3417,7 +3470,14 @@ function registerHttpRoute(ctx, {
               const webServer2 = ctx.get("webServer");
               const connection = ctx.get("connection");
               const origin = typeof webServer2?.getOrigin === "function" ? webServer2.getOrigin() : Number.isInteger(webServer2?.port) ? `${webServer2.protocol ?? "http:"}//127.0.0.1:${webServer2.port}` : null;
-              const authUrl = origin !== null && typeof connection?.authenticatedUrl === "function" ? connection.authenticatedUrl(origin) : origin;
+              let authUrl = origin !== null && typeof connection?.authenticatedUrl === "function" ? connection.authenticatedUrl(origin) : null;
+              if (authUrl === null && origin !== null && webServer2 !== void 0 && typeof ctx.emit === "function") {
+                const entries = [];
+                ctx.emit(webServer2, "webserver/entry-url", origin, entries);
+                const matched = entries.find((entry) => typeof entry?.url === "string" && entry.url.includes("token="));
+                authUrl = matched?.url ?? entries.find((entry) => typeof entry?.url === "string")?.url ?? null;
+              }
+              authUrl ??= origin;
               jsonResponse(res, 200, { ok: authUrl !== null, url: origin, authUrl });
               return;
             }

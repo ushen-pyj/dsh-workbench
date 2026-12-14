@@ -74,8 +74,10 @@ export function extraBinDirs() {
       join(home, '.local', 'share', 'mise', 'shims'),
       join(home, '.pyenv', 'shims'),
     )
-    // Include Codex Desktop WSL runtime directories (newest mtime first).
+    // Include Codex Desktop WSL runtime directories (active `current` symlink first, then newest mtime).
     for (const codexRoot of [join(home, '.local', 'share', 'codex', 'desktop-cli', 'public'), join(home, '.local', 'share', 'codex')]) {
+      const currentDir = join(codexRoot, 'current')
+      if (isDir(currentDir)) dirs.push(currentDir)
       try {
         const runtimes = readdirSync(codexRoot)
           .filter((entry) => entry.startsWith('runtime-'))

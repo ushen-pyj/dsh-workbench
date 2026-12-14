@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DEFAULT_DSH_VERSION, LEGACY_DEFAULT_DSH_VERSIONS } from '../../../../shared/dsh-version.js'
 import { DEFAULT_HIDDEN_WSL_DISTROS, readJson } from '../../../../shared/wsl.js'
 
 export const ROUTE_PATH = '/plugin/dsh-workbench/wsl-bridge'
@@ -19,10 +20,10 @@ export const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 export const PLUGINS_ROOT = resolve(PLUGIN_DIR, '..')
 export const CLI_BRIDGE_DIR = join(PLUGINS_ROOT, 'cli-bridge')
 
+export { DEFAULT_DSH_VERSION }
 export const DEFAULT_HIDDEN_DISTROS = DEFAULT_HIDDEN_WSL_DISTROS
 export const DEFAULT_PORT_BASE = 17820
 export const DEFAULT_NODE_VERSION = '24.23.0'
-export const DEFAULT_DSH_VERSION = '0.2.2-rc.5'
 export const MAX_LOG_LINES = 240
 
 /** Curated default accent colors per well-known WSL distro family. */
@@ -176,6 +177,7 @@ export function defaultState(cfg) {
     syncCliBridge: cfg?.syncCliBridge !== false,
     syncCredentials: cfg?.syncCredentials !== false,
     syncDshSettings: cfg?.syncDshSettings !== false,
+    syncDshVersion: cfg?.syncDshVersion !== false,
     idleSleepMinutes: Number.isFinite(Number(cfg?.idleSleepMinutes)) && Number(cfg.idleSleepMinutes) >= 0
       ? Math.round(Number(cfg.idleSleepMinutes))
       : 0,
@@ -193,6 +195,13 @@ export function readState(cfg) {
   if (raw === null || typeof raw !== 'object') return base
   const idleRaw = Number(raw.idleSleepMinutes)
   const wslWorkspaces = normalizeWslWorkspacesMap(raw.wslWorkspaces, raw.workspaces)
+  const rawDshVersion = typeof raw.dshVersion === 'string' ? raw.dshVersion.trim() : ''
+  const hasExplicitCfgVersion = typeof cfg?.dshVersion === 'string' && cfg.dshVersion.trim() !== ''
+  const dshVersion = hasExplicitCfgVersion
+    ? base.dshVersion
+    : (rawDshVersion !== '' && !LEGACY_DEFAULT_DSH_VERSIONS.has(rawDshVersion)
+      ? rawDshVersion
+      : base.dshVersion)
   return {
     ...base,
     iconColorMode: raw.iconColorMode === 'unified' ? 'unified' : 'per-distro',
@@ -209,8 +218,9 @@ export function readState(cfg) {
     syncCliBridge: typeof raw.syncCliBridge === 'boolean' ? raw.syncCliBridge : base.syncCliBridge,
     syncCredentials: typeof raw.syncCredentials === 'boolean' ? raw.syncCredentials : base.syncCredentials,
     syncDshSettings: typeof raw.syncDshSettings === 'boolean' ? raw.syncDshSettings : base.syncDshSettings,
+    syncDshVersion: typeof raw.syncDshVersion === 'boolean' ? raw.syncDshVersion : base.syncDshVersion,
     idleSleepMinutes: Number.isFinite(idleRaw) && idleRaw >= 0 && idleRaw <= 1440 ? Math.round(idleRaw) : base.idleSleepMinutes,
-    dshVersion: typeof raw.dshVersion === 'string' && raw.dshVersion.trim() !== '' ? raw.dshVersion.trim() : base.dshVersion,
+    dshVersion,
     nodeVersion: typeof raw.nodeVersion === 'string' && raw.nodeVersion.trim() !== '' ? raw.nodeVersion.trim() : base.nodeVersion,
     portByDistro: raw.portByDistro !== null && typeof raw.portByDistro === 'object' ? { ...raw.portByDistro } : {},
     wslWorkspaces,

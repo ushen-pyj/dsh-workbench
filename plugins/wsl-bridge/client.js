@@ -264,7 +264,7 @@ var sharedState = {
   guestLiveByDistro: {},
   // distro -> { phase, activeWorkspaceId, activeSessionId, hasRunningSessions, workspaces }
   connectingByDistro: {},
-  // distro -> 'starting' | 'deploying'
+  // distro -> 'starting' | 'deploying' | 'updating'
   connectErrorByDistro: {},
   // distro -> string
   warmingFrameByDistro: {},
@@ -336,7 +336,7 @@ function setDistroConnecting(distro, phase) {
   setSharedState((prev) => {
     const nextConnecting = { ...prev.connectingByDistro };
     const nextErrors = { ...prev.connectErrorByDistro };
-    if (phase === "starting" || phase === "deploying") {
+    if (phase === "starting" || phase === "deploying" || phase === "updating") {
       nextConnecting[distro] = phase;
       delete nextErrors[distro];
     } else {
@@ -359,9 +359,16 @@ function setDistroConnectError(distro, error) {
 }
 function effectiveHostStatus(distroInfo, connectingPhase = null) {
   const raw = distroInfo?.host?.status ?? "stopped";
-  if (raw === "running" || raw === "deploying" || raw === "starting") return raw;
-  if (connectingPhase === "deploying" || connectingPhase === "starting") return connectingPhase;
+  if (raw === "running" || raw === "deploying" || raw === "updating" || raw === "starting") return raw;
+  if (connectingPhase === "deploying" || connectingPhase === "updating" || connectingPhase === "starting") return connectingPhase;
   return raw;
+}
+function inferStartPhase(distroInfo, data = null) {
+  const raw = distroInfo?.host?.status ?? "stopped";
+  if (raw === "updating") return "updating";
+  if (raw === "deploying" || distroInfo?.probe && !distroInfo.probe.dshReady) return "deploying";
+  if (distroInfo?.dshVersionOutdated === true && data?.settings?.syncDshVersion !== false) return "updating";
+  return "starting";
 }
 function expectedFrameKey(store, distroInfo, distro) {
   if (!distro || distroInfo?.host?.status !== "running" || !Number.isInteger(distroInfo?.host?.port)) {
@@ -373,7 +380,7 @@ function expectedFrameKey(store, distroInfo, distro) {
 function isDistroConnecting(store, distroInfo, distro) {
   if (!distro) return false;
   const status = effectiveHostStatus(distroInfo, store?.connectingByDistro?.[distro]);
-  if (status === "starting" || status === "deploying") return true;
+  if (status === "starting" || status === "deploying" || status === "updating") return true;
   if (status === "running" && store?.warmingFrameByDistro?.[distro] === true) {
     const key = expectedFrameKey(store, distroInfo, distro);
     if (key !== null && store?.readyFrameKeyByDistro?.[distro] !== key) return true;
@@ -581,7 +588,7 @@ function installWorkspaceIconStyler(context) {
 }
 
 // plugins/wsl-bridge/src/client/styles/wsl-bridge.css
-var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.wslb-card-head[data-expandable="true"] { cursor: pointer; }\n.wslb-card-head .wslb-row { flex: 1; min-width: 0; }\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-card-head[data-expandable="true"]:hover .wslb-expand-btn,\n  .wslb-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.wslb-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.wslb-card-body {\n  display: flex; flex-direction: column; gap: 8px;\n  padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel & Frameless Keep-Alive Stage */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-stage {\n  flex: 1 1 auto; width: 100%; height: 100%; min-height: 0;\n  display: flex; flex-direction: column; position: relative;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-frame-pool {\n  position: absolute; inset: 0; pointer-events: none !important; overflow: hidden;\n}\n.wslb-frame-slot {\n  position: absolute; display: flex; background: var(--dsw-alias-bg-base);\n  transition: opacity .18s ease;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n@keyframes wslb-spin {\n  from { transform: rotate(0deg); }\n  to { transform: rotate(360deg); }\n}\n.wslb-loader-badge {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-loader-ring {\n  position: absolute;\n  inset: 0;\n  width: 100%;\n  height: 100%;\n  animation: wslb-spin 1s linear infinite;\n}\n.wslb-loader-track {\n  stroke: var(--dsw-alias-border-l2);\n}\n.wslb-loader-arc {\n  stroke: var(--dsw-alias-brand-primary);\n}\n.wslb-loader-icon {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-spinner {\n  flex: none;\n  display: inline-block;\n  animation: wslb-spin 0.85s linear infinite;\n}\n.wslb-spinner-track {\n  stroke: currentColor;\n  opacity: 0.22;\n}\n.wslb-spinner-arc {\n  stroke: currentColor;\n}\n.wslb-loading-status {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 8px;\n  font-size: 13.5px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-sb-busy {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.wslb-sb-spinner {\n  flex: none;\n  display: inline-block;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n  animation: wslb-spin 0.85s linear infinite;\n}\n@media (prefers-reduced-motion: reduce) {\n  .wslb-loader-ring,\n  .wslb-spinner,\n  .wslb-sb-spinner {\n    animation-duration: 2.4s;\n  }\n}\n\n/* Unified Left-Sidebar WSL Workspaces Section */\n.wslb-sb-portal-host:empty {\n  display: none;\n}\n.wslb-sb-portal-host {\n  margin-top: 8px;\n  padding-top: 6px;\n  border-top: 0.5px solid var(--dsw-alias-border-l2);\n}\n.wslb-sb-section {\n  display: flex; flex-direction: column; gap: 2px;\n  padding: 0 6px 8px;\n}\n.wslb-sb-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 6px;\n  padding: 4px 6px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11.5px; font-weight: 500;\n  user-select: none;\n}\n.wslb-sb-head-label {\n  display: inline-flex; align-items: center; gap: 6px; min-width: 0;\n}\n.wslb-sb-head-status {\n  flex: none;\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; font-weight: 500;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n}\n.wslb-sb-list {\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-sb-ws-group {\n  display: flex; flex-direction: column; gap: 1px;\n}\n.wslb-sb-ws-row {\n  display: flex; align-items: center; gap: 5px;\n  padding: 5px 6px; border-radius: 8px; cursor: pointer;\n  color: var(--dsw-alias-label-primary);\n  font-size: 13px; line-height: 1.35;\n  transition: background .12s ease;\n  user-select: none;\n}\n@media (hover: hover) {\n  .wslb-sb-ws-row:not([data-busy="true"]):hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .wslb-sb-ws-row:not([data-busy="true"]):hover .wslb-sb-actions { opacity: 1; }\n}\n.wslb-sb-ws-row[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] * {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] > :not(.wslb-sb-busy) {\n  opacity: 0.62;\n}\n.wslb-sb-ws-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  font-weight: 500;\n}\n.wslb-sb-caret-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 16px; height: 16px; padding: 0; border: none; border-radius: 4px;\n  background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer;\n}\n.wslb-sb-caret-btn:disabled {\n  cursor: not-allowed;\n}\n.wslb-sb-caret { width: 10px; height: 10px; transition: transform .14s ease; }\n.wslb-sb-folder {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n}\n.wslb-sb-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-badge {\n  flex: none;\n  padding: 0 5px; border-radius: 999px; border: 1px solid transparent;\n  font-size: 10px; font-weight: 500; line-height: 15px;\n  max-width: 76px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-live-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n}\n.wslb-sb-error-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-error-primary);\n}\n.wslb-sb-pulse {\n  flex: none; width: 7px; height: 7px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-success-primary) 28%, transparent);\n}\n.wslb-sb-actions {\n  flex: none; display: inline-flex; align-items: center; gap: 2px;\n  opacity: 0; transition: opacity .12s ease;\n}\n.wslb-sb-icon-btn {\n  display: inline-flex; align-items: center; justify-content: center;\n  width: 20px; height: 20px; padding: 0; border: none; border-radius: 5px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n@media (hover: hover) {\n  .wslb-sb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-sb-icon-btn:disabled { opacity: 0.45; cursor: default; }\n.wslb-sb-sessions {\n  display: flex; flex-direction: column; gap: 1px;\n  padding-left: 22px;\n}\n.wslb-sb-sess-row {\n  display: flex; align-items: center; gap: 6px;\n  width: 100%; text-align: left; font: inherit;\n  padding: 4px 8px; border: none; border-radius: 7px;\n  background: transparent; color: var(--dsw-alias-label-secondary);\n  font-size: 12.5px; line-height: 1.35; cursor: pointer;\n  transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-sb-sess-row:not(:disabled):not([data-busy="true"]):hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n    color: var(--dsw-alias-label-primary);\n  }\n}\n.wslb-sb-sess-row[data-busy="true"],\n.wslb-sb-sess-row:disabled {\n  opacity: 0.52;\n  cursor: not-allowed;\n}\n.wslb-sb-sess-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.wslb-sb-sess-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n\n/* Hero New-Session Workspace Picker Popover (Windows + WSL unified) */\n.wslb-hero-menu {\n  position: fixed;\n  z-index: 1100;\n  min-width: 224px;\n  max-width: 340px;\n  padding: 5px;\n  border-radius: 12px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);\n  color: var(--dsw-alias-label-primary);\n  display: flex;\n  flex-direction: column;\n}\n.wslb-hero-menu-list {\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n  overflow-y: auto;\n}\n.wslb-hero-menu-section {\n  padding: 4px 10px 2px;\n  font-size: 11px;\n  font-weight: 500;\n  color: var(--dsw-alias-label-tertiary);\n  user-select: none;\n}\n.wslb-hero-menu-divider {\n  height: 1px;\n  margin: 4px 4px;\n  background: var(--dsw-alias-border-l1, var(--dsw-alias-border-l2));\n}\n.wslb-hero-menu-item {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 7px 10px;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  color: var(--dsw-alias-label-primary);\n  font: inherit;\n  font-size: 13.5px;\n  line-height: 1.35;\n  text-align: left;\n  cursor: pointer;\n  transition: background .1s ease;\n}\n@media (hover: hover) {\n  .wslb-hero-menu-item:hover:not(:disabled) {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n.wslb-hero-menu-item:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n.wslb-hero-menu-item[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-hero-menu-icon {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-hero-menu-label {\n  flex: 1 1 auto;\n  min-width: 0;\n  display: inline-flex;\n  align-items: baseline;\n  gap: 6px;\n}\n.wslb-hero-menu-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.wslb-hero-menu-suffix {\n  flex: none;\n  font-size: 12px;\n  color: var(--dsw-alias-label-tertiary);\n}\n.wslb-menu-check {\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n';
+var wsl_bridge_default = '.wslb-page { display: flex; flex-direction: column; gap: 16px; max-width: 820px; }\n.wslb-head { display: flex; flex-direction: column; gap: 6px; }\n.wslb-title { margin: 0; font-size: 16px; font-weight: 500; color: var(--dsw-alias-label-primary); }\n.wslb-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }\n.wslb-section { display: flex; flex-direction: column; gap: 10px; }\n.wslb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.wslb-section-title { font-size: 13.5px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-card {\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  border-radius: 12px;\n  padding: 12px 14px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n.wslb-card[data-running="true"] {\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 42%, var(--dsw-alias-border-l2));\n}\n.wslb-card-head { display: flex; align-items: flex-start; gap: 8px; }\n.wslb-card-head[data-expandable="true"] { cursor: pointer; }\n.wslb-card-head .wslb-row { flex: 1; min-width: 0; }\n.wslb-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }\n.wslb-expand-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 24px; height: 24px; margin-top: -1px; padding: 0; border: none; border-radius: 6px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n  user-select: none; transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-card-head[data-expandable="true"]:hover .wslb-expand-btn,\n  .wslb-expand-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-expand-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }\n.wslb-expand-caret { width: 12px; height: 12px; transition: transform .15s ease; }\n.wslb-card-body {\n  display: flex; flex-direction: column; gap: 8px;\n  padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.wslb-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }\n.wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }\n.wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }\n.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"], .wslb-dot[data-state="updating"] { background: var(--dsw-alias-state-warn-primary); }\n.wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }\n.wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }\n.wslb-pill {\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; line-height: 16px; padding: 1px 8px; border-radius: 999px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-pill[data-tone="ok"] {\n  color: var(--dsw-alias-state-success-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="warn"] {\n  color: var(--dsw-alias-state-warn-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-pill[data-tone="err"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l2));\n}\n.wslb-meta-grid {\n  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px;\n  padding: 8px 10px; border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l1);\n  font-size: 12px;\n}\n.wslb-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n.wslb-meta-k { font-size: 11px; color: var(--dsw-alias-label-tertiary); }\n.wslb-meta-v { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-wrap: anywhere; }\n.wslb-btn {\n  font: inherit; font-size: 12.5px; line-height: 1;\n  padding: 6px 11px; border-radius: 8px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  display: inline-flex; align-items: center; gap: 6px;\n}\n@media (hover: hover) { .wslb-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); } }\n.wslb-btn:disabled { opacity: .55; cursor: default; }\n.wslb-btn[data-primary="true"] {\n  background: var(--dsw-alias-brand-primary);\n  border-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-btn[data-danger="true"] {\n  color: var(--dsw-alias-state-error-primary);\n  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n}\n.wslb-logs {\n  max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px;\n  background: #0d1117; color: #c9d1d9;\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;\n}\n.wslb-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-swatch {\n  width: 22px; height: 22px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;\n}\n.wslb-swatch[data-active="true"] {\n  border-color: var(--dsw-alias-label-primary);\n  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-1) inset;\n}\n.wslb-color-input {\n  width: 26px; height: 24px; padding: 0; border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px; background: transparent; cursor: pointer;\n}\n.wslb-check {\n  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n.wslb-input {\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  outline: none;\n}\n.wslb-input:focus { border-color: var(--dsw-alias-brand-primary); }\n.wslb-seg {\n  display: inline-flex; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow: hidden;\n  background: var(--dsw-alias-bg-layer-2);\n}\n.wslb-seg-btn {\n  font: inherit; font-size: 12.5px; padding: 5px 12px; border: none; background: transparent;\n  color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n.wslb-seg-btn[data-active="true"] {\n  background: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-bg-base);\n}\n.wslb-error {\n  font-size: 12.5px; color: var(--dsw-alias-state-error-primary);\n  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l2));\n  background: var(--dsw-alias-bg-layer-1); border-radius: 10px; padding: 10px 12px;\n}\n\n/* Directory Flow Modal */\n.wslb-backdrop {\n  position: fixed; inset: 0; z-index: 1200;\n  background: rgba(0, 0, 0, 0.48);\n  display: flex; align-items: center; justify-content: center; padding: 16px;\n}\n.wslb-modal {\n  width: min(680px, 100%); max-height: min(600px, calc(100dvh - 32px));\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);\n  display: flex; flex-direction: column; overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-modal-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n  padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2);\n}\n.wslb-modal-title { font-size: 15px; font-weight: 600; margin: 0; }\n.wslb-modal-body {\n  padding: 14px 18px; display: flex; flex-direction: column; gap: 12px;\n  flex: 1 1 auto; min-height: 0; overflow: hidden;\n}\n.wslb-modal-foot {\n  padding: 12px 18px; border-top: 1px solid var(--dsw-alias-border-l2);\n  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;\n}\n.wslb-distro-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-distro-chip {\n  display: inline-flex; align-items: center; gap: 6px;\n  font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-distro-chip[data-active="true"] {\n  border-color: var(--wslb-accent, var(--dsw-alias-brand-primary));\n  background: color-mix(in srgb, var(--wslb-accent, var(--dsw-alias-brand-primary)) 15%, var(--dsw-alias-bg-layer-2));\n}\n.wslb-path-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.wslb-path-input { flex: 1 1 220px; min-width: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.wslb-dir-list {\n  flex: 1 1 220px; min-height: 180px; max-height: 280px; overflow: auto;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-2); padding: 4px;\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-dir-item {\n  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;\n  font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 7px; border: none;\n  background: transparent; color: var(--dsw-alias-label-primary); cursor: pointer;\n}\n@media (hover: hover) { .wslb-dir-item:hover { background: var(--dsw-alias-interactive-bg-hover); } }\n.wslb-dir-empty { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary); }\n.wslb-unc {\n  font-size: 11.5px; color: var(--dsw-alias-label-secondary);\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n  overflow-wrap: anywhere;\n}\n.wslb-win-box {\n  padding: 28px 18px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 12px;\n  background: var(--dsw-alias-bg-layer-2);\n  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;\n}\n\n/* WSL Embedded Workbench Panel & Frameless Keep-Alive Stage */\n.wslb-wb {\n  display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-stage {\n  flex: 1 1 auto; width: 100%; height: 100%; min-height: 0;\n  display: flex; flex-direction: column; position: relative;\n  background: var(--dsw-alias-bg-base);\n}\n.wslb-frame-pool {\n  position: absolute; inset: 0; pointer-events: none !important; overflow: hidden;\n}\n.wslb-frame-slot {\n  position: absolute; display: flex; background: var(--dsw-alias-bg-base);\n  transition: opacity .18s ease;\n}\n.wslb-wb-frame {\n  width: 100%; height: 100%; border: none; flex: 1 1 auto; background: var(--dsw-alias-bg-base);\n}\n.wslb-wb-empty {\n  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;\n  padding: 28px; gap: 14px; text-align: center; max-width: 580px; margin: 0 auto;\n}\n@keyframes wslb-spin {\n  from { transform: rotate(0deg); }\n  to { transform: rotate(360deg); }\n}\n.wslb-loader-badge {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-loader-ring {\n  position: absolute;\n  inset: 0;\n  width: 100%;\n  height: 100%;\n  animation: wslb-spin 1s linear infinite;\n}\n.wslb-loader-track {\n  stroke: var(--dsw-alias-border-l2);\n}\n.wslb-loader-arc {\n  stroke: var(--dsw-alias-brand-primary);\n}\n.wslb-loader-icon {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-primary);\n}\n.wslb-spinner {\n  flex: none;\n  display: inline-block;\n  animation: wslb-spin 0.85s linear infinite;\n}\n.wslb-spinner-track {\n  stroke: currentColor;\n  opacity: 0.22;\n}\n.wslb-spinner-arc {\n  stroke: currentColor;\n}\n.wslb-loading-status {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 8px;\n  font-size: 13.5px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-sb-busy {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n.wslb-sb-spinner {\n  flex: none;\n  display: inline-block;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n  animation: wslb-spin 0.85s linear infinite;\n}\n@media (prefers-reduced-motion: reduce) {\n  .wslb-loader-ring,\n  .wslb-spinner,\n  .wslb-sb-spinner {\n    animation-duration: 2.4s;\n  }\n}\n\n/* Unified Left-Sidebar WSL Workspaces Section */\n.wslb-sb-portal-host:empty {\n  display: none;\n}\n.wslb-sb-portal-host {\n  margin-top: 8px;\n  padding-top: 6px;\n  border-top: 0.5px solid var(--dsw-alias-border-l2);\n}\n.wslb-sb-section {\n  display: flex; flex-direction: column; gap: 2px;\n  padding: 0 6px 8px;\n}\n.wslb-sb-head {\n  display: flex; align-items: center; justify-content: space-between; gap: 6px;\n  padding: 4px 6px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11.5px; font-weight: 500;\n  user-select: none;\n}\n.wslb-sb-head-label {\n  display: inline-flex; align-items: center; gap: 6px; min-width: 0;\n}\n.wslb-sb-head-status {\n  flex: none;\n  display: inline-flex; align-items: center; gap: 4px;\n  font-size: 11px; font-weight: 500;\n  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));\n}\n.wslb-sb-list {\n  display: flex; flex-direction: column; gap: 2px;\n}\n.wslb-sb-ws-group {\n  display: flex; flex-direction: column; gap: 1px;\n}\n.wslb-sb-ws-row {\n  display: flex; align-items: center; gap: 5px;\n  padding: 5px 6px; border-radius: 8px; cursor: pointer;\n  color: var(--dsw-alias-label-primary);\n  font-size: 13px; line-height: 1.35;\n  transition: background .12s ease;\n  user-select: none;\n}\n@media (hover: hover) {\n  .wslb-sb-ws-row:not([data-busy="true"]):hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .wslb-sb-ws-row:not([data-busy="true"]):hover .wslb-sb-actions { opacity: 1; }\n}\n.wslb-sb-ws-row[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] * {\n  cursor: not-allowed;\n}\n.wslb-sb-ws-row[data-busy="true"] > :not(.wslb-sb-busy) {\n  opacity: 0.62;\n}\n.wslb-sb-ws-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  font-weight: 500;\n}\n.wslb-sb-caret-btn {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n  width: 16px; height: 16px; padding: 0; border: none; border-radius: 4px;\n  background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer;\n}\n.wslb-sb-caret-btn:disabled {\n  cursor: not-allowed;\n}\n.wslb-sb-caret { width: 10px; height: 10px; transition: transform .14s ease; }\n.wslb-sb-folder {\n  flex: none; display: inline-flex; align-items: center; justify-content: center;\n}\n.wslb-sb-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-badge {\n  flex: none;\n  padding: 0 5px; border-radius: 999px; border: 1px solid transparent;\n  font-size: 10px; font-weight: 500; line-height: 15px;\n  max-width: 76px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.wslb-sb-live-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n}\n.wslb-sb-error-dot {\n  flex: none; width: 6px; height: 6px; border-radius: 50%;\n  background: var(--dsw-alias-state-error-primary);\n}\n.wslb-sb-pulse {\n  flex: none; width: 7px; height: 7px; border-radius: 50%;\n  background: var(--dsw-alias-state-success-primary);\n  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-success-primary) 28%, transparent);\n}\n.wslb-sb-actions {\n  flex: none; display: inline-flex; align-items: center; gap: 2px;\n  opacity: 0; transition: opacity .12s ease;\n}\n.wslb-sb-icon-btn {\n  display: inline-flex; align-items: center; justify-content: center;\n  width: 20px; height: 20px; padding: 0; border: none; border-radius: 5px;\n  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;\n}\n@media (hover: hover) {\n  .wslb-sb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }\n}\n.wslb-sb-icon-btn:disabled { opacity: 0.45; cursor: default; }\n.wslb-sb-sessions {\n  display: flex; flex-direction: column; gap: 1px;\n  padding-left: 22px;\n}\n.wslb-sb-sess-row {\n  display: flex; align-items: center; gap: 6px;\n  width: 100%; text-align: left; font: inherit;\n  padding: 4px 8px; border: none; border-radius: 7px;\n  background: transparent; color: var(--dsw-alias-label-secondary);\n  font-size: 12.5px; line-height: 1.35; cursor: pointer;\n  transition: background .12s ease, color .12s ease;\n}\n@media (hover: hover) {\n  .wslb-sb-sess-row:not(:disabled):not([data-busy="true"]):hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n    color: var(--dsw-alias-label-primary);\n  }\n}\n.wslb-sb-sess-row[data-busy="true"],\n.wslb-sb-sess-row:disabled {\n  opacity: 0.52;\n  cursor: not-allowed;\n}\n.wslb-sb-sess-row[data-active="true"] {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.wslb-sb-sess-title {\n  flex: 1 1 auto; min-width: 0;\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n\n/* Hero New-Session Workspace Picker Popover (Windows + WSL unified) */\n.wslb-hero-menu {\n  position: fixed;\n  z-index: 1100;\n  min-width: 224px;\n  max-width: 340px;\n  padding: 5px;\n  border-radius: 12px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);\n  color: var(--dsw-alias-label-primary);\n  display: flex;\n  flex-direction: column;\n}\n.wslb-hero-menu-list {\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n  overflow-y: auto;\n}\n.wslb-hero-menu-section {\n  padding: 4px 10px 2px;\n  font-size: 11px;\n  font-weight: 500;\n  color: var(--dsw-alias-label-tertiary);\n  user-select: none;\n}\n.wslb-hero-menu-divider {\n  height: 1px;\n  margin: 4px 4px;\n  background: var(--dsw-alias-border-l1, var(--dsw-alias-border-l2));\n}\n.wslb-hero-menu-item {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: 7px 10px;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  color: var(--dsw-alias-label-primary);\n  font: inherit;\n  font-size: 13.5px;\n  line-height: 1.35;\n  text-align: left;\n  cursor: pointer;\n  transition: background .1s ease;\n}\n@media (hover: hover) {\n  .wslb-hero-menu-item:hover:not(:disabled) {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n.wslb-hero-menu-item:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n.wslb-hero-menu-item[data-busy="true"] {\n  cursor: not-allowed;\n}\n.wslb-hero-menu-icon {\n  flex: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-secondary);\n}\n.wslb-hero-menu-label {\n  flex: 1 1 auto;\n  min-width: 0;\n  display: inline-flex;\n  align-items: baseline;\n  gap: 6px;\n}\n.wslb-hero-menu-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.wslb-hero-menu-suffix {\n  flex: none;\n  font-size: 12px;\n  color: var(--dsw-alias-label-tertiary);\n}\n.wslb-menu-check {\n  flex: none;\n  color: var(--dsw-alias-label-primary);\n}\n';
 
 // plugins/wsl-bridge/src/client/components/icons.js
 function WslIcon({ size }) {
@@ -2237,7 +2244,7 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   }, []);
   const anyBusy = (data?.distros ?? []).some((d) => {
     const status = effectiveHostStatus(d, store.connectingByDistro?.[d.name]);
-    return status === "deploying" || status === "starting";
+    return status === "deploying" || status === "updating" || status === "starting";
   }) || Object.keys(store.connectingByDistro ?? {}).length > 0;
   React.useEffect(() => {
     if (!anyBusy) return;
@@ -2257,9 +2264,11 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   const runDistroAction = async (distro, action) => {
     setBusyDistro(`${distro}:${action}`);
     setActionError(null);
-    const isStartLike = action === "start-host" || action === "setup-host" || action === "restart-host";
+    const isStartLike = action === "start-host" || action === "setup-host" || action === "restart-host" || action === "sync-dsh-version";
     if (isStartLike) {
-      setDistroConnecting(distro, action === "setup-host" ? "deploying" : "starting");
+      const targetInfo = (data?.distros ?? []).find((d) => d.name === distro);
+      const phase = action === "sync-dsh-version" ? "updating" : action === "setup-host" ? "deploying" : inferStartPhase(targetInfo, data);
+      setDistroConnecting(distro, phase);
     }
     try {
       const res = await api("POST", { action, distro });
@@ -2361,12 +2370,13 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
         const host = item.host ?? { status: "stopped", url: null, logs: [] };
         const hostStatus = effectiveHostStatus(item, store.connectingByDistro?.[item.name]);
         const probe = item.probe ?? null;
+        const dshOutdated = item.dshVersionOutdated === true && Boolean(data.targetDshVersion);
         const accent = colorForDistro(data, item.name);
         const hasDetails = probe !== null;
         const isExpanded = openDistros[item.name] === true;
         const detailsId = `wslb-details-${item.name}`;
         const logsVisible = openLogs[item.name] === true;
-        const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === "deploying" || hostStatus === "starting";
+        const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === "deploying" || hostStatus === "updating" || hostStatus === "starting";
         const toggleDistro = () => {
           if (!hasDetails) return;
           setOpenDistros((prev) => ({ ...prev, [item.name]: !prev[item.name] }));
@@ -2381,10 +2391,11 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
           running: t("hostRunning"),
           starting: t("hostStarting"),
           deploying: t("hostDeploying"),
+          updating: t("hostUpdating"),
           stopped: probe?.dshReady ? t("hostStopped") : t("hostNotDeployed"),
           error: t("hostError")
         }[hostStatus] ?? t("hostStopped");
-        const hostTone = hostStatus === "running" ? "ok" : hostStatus === "error" ? "err" : hostStatus === "starting" || hostStatus === "deploying" ? "warn" : void 0;
+        const hostTone = hostStatus === "running" ? "ok" : hostStatus === "error" ? "err" : hostStatus === "starting" || hostStatus === "deploying" || hostStatus === "updating" ? "warn" : void 0;
         return h("div", {
           key: item.name,
           className: "wslb-card",
@@ -2413,9 +2424,10 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
                 h("span", { key: "ver", className: "wslb-pill" }, `WSL${item.version}`),
                 h("span", { key: "wst", className: "wslb-pill", "data-tone": item.running ? "ok" : void 0 }, item.running ? t("statusRunning") : t("statusStopped")),
                 h("span", { key: "hst", className: "wslb-pill", "data-tone": hostTone }, [
-                  hostStatus === "starting" || hostStatus === "deploying" ? h(SpinnerSvg, { key: "sp", size: 10 }) : null,
+                  hostStatus === "starting" || hostStatus === "deploying" || hostStatus === "updating" ? h(SpinnerSvg, { key: "sp", size: 10 }) : null,
                   h("span", { key: "tx" }, hostLabel)
-                ])
+                ]),
+                dshOutdated && hostStatus !== "deploying" && hostStatus !== "updating" && hostStatus !== "starting" ? h("span", { key: "vsync", className: "wslb-pill", "data-tone": "warn" }, t("dshOutdatedPill", { version: data.targetDshVersion })) : null
               ]),
               h("div", { className: "wslb-row-right", key: "r" }, [
                 host.status === "running" ? [
@@ -2432,6 +2444,13 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
                     className: "wslb-btn",
                     onClick: () => window.open(host.authUrl || host.url, "_blank", "noopener")
                   }, t("btnOpenTab")),
+                  dshOutdated ? h("button", {
+                    key: "syncver",
+                    type: "button",
+                    className: "wslb-btn",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "sync-dsh-version")
+                  }, t("btnSyncDsh")) : null,
                   h("button", {
                     key: "restart",
                     type: "button",
@@ -2456,6 +2475,13 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
                     disabled: isBusy,
                     onClick: () => void runDistroAction(item.name, "start-host")
                   }, probe?.dshReady ? t("btnStart") : t("wbDeployAndStart")),
+                  dshOutdated ? h("button", {
+                    key: "syncver",
+                    type: "button",
+                    className: "wslb-btn",
+                    disabled: isBusy,
+                    onClick: () => void runDistroAction(item.name, "sync-dsh-version")
+                  }, t("btnSyncDsh")) : null,
                   probe?.dshReady ? h("button", {
                     key: "redep",
                     type: "button",
@@ -2513,7 +2539,7 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
               ]),
               h("div", { key: "d", className: "wslb-meta-item" }, [
                 h("span", { key: "k", className: "wslb-meta-k" }, t("envDsh")),
-                h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? probe.dshVersion || t("envInstalled") : t("envMissing"))
+                h("span", { key: "v", className: "wslb-meta-v" }, probe.dshReady ? dshOutdated && probe.dshVersion ? t("envDshOutdated", { current: probe.dshVersion, target: data.targetDshVersion }) : probe.dshVersion || t("envInstalled") : t("envMissing"))
               ]),
               h("div", { key: "c", className: "wslb-meta-item" }, [
                 h("span", { key: "k", className: "wslb-meta-k" }, t("envCliBridge")),
@@ -2626,6 +2652,15 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
             onClick: () => void patchSettings({ idleSleepMinutes: mins })
           }, label))
         ])
+      ]),
+      h("label", { className: "wslb-check", key: "syncver" }, [
+        h("input", {
+          key: "cb",
+          type: "checkbox",
+          checked: settings.syncDshVersion !== false,
+          onChange: (e) => void patchSettings({ syncDshVersion: e.target.checked })
+        }),
+        h("span", { key: "lb" }, t("syncDshVersionLabel"))
       ]),
       h("label", { className: "wslb-check", key: "syncdsh" }, [
         h("input", {
@@ -2753,9 +2788,19 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
     store.frameTickByDistro,
     t
   ]);
+  const anyHostBusy = items.some((item) => item.distroStatus === "starting" || item.distroStatus === "deploying" || item.distroStatus === "updating");
+  React.useEffect(() => {
+    if (!anyHostBusy) return void 0;
+    const id = setInterval(() => {
+      void refreshState();
+    }, 1200);
+    return () => clearInterval(id);
+  }, [anyHostBusy]);
   if (items.length === 0) return null;
   const anyConnecting = items.some((item) => item.distroBusy);
+  const anyUpdating = items.some((item) => item.distroBusy && item.distroStatus === "updating");
   const anyDeploying = items.some((item) => item.distroBusy && item.distroStatus === "deploying");
+  const headBusyLabel = anyUpdating ? t("hostUpdating") : anyDeploying ? t("hostDeploying") : t("sbConnecting");
   const toggleExpand = (key) => {
     setSharedState((prev) => ({
       expandedWorkspaces: {
@@ -2772,14 +2817,14 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
       ]),
       anyConnecting ? h("span", { key: "conn", className: "wslb-sb-head-status", "aria-live": "polite" }, [
         h(SpinnerSvg, { key: "sp", size: 11, className: "wslb-sb-spinner" }),
-        h("span", { key: "tx" }, anyDeploying ? t("hostDeploying") : t("sbConnecting"))
+        h("span", { key: "tx" }, headBusyLabel)
       ]) : null
     ]),
     h("div", { key: "list", className: "wslb-sb-list" }, items.map((item) => {
       const expanded = store.expandedWorkspaces?.[item.key] !== false;
       const isWorkspaceActive = !item.distroBusy && store.wslPanelActive && store.activeTarget?.distro === item.distro && (item.workspaceId !== null && store.activeTarget?.workspaceId === item.workspaceId || store.activeTarget?.path === item.path);
       const hasRunning = !item.distroBusy && item.distroRunning && item.sessions.some((s) => s.running);
-      const busyLabel = item.distroStatus === "deploying" ? t("hostDeploying") : t("sbConnecting");
+      const busyLabel = item.distroStatus === "updating" ? t("hostUpdating") : item.distroStatus === "deploying" ? t("hostDeploying") : t("sbConnecting");
       return h("div", {
         key: item.key,
         className: "wslb-sb-ws-group",
@@ -2954,7 +2999,7 @@ function WslWorkbenchPanel({ t }) {
   const pendingPhase = activeDistroName ? store.connectingByDistro?.[activeDistroName] ?? null : null;
   const hostStatus = effectiveHostStatus(selected, pendingPhase);
   React.useEffect(() => {
-    if (hostStatus !== "deploying" && hostStatus !== "starting") return void 0;
+    if (hostStatus !== "deploying" && hostStatus !== "updating" && hostStatus !== "starting") return void 0;
     const id = setInterval(() => {
       void refreshState();
     }, 1e3);
@@ -2971,7 +3016,7 @@ function WslWorkbenchPanel({ t }) {
     setActionError(null);
     if (action === "start-host" || action === "setup-host") {
       const targetInfo = visibleDistros.find((d) => d.name === targetDistro);
-      const phase = action === "setup-host" || targetInfo?.probe && !targetInfo.probe.dshReady ? "deploying" : "starting";
+      const phase = action === "setup-host" ? "deploying" : inferStartPhase(targetInfo, data);
       setDistroConnecting(targetDistro, phase);
     }
     try {
@@ -3003,15 +3048,15 @@ function WslWorkbenchPanel({ t }) {
     ]);
   }
   if (visibleDistros.length === 0 || selected === null) {
-    if (activeDistroName && (pendingPhase === "starting" || pendingPhase === "deploying")) {
+    if (activeDistroName && (pendingPhase === "starting" || pendingPhase === "deploying" || pendingPhase === "updating")) {
       return h("div", { className: "wslb-wb" }, [
         h("style", { key: "s" }, wsl_bridge_default),
         h("div", { className: "wslb-wb-empty", key: "conn", "data-state": pendingPhase }, [
           h(WslLoader, { key: "ld", size: 56, iconSize: 24 }),
-          h("h2", { key: "h", className: "wslb-title" }, pendingPhase === "deploying" ? t("wbDeployingTitle", { distro: activeDistroName }) : t("wbConnectingTitle", { distro: activeDistroName })),
+          h("h2", { key: "h", className: "wslb-title" }, pendingPhase === "updating" ? t("wbUpdatingTitle", { distro: activeDistroName }) : pendingPhase === "deploying" ? t("wbDeployingTitle", { distro: activeDistroName }) : t("wbConnectingTitle", { distro: activeDistroName })),
           h("div", { key: "hint", className: "wslb-loading-status" }, [
             h(SpinnerSvg, { key: "sp", size: 14 }),
-            h("span", { key: "tx" }, pendingPhase === "deploying" ? t("wbDeployingHint", { distro: activeDistroName }) : t("wbStartingHint", { distro: activeDistroName }))
+            h("span", { key: "tx" }, pendingPhase === "updating" ? t("wbUpdatingHint", { distro: activeDistroName }) : pendingPhase === "deploying" ? t("wbDeployingHint", { distro: activeDistroName }) : t("wbStartingHint", { distro: activeDistroName }))
           ])
         ])
       ]);
@@ -3026,7 +3071,7 @@ function WslWorkbenchPanel({ t }) {
   }
   const host = selected.host ?? { status: "stopped", url: null, logs: [] };
   const probe = selected.probe ?? null;
-  const isConnecting = hostStatus === "deploying" || hostStatus === "starting";
+  const isConnecting = hostStatus === "deploying" || hostStatus === "updating" || hostStatus === "starting";
   const connectError = store.connectErrorByDistro?.[selected.name] ?? null;
   if (host.status === "running" && host.url) {
     return h("div", { className: "wslb-wb" }, [
@@ -3067,10 +3112,10 @@ function WslWorkbenchPanel({ t }) {
     h("style", { key: "s" }, wsl_bridge_default),
     h("div", { className: "wslb-wb-empty", key: "setup", "data-state": hostStatus }, [
       isConnecting ? h(WslLoader, { key: "ld", size: 56, iconSize: 24 }) : h(WslIcon, { key: "ic", size: 36 }),
-      h("h2", { key: "h", className: "wslb-title" }, isConnecting ? hostStatus === "deploying" ? t("wbDeployingTitle", { distro: selected.name }) : t("wbConnectingTitle", { distro: selected.name }) : t("wbSetupTitle", { distro: selected.name })),
+      h("h2", { key: "h", className: "wslb-title" }, isConnecting ? hostStatus === "updating" ? t("wbUpdatingTitle", { distro: selected.name }) : hostStatus === "deploying" ? t("wbDeployingTitle", { distro: selected.name }) : t("wbConnectingTitle", { distro: selected.name }) : t("wbSetupTitle", { distro: selected.name })),
       isConnecting ? h("div", { key: "hint", className: "wslb-loading-status" }, [
         h(SpinnerSvg, { key: "sp", size: 14 }),
-        h("span", { key: "tx" }, hostStatus === "deploying" ? t("wbDeployingHint", { distro: selected.name }) : t("wbStartingHint", { distro: selected.name }))
+        h("span", { key: "tx" }, hostStatus === "updating" ? t("wbUpdatingHint", { distro: selected.name }) : hostStatus === "deploying" ? t("wbDeployingHint", { distro: selected.name }) : t("wbStartingHint", { distro: selected.name }))
       ]) : h("p", { key: "d", className: "wslb-desc" }, t("wbSetupDesc", { distro: selected.name })),
       displayError ? h("div", { key: "err", className: "wslb-error", style: { width: "100%", textAlign: "left" } }, displayError) : null,
       probe ? h("div", { key: "meta", className: "wslb-meta-grid", style: { width: "100%", textAlign: "left" } }, [
@@ -3109,8 +3154,14 @@ var EMBED_CSS = `
 html[data-wslb-embedded="1"] [class*="sidebarCol"],
 html[data-wslb-embedded="1"] [class*="handle"][data-side="sidebar"],
 html[data-wslb-embedded="1"] [data-shell-leading],
-html[data-wslb-embedded="1"] [data-sidebar-mask] {
+html[data-wslb-embedded="1"] [data-sidebar-mask],
+html[data-wslb-embedded="1"] [data-windows-menu] {
   display: none !important;
+}
+html[data-wslb-embedded="1"] {
+  --dsh-windows-titlebar-height: 0px !important;
+  --dsh-frame-top-clearance: 0px !important;
+  --dsh-frame-chrome-top: 0px !important;
 }
 html[data-wslb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   grid-column: 1 / 3 !important;
@@ -3118,7 +3169,11 @@ html[data-wslb-embedded="1"] [class*="frame"] > [class*="centerCol"] {
   border-left: none !important;
 }
 html[data-wslb-embedded="1"] [class*="frame"] {
+  padding-top: 0 !important;
   --dsh-frame-leading-clearance: 0px !important;
+}
+html[data-wslb-embedded="1"] [class*="frame"]::before {
+  display: none !important;
 }
 `;
 function normalizePath(value) {
@@ -3506,12 +3561,14 @@ var EN = {
   hostRunning: "Host Running",
   hostStarting: "Starting\u2026",
   hostDeploying: "Deploying\u2026",
+  hostUpdating: "Updating\u2026",
   hostStopped: "Host Stopped",
   hostError: "Host Error",
   hostNotDeployed: "Not Deployed",
   defaultBadge: "Default",
   btnDeploy: "Deploy Linux Host",
   btnRedeploy: "Redeploy",
+  btnSyncDsh: "Sync DSH",
   btnStart: "Start Host",
   btnStop: "Stop",
   btnRestart: "Restart",
@@ -3524,6 +3581,8 @@ var EN = {
   collapseDetails: "Collapse environment details",
   envNode: "Linux Node",
   envDsh: "Linux DSH",
+  envDshOutdated: "{current} (Windows: {target})",
+  dshOutdatedPill: "Sync {version}",
   envCliBridge: "CLI Bridge",
   envClis: "WSL CLIs",
   envMissing: "Not installed",
@@ -3541,6 +3600,7 @@ var EN = {
   tabRemember: "Remember last choice",
   tabWsl: "WSL directory",
   tabWindows: "Windows local folder",
+  syncDshVersionLabel: "Auto-update Linux DSH inside WSL when Windows DSH updates to keep versions aligned",
   syncDshSettingsLabel: "Sync Windows DSH settings to WSL automatically (theme, fonts, language, chat view, permission presets, default model, etc.)",
   syncCliBridgeLabel: "Auto-install CLI Connections (@dsh-workbench/cli-bridge) into WSL Hosts so each distro uses its own CLIs",
   idleSleepLabel: "Idle WSL Host auto-sleep",
@@ -3592,9 +3652,11 @@ var EN = {
   wbSetupDesc: "A native Linux DeepSeek Harness Host runs inside WSL \u2014 with Linux bash, the Landlock sandbox, a Linux PTY terminal, fast Git diff, and the AI CLIs installed specifically inside {distro}.",
   wbConnectingTitle: "Connecting to {distro} Linux DSH Host",
   wbDeployingTitle: "Deploying Linux DSH Host in {distro}",
+  wbUpdatingTitle: "Updating Linux DSH Host in {distro}",
   wbDeployAndStart: "Deploy & Start Linux Host",
   wbStartingHint: "Starting Linux DSH Host inside {distro}\u2026",
   wbDeployingHint: "Deploying Linux Node / @deepseek-ai/dsh / plugins inside {distro}\u2026",
+  wbUpdatingHint: "Updating Linux DSH Host and plugins inside {distro}\u2026",
   wbReloadFrame: "Reload View",
   wbConnectingHint: "Connecting to native Linux DSH Host ({distro})\u2026",
   // Unified sidebar
@@ -3629,12 +3691,14 @@ var ZH = {
   hostRunning: "Host \u8FD0\u884C\u4E2D",
   hostStarting: "\u542F\u52A8\u4E2D\u2026",
   hostDeploying: "\u90E8\u7F72\u4E2D\u2026",
+  hostUpdating: "\u66F4\u65B0\u4E2D\u2026",
   hostStopped: "Host \u672A\u542F\u52A8",
   hostError: "Host \u5F02\u5E38",
   hostNotDeployed: "\u672A\u90E8\u7F72",
   defaultBadge: "\u9ED8\u8BA4",
   btnDeploy: "\u4E00\u952E\u90E8\u7F72 Linux Host",
   btnRedeploy: "\u91CD\u65B0\u90E8\u7F72",
+  btnSyncDsh: "\u540C\u6B65\u7248\u672C",
   btnStart: "\u542F\u52A8 Host",
   btnStop: "\u505C\u6B62",
   btnRestart: "\u91CD\u542F",
@@ -3647,6 +3711,8 @@ var ZH = {
   collapseDetails: "\u6536\u8D77\u73AF\u5883\u8BE6\u60C5",
   envNode: "Linux Node",
   envDsh: "Linux DSH",
+  envDshOutdated: "{current}\uFF08Windows\uFF1A{target}\uFF09",
+  dshOutdatedPill: "\u5F85\u5BF9\u9F50 {version}",
   envCliBridge: "CLI \u8FDE\u63A5\u63D2\u4EF6",
   envClis: "WSL \u5185 CLI",
   envMissing: "\u672A\u5B89\u88C5",
@@ -3664,6 +3730,7 @@ var ZH = {
   tabRemember: "\u8BB0\u4F4F\u4E0A\u6B21\u9009\u62E9",
   tabWsl: "WSL Linux \u76EE\u5F55",
   tabWindows: "Windows \u672C\u5730\u76EE\u5F55",
+  syncDshVersionLabel: "Windows \u7AEF DSH \u66F4\u65B0\u540E\uFF0C\u81EA\u52A8\u5347\u7EA7 WSL \u5185\u7684 Linux DSH \u4EE5\u4FDD\u6301\u7248\u672C\u5BF9\u9F50",
   syncDshSettingsLabel: "\u81EA\u52A8\u5C06 Windows \u7684 DSH \u8BBE\u7F6E\u540C\u6B65\u5230 WSL\uFF08\u4E3B\u9898\u3001\u5B57\u4F53\u3001\u8BED\u8A00\u3001\u5BF9\u8BDD\u663E\u793A\u3001\u6743\u9650\u9884\u8BBE\u3001\u9ED8\u8BA4\u6A21\u578B\u7B49\uFF09",
   syncCliBridgeLabel: "\u90E8\u7F72 WSL Host \u65F6\u81EA\u52A8\u5B89\u88C5\u300CCLI \u8FDE\u63A5\uFF08@dsh-workbench/cli-bridge\uFF09\u300D\uFF0C\u72EC\u7ACB\u8C03\u7528\u8BE5\u53D1\u884C\u7248\u5185\u7684 CLI",
   idleSleepLabel: "WSL Host \u7A7A\u95F2\u81EA\u52A8\u4F11\u7720",
@@ -3715,9 +3782,11 @@ var ZH = {
   wbSetupDesc: "\u5728 {distro} \u5185\u8FD0\u884C\u5B8C\u6574\u7684\u539F\u751F Linux DeepSeek Harness Host\uFF1A\u539F\u751F Linux bash\u3001Landlock \u6C99\u7BB1\u3001Linux PTY \u7EC8\u7AEF\u3001\u9AD8\u6027\u80FD Git Diff\uFF0C\u5E76\u4F7F\u7528\u8BE5\u53D1\u884C\u7248\u5185\u72EC\u7ACB\u5B89\u88C5\u7684 AI CLI\u3002",
   wbConnectingTitle: "\u6B63\u5728\u8FDE\u63A5 {distro} \u7684 Linux DSH Host",
   wbDeployingTitle: "\u6B63\u5728\u90E8\u7F72 {distro} \u7684 Linux DSH Host",
+  wbUpdatingTitle: "\u6B63\u5728\u66F4\u65B0 {distro} \u7684 Linux DSH Host",
   wbDeployAndStart: "\u90E8\u7F72\u5E76\u542F\u52A8 Linux Host",
   wbStartingHint: "\u6B63\u5728 {distro} \u5185\u542F\u52A8 Linux DSH Host\u2026",
   wbDeployingHint: "\u6B63\u5728 {distro} \u5185\u81EA\u52A8\u90E8\u7F72 Node / @deepseek-ai/dsh / \u63D2\u4EF6\u2026",
+  wbUpdatingHint: "\u6B63\u5728 {distro} \u5185\u66F4\u65B0 Linux DSH Host \u4E0E\u63D2\u4EF6\u2026",
   wbReloadFrame: "\u5237\u65B0\u89C6\u56FE",
   wbConnectingHint: "\u6B63\u5728\u8FDE\u63A5 {distro} \u7684\u539F\u751F Linux DSH Host\u2026",
   // Unified sidebar
@@ -3775,9 +3844,9 @@ var index_default = {
     const startDistroHost = (distro, { nav = null, warmFrame = true } = {}) => {
       if (!distro) return;
       if (nav !== null) pendingNavByDistro.set(distro, nav);
-      const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro);
-      const phase = distroInfo?.host?.status === "deploying" || distroInfo?.probe && !distroInfo.probe.dshReady ? "deploying" : "starting";
-      setDistroConnecting(distro, phase);
+      const sharedData = getSharedState().data;
+      const distroInfo = (sharedData?.distros ?? []).find((d) => d.name === distro);
+      setDistroConnecting(distro, inferStartPhase(distroInfo, sharedData));
       if (startInFlightByDistro.has(distro)) return;
       const job = (async () => {
         try {
@@ -3868,7 +3937,7 @@ var index_default = {
           if (pluginDisposed) return;
           const info = (fresh?.distros ?? []).find((d) => d.name === distro);
           const status = info?.host?.status ?? "stopped";
-          if (status === "deploying" || status === "starting") return;
+          if (status === "deploying" || status === "updating" || status === "starting") return;
           clearInterval(id);
           bootPollTimers.delete(distro);
           if (status === "running" && info?.host?.url) {
@@ -3909,8 +3978,8 @@ var index_default = {
             if (key !== null && prev.readyFrameKeyByDistro?.[distro] !== key) {
               nextWarming[distro] = true;
             }
-          } else if (rawStatus === "stopped" || rawStatus === "starting" || rawStatus === "deploying") {
-            nextConnecting[distro] = rawStatus === "deploying" || info?.probe && !info.probe.dshReady ? "deploying" : "starting";
+          } else if (rawStatus === "stopped" || rawStatus === "starting" || rawStatus === "deploying" || rawStatus === "updating") {
+            nextConnecting[distro] = inferStartPhase(info, data);
           }
         }
         return {
@@ -3928,7 +3997,7 @@ var index_default = {
         const rawStatus = info?.host?.status ?? "stopped";
         if (rawStatus === "stopped" || rawStatus === "starting") {
           startDistroHost(distro, { nav: null, warmFrame: true });
-        } else if (rawStatus === "deploying") {
+        } else if (rawStatus === "deploying" || rawStatus === "updating") {
           watchDeployingDistro(distro);
         }
       }
@@ -4094,7 +4163,7 @@ var index_default = {
       const distroInfo = (getSharedState().data?.distros ?? []).find((d) => d.name === distro);
       const alreadyRunning = distroInfo?.host?.status === "running" && Boolean(distroInfo?.host?.url);
       if (!alreadyRunning) {
-        setDistroConnecting(distro, distroInfo?.probe && !distroInfo.probe.dshReady ? "deploying" : "starting");
+        setDistroConnecting(distro, inferStartPhase(distroInfo, getSharedState().data));
       }
       try {
         const res = await api("POST", { action: "start-host", distro });

@@ -41,6 +41,16 @@ export function registerHttpRoute(ctx, {
       const disposeRoute = webServer.register({
         kind: 'exact',
         path: ROUTE_PATH,
+        auth: isGuest
+          ? (req) => {
+            const provided = req?.headers instanceof Headers
+              ? req.headers.get('x-dsh-workbench-wsl-token')
+              : req?.headers?.['x-dsh-workbench-wsl-token']
+            return guestToken !== null && typeof provided === 'string' && provided === guestToken
+              ? 'anonymous'
+              : 'required'
+          }
+          : 'required',
         handler: async (req, res) => {
           if (!requestAllowed(req)) {
             jsonResponse(res, 403, { ok: false, error: 'forbidden' })
@@ -150,9 +160,16 @@ export function registerHttpRoute(ctx, {
                 : (Number.isInteger(webServer?.port)
                   ? `${webServer.protocol ?? 'http:'}//127.0.0.1:${webServer.port}`
                   : null)
-              const authUrl = origin !== null && typeof connection?.authenticatedUrl === 'function'
+              let authUrl = origin !== null && typeof connection?.authenticatedUrl === 'function'
                 ? connection.authenticatedUrl(origin)
-                : origin
+                : null
+              if (authUrl === null && origin !== null && webServer !== undefined && typeof ctx.emit === 'function') {
+                const entries = []
+                ctx.emit(webServer, 'webserver/entry-url', origin, entries)
+                const matched = entries.find((entry) => typeof entry?.url === 'string' && entry.url.includes('token='))
+                authUrl = matched?.url ?? entries.find((entry) => typeof entry?.url === 'string')?.url ?? null
+              }
+              authUrl ??= origin
               jsonResponse(res, 200, { ok: authUrl !== null, url: origin, authUrl })
               return
             }
@@ -236,6 +253,12 @@ export function registerHttpRoute(ctx, {
 
             if (action === 'setup-host') {
               const result = await hostManager.setupDistro(payload?.distro)
+              jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() })
+              return
+            }
+
+            if (action === 'sync-dsh-version') {
+              const result = await hostManager.syncDistroDsh(payload?.distro)
               jsonResponse(res, 200, { ...result, nonce, state: hostManager.snapshot() })
               return
             }

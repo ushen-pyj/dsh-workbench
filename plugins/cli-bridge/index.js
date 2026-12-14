@@ -100,6 +100,7 @@ for _p in $PATH; do
 done
 unset IFS
 _extra="${extraBins.join(":")}"
+[ -d "$HOME/.local/share/codex/desktop-cli/public/current" ] && _extra="$_extra:$HOME/.local/share/codex/desktop-cli/public/current"
 for _codex_rt in $(ls -1dt "$HOME"/.local/share/codex/desktop-cli/public/runtime-* "$HOME"/.local/share/codex/runtime-* 2>/dev/null); do
   [ -d "$_codex_rt" ] && _extra="$_extra:$_codex_rt"
 done
@@ -1017,6 +1018,8 @@ function extraBinDirs() {
       join2(home, ".pyenv", "shims")
     );
     for (const codexRoot of [join2(home, ".local", "share", "codex", "desktop-cli", "public"), join2(home, ".local", "share", "codex")]) {
+      const currentDir = join2(codexRoot, "current");
+      if (isDir(currentDir)) dirs.push(currentDir);
       try {
         const runtimes = readdirSync(codexRoot).filter((entry) => entry.startsWith("runtime-")).map((entry) => {
           const full = join2(codexRoot, entry);
@@ -2894,7 +2897,7 @@ function createStateController(rt) {
 // plugins/cli-bridge/src/host/detection.js
 import { spawn as spawn3 } from "node:child_process";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { dirname as dirname3, join as join7 } from "node:path";
 
 // plugins/cli-bridge/src/host/parsers.js
 import { readFileSync as readFileSync3 } from "node:fs";
@@ -3513,10 +3516,55 @@ function parseCodexRateLimits(result) {
 }
 
 // plugins/cli-bridge/src/host/updates.js
-import { realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createWriteStream, mkdirSync as mkdirSync2, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as join6 } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 var CODEX_STORE_PACKAGE_ID = "9PLM9XGG6VKS";
+var CODEX_RELEASES_BASE_URL = "https://releases.openai.com/codex/releases";
+var CODEX_NPM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
+var CODEX_RUNTIME_MAX_BYTES = 512 * 1024 * 1024;
+var CODEX_RELEASE_TIMEOUT_MS = 3e4;
+var CODEX_DOWNLOAD_TIMEOUT_MS = 5 * 6e4;
+var CODEX_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 var CLAUDE_APT_UPDATE_COMMAND = "sudo apt-get update && sudo apt-get install --only-upgrade claude-code";
 var APT_AUTH_REQUIRED = "APT requires administrator authentication.";
+var UPDATE_IN_PROGRESS_RE = /\bupdate\s+already\s+in\s+progress\b|\banother\s+update\s+(?:process\s+)?is\s+already\s+(?:running|active|in\s+progress)\b/i;
+var UPDATE_IN_PROGRESS_RETRY_MS = 2500;
+var UPDATE_IN_PROGRESS_MAX_WAIT_MS = 3 * 6e4;
+var defaultSleep = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms);
+  if (typeof timer.unref === "function") timer.unref();
+});
+function isUpdateAlreadyInProgress(run) {
+  if (run === null || run === void 0 || run.ok) return false;
+  return UPDATE_IN_PROGRESS_RE.test(`${run.out ?? ""}
+${run.err ?? ""}`);
+}
+async function runUpdateWithBusyRetry(runOnce, {
+  waitMs = UPDATE_IN_PROGRESS_RETRY_MS,
+  maxWaitMs = UPDATE_IN_PROGRESS_MAX_WAIT_MS,
+  sleep = defaultSleep,
+  now = Date.now
+} = {}) {
+  const startedAt = now();
+  let waitedMs = 0;
+  let run = await runOnce();
+  while (isUpdateAlreadyInProgress(run)) {
+    const elapsed = Math.max(now() - startedAt, waitedMs);
+    const remaining = maxWaitMs - elapsed;
+    if (remaining <= 0) {
+      return { run, waited: waitedMs > 0, timedOutBusy: true };
+    }
+    const delay = Math.min(waitMs, remaining);
+    await sleep(delay);
+    waitedMs += delay;
+    run = await runOnce();
+  }
+  return { run, waited: waitedMs > 0, timedOutBusy: false };
+}
 function needsClaudeAptAuthentication(run) {
   return run.code === 77 && run.err.includes(APT_AUTH_REQUIRED);
 }
@@ -3538,7 +3586,187 @@ function winGetPackageId(provider, binPath) {
   return normalized.includes(`/winget/packages/${id.toLowerCase()}_`) ? id : null;
 }
 function isCodexDesktopWslExecutable(provider, binPath) {
-  return provider.id === "codex" && /\/\.local\/share\/codex\/(?:desktop-cli\/public\/)?runtime-[^/]+\/codex$/.test(binPath);
+  return provider.id === "codex" && /\/\.local\/share\/codex\/(?:desktop-cli\/public\/)?(?:current|runtime-[^/]+)\/codex$/.test(binPath);
+}
+function codexLinuxTargetForArch(machine) {
+  const normalized = String(machine ?? "").trim().toLowerCase();
+  if (normalized === "x86_64" || normalized === "amd64") return "x86_64-unknown-linux-musl";
+  if (normalized === "aarch64" || normalized === "arm64") return "aarch64-unknown-linux-musl";
+  return null;
+}
+function resolveCodexReleaseAsset(releaseJson, version, target) {
+  if (!CODEX_VERSION_RE.test(String(version ?? ""))) {
+    throw new Error(`Invalid Codex version "${String(version ?? "")}".`);
+  }
+  const expectedTag = `rust-v${version}`;
+  const assetName = `codex-package-${target}.tar.gz`;
+  const expectedUrl = `${CODEX_RELEASES_BASE_URL}/${encodeURIComponent(version)}/${assetName}`;
+  if (releaseJson?.tag_name !== expectedTag) {
+    throw new Error(`Unexpected Codex release tag "${String(releaseJson?.tag_name ?? "")}" (expected "${expectedTag}").`);
+  }
+  const asset = Array.isArray(releaseJson?.assets) ? releaseJson.assets.find((entry) => entry?.name === assetName) : null;
+  const digestMatch = typeof asset?.digest === "string" ? /^sha256:([a-f0-9]{64})$/i.exec(asset.digest) : null;
+  if (asset?.browser_download_url !== expectedUrl || digestMatch === null) {
+    throw new Error(`Release ${version} has no verified Linux package (${assetName}).`);
+  }
+  return { name: assetName, url: expectedUrl, sha256: digestMatch[1].toLowerCase() };
+}
+function codexDesktopWslInstallScript({
+  archivePath,
+  expectedVersion,
+  runtimeId = randomUUID(),
+  fromWindowsPath = false
+}) {
+  const safeId = String(runtimeId).replace(/[^a-zA-Z0-9._-]/g, "") || randomUUID();
+  const archiveExpr = fromWindowsPath ? `archive_file=$(wslpath -u ${shSingleQuote(archivePath)})` : `archive_file=${shSingleQuote(archivePath)}`;
+  return [
+    "set -eu",
+    archiveExpr,
+    'install_root="$HOME/.local/share/codex/desktop-cli/public"',
+    `install_dir="$install_root/runtime-${safeId}"`,
+    `expected_ver=${shSingleQuote(expectedVersion)}`,
+    "stage_dir=$(mktemp -d)",
+    `trap 'rm -rf -- "$stage_dir" "$install_dir"' EXIT`,
+    'tar -xzf "$archive_file" --no-same-owner -C "$stage_dir"',
+    'if [ ! -f "$stage_dir/bin/codex" ] || [ -L "$stage_dir/bin/codex" ]; then',
+    '  echo "Downloaded Codex archive is missing regular file bin/codex." >&2',
+    "  exit 1",
+    "fi",
+    'mkdir -p -- "$install_root"',
+    'mkdir -m 700 -- "$install_dir"',
+    'mkdir -p -- "$install_dir/codex-resources"',
+    "install_bin() {",
+    '  if [ -f "$stage_dir/$1" ] && [ ! -L "$stage_dir/$1" ]; then',
+    '    cp -- "$stage_dir/$1" "$install_dir/$2"',
+    '    chmod 755 -- "$install_dir/$2"',
+    "  fi",
+    "}",
+    'install_bin "bin/codex" "codex"',
+    'install_bin "bin/codex-code-mode-host" "codex-code-mode-host"',
+    'install_bin "bin/codex-exec-server" "codex-exec-server"',
+    'install_bin "codex-resources/bwrap" "codex-resources/bwrap"',
+    'install_bin "codex-path/rg" "rg"',
+    'ver=$("$install_dir/codex" --version 2>&1)',
+    'case "$ver" in',
+    '  *"$expected_ver"*) ;;',
+    '  *) echo "Installed Linux Codex version mismatch: $ver (expected $expected_ver)" >&2; exit 1 ;;',
+    "esac",
+    'ln -s -- "$install_dir" "$install_dir/current"',
+    'mv -Tf -- "$install_dir/current" "$install_root/current"',
+    `trap 'rm -rf -- "$stage_dir"' EXIT`,
+    `printf '%s\\n' "$ver"`
+  ].join("\n");
+}
+async function downloadCodexLinuxRuntime(version, target, {
+  fetchImpl = globalThis.fetch,
+  tempDir = join6(tmpdir(), "dsh-cli-bridge", "codex-runtime"),
+  maxBytes = CODEX_RUNTIME_MAX_BYTES
+} = {}) {
+  if (!CODEX_VERSION_RE.test(String(version ?? ""))) {
+    throw new Error(`Invalid Codex version "${String(version ?? "")}".`);
+  }
+  const releaseUrl = `${CODEX_RELEASES_BASE_URL}/${encodeURIComponent(version)}/release.json`;
+  const metaRes = await fetchImpl(releaseUrl, {
+    signal: AbortSignal.timeout(CODEX_RELEASE_TIMEOUT_MS),
+    credentials: "omit",
+    redirect: "error"
+  });
+  if (!metaRes.ok) {
+    throw new Error(`Could not read Codex Linux release metadata (HTTP ${metaRes.status}).`);
+  }
+  const asset = resolveCodexReleaseAsset(await metaRes.json(), version, target);
+  mkdirSync2(tempDir, { recursive: true });
+  const archivePath = join6(tempDir, `codex-${version}-${randomUUID()}.tar.gz`);
+  const cleanup = () => {
+    try {
+      rmSync(archivePath, { force: true });
+    } catch {
+    }
+  };
+  try {
+    const dlSignal = AbortSignal.timeout(CODEX_DOWNLOAD_TIMEOUT_MS);
+    const dlRes = await fetchImpl(asset.url, {
+      signal: dlSignal,
+      credentials: "omit",
+      redirect: "error"
+    });
+    if (!dlRes.ok || dlRes.body === null || dlRes.body === void 0) {
+      throw new Error(`Could not download Codex Linux runtime (HTTP ${dlRes.status}).`);
+    }
+    const hash = createHash("sha256");
+    let totalBytes = 0;
+    const verifier = new Transform({
+      transform(chunk, _enc, cb) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          cb(new Error("Downloaded Codex Linux runtime exceeded maximum allowed size."));
+          return;
+        }
+        hash.update(chunk);
+        cb(null, chunk);
+      }
+    });
+    const source = typeof dlRes.body.getReader === "function" ? Readable.fromWeb(dlRes.body) : Readable.from(dlRes.body);
+    await pipeline(source, verifier, createWriteStream(archivePath, { flags: "wx", mode: 384 }), { signal: dlSignal });
+    const actualSha = hash.digest("hex");
+    if (actualSha !== asset.sha256) {
+      throw new Error("Downloaded Codex Linux runtime failed SHA-256 verification.");
+    }
+    return { archivePath, sha256: actualSha, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+async function fetchLatestCodexVersion({ fetchImpl = globalThis.fetch } = {}) {
+  const res = await fetchImpl(CODEX_NPM_LATEST_URL, {
+    signal: AbortSignal.timeout(CODEX_RELEASE_TIMEOUT_MS),
+    credentials: "omit"
+  });
+  if (!res.ok) {
+    throw new Error(`Could not check latest Codex version (HTTP ${res.status}).`);
+  }
+  const data = await res.json();
+  const version = typeof data?.version === "string" ? data.version.trim() : "";
+  if (!CODEX_VERSION_RE.test(version)) {
+    throw new Error(`Unexpected latest Codex version "${version}".`);
+  }
+  return version;
+}
+async function syncCodexDesktopRuntime({
+  version,
+  runLinux,
+  fromWindowsPath = false,
+  fetchImpl = globalThis.fetch,
+  tempDir,
+  runtimeId
+}) {
+  const archRun = await runLinux("uname -m", 1e4);
+  if (!archRun.ok) {
+    return { ok: false, code: archRun.code ?? 1, out: archRun.out ?? "", err: archRun.err || "Could not detect Linux architecture." };
+  }
+  const machine = String(archRun.out ?? "").trim().split(/\s+/)[0] ?? "";
+  const target = codexLinuxTargetForArch(machine);
+  if (target === null) {
+    return { ok: false, code: 1, out: "", err: `Unsupported Linux architecture for Codex Desktop runtime: ${machine || "unknown"}` };
+  }
+  let download;
+  try {
+    download = await downloadCodexLinuxRuntime(version, target, { fetchImpl, tempDir });
+  } catch (error) {
+    return { ok: false, code: 1, out: "", err: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const script = codexDesktopWslInstallScript({
+      archivePath: download.archivePath,
+      expectedVersion: version,
+      runtimeId,
+      fromWindowsPath
+    });
+    return await runLinux(script, 12e4);
+  } finally {
+    download.cleanup();
+  }
 }
 function linuxUpdateScript(provider, binPath, { wsl = false } = {}) {
   const updateArgs = provider.updateArgs ?? [];
@@ -3837,7 +4065,7 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
     let signedIn = null;
     let quota = [];
     let publishedEarly = false;
-    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join6(homedir5(), ".codex", "config.toml")) : null;
+    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join7(homedir5(), ".codex", "config.toml")) : null;
     if (detected.binPath !== null) {
       const verProbe = await probeVersion(detected.binPath, provider);
       version = verProbe.version;
@@ -3850,7 +4078,7 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
           discovered = parseModelList(discoverRun.out);
         }
         if (discovered.length === 0 && typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
-          const cacheFile = join6(homedir5(), provider.modelsCachePath);
+          const cacheFile = join7(homedir5(), provider.modelsCachePath);
           const rawCache = readJson(cacheFile);
           if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
         }
@@ -4115,7 +4343,7 @@ ${run.err}`);
         await refreshProvider(provider);
         result = { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null };
       } else {
-        const beforeVersion = (await probeVersion(detected.binPath, provider)).version;
+        const beforeVersion = (await probeVersion(detected.binPath, provider)).version ?? probeCache.get(provider.id)?.version ?? null;
         const beforeSemver = extractSemver(beforeVersion);
         const windows = process.platform === "win32";
         const store = windows && !provider.customUpdate && isCodexStoreExecutable(provider, detected.binPath);
@@ -4172,26 +4400,57 @@ ${upgradeRun.err}`);
         }
         if (result === null) {
           let run = null;
+          const busyRetryOptions = {
+            ...typeof deps.updateBusyRetryMs === "number" ? { waitMs: deps.updateBusyRetryMs } : {},
+            ...typeof deps.updateBusyMaxWaitMs === "number" ? { maxWaitMs: deps.updateBusyMaxWaitMs } : {},
+            ...typeof deps.sleep === "function" ? { sleep: deps.sleep } : {},
+            ...typeof deps.now === "function" ? { now: deps.now } : {}
+          };
           if (store) {
             run = await updateCodexStore(provider);
           } else if (winGetId !== null) {
             run = await runWinGetUpgrade(provider, winGetId, "winget");
           } else if (!windows && !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, detected.binPath)) {
-            run = { ok: false, out: "", err: "This WSL CLI is managed by Codex Desktop. Update the Codex application on Windows and reopen it." };
+            const fetchImpl = typeof deps.fetch === "function" ? deps.fetch : globalThis.fetch;
+            const syncFn = typeof deps.syncCodexDesktopRuntime === "function" ? deps.syncCodexDesktopRuntime : syncCodexDesktopRuntime;
+            try {
+              const targetVersion = typeof deps.fetchLatestCodexVersion === "function" ? await deps.fetchLatestCodexVersion() : await fetchLatestCodexVersion({ fetchImpl });
+              const cmp = beforeSemver !== null ? compareSemver(beforeSemver, targetVersion) : null;
+              if (cmp !== null && cmp >= 0) {
+                run = { ok: true, code: 0, out: "", err: "", upToDate: true };
+              } else {
+                run = await syncFn({
+                  version: targetVersion,
+                  runLinux: (script, timeout = INSTALL_TIMEOUT_MS) => runShellCommand(script, timeout, provider),
+                  fromWindowsPath: false,
+                  fetchImpl
+                });
+              }
+            } catch (error) {
+              run = { ok: false, code: 1, out: "", err: error instanceof Error ? error.message : String(error) };
+            }
           } else if (!windows && (hasUpdateArgs || updateCmd !== null)) {
-            run = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider);
-            if (!provider.customUpdateUnix && provider.npmPackage === void 0 && updateCmd !== null && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
-${run.err}`)) {
-              const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}
+            const retried = await runUpdateWithBusyRetry(async () => {
+              let attempt = await runShellCommand(linuxUpdateScript(provider, detected.binPath, { wsl: CURRENT_WSL_DISTRO !== null }), INSTALL_TIMEOUT_MS, provider);
+              if (!provider.customUpdateUnix && provider.npmPackage === void 0 && updateCmd !== null && !attempt.ok && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}
+${attempt.err}`)) {
+                const command = CURRENT_WSL_DISTRO === null ? updateCmd : `${WSL_CLEAN_PATH_SH}
 ${updateCmd}`;
-              run = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider);
-            }
+                attempt = await runShellCommand(command, INSTALL_TIMEOUT_MS, provider);
+              }
+              return attempt;
+            }, busyRetryOptions);
+            run = retried.run;
           } else if (windows && !provider.customUpdate && hasUpdateArgs) {
-            run = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider);
-            if (!run.ok && provider.npmPackage === void 0 && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
-${run.err}`)) {
-              run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
-            }
+            const retried = await runUpdateWithBusyRetry(async () => {
+              let attempt = await runCapture(detected.binPath, provider.updateArgs, INSTALL_TIMEOUT_MS, provider);
+              if (!attempt.ok && provider.npmPackage === void 0 && updateCmd !== null && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}
+${attempt.err}`)) {
+                attempt = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
+              }
+              return attempt;
+            }, busyRetryOptions);
+            run = retried.run;
           } else if (updateCmd !== null) {
             run = await runShellCommand(updateCmd, INSTALL_TIMEOUT_MS, provider);
           } else {
@@ -4205,7 +4464,26 @@ ${run.err}`)) {
           if (result === null && run !== null) {
             const combined = cleanOutput(`${run.out}
 ${run.err}`);
-            if (!run.ok) {
+            if (!run.ok && isUpdateAlreadyInProgress(run)) {
+              await refreshSystemPath();
+              const refreshed = await refreshProvider(provider);
+              if (beforeVersion !== null && refreshed.version !== null && beforeVersion !== refreshed.version) {
+                result = {
+                  action: "update",
+                  status: "updated",
+                  beforeVersion,
+                  afterVersion: refreshed.version,
+                  latestVersion: null
+                };
+              } else {
+                result = {
+                  action: "update",
+                  status: "update-in-progress",
+                  beforeVersion,
+                  afterVersion: refreshed.version ?? beforeVersion
+                };
+              }
+            } else if (!run.ok) {
               result = {
                 action: "update",
                 status: "failed",
@@ -4467,14 +4745,14 @@ function registerHttpRoute(rt) {
 }
 
 // plugins/cli-bridge/src/host/prompt.js
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { copyFileSync, existsSync as existsSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 function normalizeTextForHash(text) {
   return String(text ?? "").replace(/\r\n/g, "\n").trim();
 }
 function hashText(text) {
-  return createHash("sha256").update(normalizeTextForHash(text), "utf8").digest("hex");
+  return createHash2("sha256").update(normalizeTextForHash(text), "utf8").digest("hex");
 }
 function extractAssistantPlainText(message) {
   if (message === null || typeof message !== "object") return "";
@@ -4487,7 +4765,7 @@ function extractAssistantPlainText(message) {
   return normalizeTextForHash(parts.join(""));
 }
 function hashMessages(messages) {
-  const hash = createHash("sha256");
+  const hash = createHash2("sha256");
   const list = Array.isArray(messages) ? messages : [];
   hash.update(`len:${list.length}
 `, "utf8");
@@ -4624,7 +4902,7 @@ var IMAGE_EXTENSIONS = {
 };
 async function saveImageToDisk(attachments, ref, dir, index) {
   const extension = IMAGE_EXTENSIONS[ref?.mediaType] ?? "png";
-  const file = join7(dir, `image-${index}.${extension}`);
+  const file = join8(dir, `image-${index}.${extension}`);
   try {
     const hostPath = attachments !== void 0 && typeof attachments.imageHostPath === "function" ? attachments.imageHostPath(ref) : void 0;
     if (typeof hostPath === "string" && hostPath !== "" && existsSync2(hostPath)) {
@@ -4943,9 +5221,9 @@ async function buildDeltaPrompt(deltaMessages, {
 }
 
 // plugins/cli-bridge/src/host/runtime-context.js
-import { existsSync as existsSync3, rmSync } from "node:fs";
+import { existsSync as existsSync3, rmSync as rmSync2 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 
 // plugins/cli-bridge/src/host/session-continuity.js
 function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSIONS } = {}) {
@@ -5320,7 +5598,7 @@ function createRuntimeContext(ctx, config) {
     if (!hasLiveDiscovered && cached?.broken !== true && cached?.signedIn !== false && cached?.missing !== true) {
       if (quickDetect(provider).binPath !== null || isConnected(provider.route)) {
         if (typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
-          const rawCache = readJson(join8(homedir6(), provider.modelsCachePath));
+          const rawCache = readJson(join9(homedir6(), provider.modelsCachePath));
           if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
         }
         if (!Array.isArray(discovered) || discovered.length === 0) {
@@ -5342,7 +5620,7 @@ function createRuntimeContext(ctx, config) {
     const cached = probeCache.get(provider.id);
     if (typeof cached?.configFastMode === "boolean") return cached.configFastMode;
     if (provider.id === "codex") {
-      return readCodexConfigFastMode(join8(homedir6(), ".codex", "config.toml"));
+      return readCodexConfigFastMode(join9(homedir6(), ".codex", "config.toml"));
     }
     return null;
   }
@@ -5501,7 +5779,7 @@ function createRuntimeContext(ctx, config) {
   function removeTempDir(dir) {
     if (dir === void 0) return;
     try {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync2(dir, { recursive: true, force: true });
     } catch {
     }
   }
@@ -5615,7 +5893,7 @@ function createRuntimeContext(ctx, config) {
 // plugins/cli-bridge/src/host/skills.js
 import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
 import { homedir as homedir7 } from "node:os";
-import { dirname as dirname4, join as join9 } from "node:path";
+import { dirname as dirname4, join as join10 } from "node:path";
 function createSkillsService(rt) {
   const {
     ctx,
@@ -5637,7 +5915,7 @@ function createSkillsService(rt) {
       }
       for (const entry of entries) {
         if (entry.name.startsWith(".")) continue;
-        const entryDir = join9(root.dir, entry.name);
+        const entryDir = join10(root.dir, entry.name);
         if (!entry.isDirectory()) {
           if (!entry.isSymbolicLink()) continue;
           try {
@@ -5648,7 +5926,7 @@ function createSkillsService(rt) {
         }
         let text;
         try {
-          text = readFileSync4(join9(entryDir, "SKILL.md"), "utf8");
+          text = readFileSync4(join10(entryDir, "SKILL.md"), "utf8");
         } catch {
           continue;
         }
@@ -5667,7 +5945,7 @@ function createSkillsService(rt) {
     return found.sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.name.localeCompare(b.name));
   }
   function scanCodexPlugins(rootHome) {
-    const cacheDir = join9(rootHome, ".codex", "plugins", "cache");
+    const cacheDir = join10(rootHome, ".codex", "plugins", "cache");
     const found = [];
     const seen = /* @__PURE__ */ new Set();
     let markets;
@@ -5678,7 +5956,7 @@ function createSkillsService(rt) {
     }
     for (const market of markets) {
       if (!market.isDirectory() || market.name.startsWith(".")) continue;
-      const marketDir = join9(cacheDir, market.name);
+      const marketDir = join10(cacheDir, market.name);
       let plugins;
       try {
         plugins = readdirSync2(marketDir, { withFileTypes: true });
@@ -5687,7 +5965,7 @@ function createSkillsService(rt) {
       }
       for (const plugin of plugins) {
         if (!plugin.isDirectory() || plugin.name.startsWith(".")) continue;
-        const pluginDir = join9(marketDir, plugin.name);
+        const pluginDir = join10(marketDir, plugin.name);
         let versions = [];
         try {
           versions = readdirSync2(pluginDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith(".")).map((d) => d.name).sort();
@@ -5745,32 +6023,32 @@ function createSkillsService(rt) {
   function scanSkills(rootHome, providerId = "antigravity") {
     if (providerId === "codex") {
       return scanSkillRoots([
-        { dir: join9(rootHome, ".codex", "skills"), builtin: false },
-        { dir: join9(rootHome, ".agents", "skills"), builtin: false },
-        { dir: join9(rootHome, ".codex", "skills", ".system"), builtin: true }
+        { dir: join10(rootHome, ".codex", "skills"), builtin: false },
+        { dir: join10(rootHome, ".agents", "skills"), builtin: false },
+        { dir: join10(rootHome, ".codex", "skills", ".system"), builtin: true }
       ]);
     }
     if (providerId === "claude") {
       return scanSkillRoots([
-        { dir: join9(rootHome, ".claude", "skills"), builtin: false },
-        { dir: join9(rootHome, ".agents", "skills"), builtin: false }
+        { dir: join10(rootHome, ".claude", "skills"), builtin: false },
+        { dir: join10(rootHome, ".agents", "skills"), builtin: false }
       ]);
     }
     if (providerId === "grok") {
       return scanSkillRoots([
-        { dir: join9(rootHome, ".grok", "skills"), builtin: false },
-        { dir: join9(rootHome, ".agents", "skills"), builtin: false }
+        { dir: join10(rootHome, ".grok", "skills"), builtin: false },
+        { dir: join10(rootHome, ".agents", "skills"), builtin: false }
       ]);
     }
     return scanSkillRoots([
-      { dir: join9(rootHome, ".gemini", "config", "skills"), builtin: false },
-      { dir: join9(rootHome, ".gemini", "skills"), builtin: false },
-      { dir: join9(rootHome, ".gemini", "antigravity", "skills"), builtin: false },
-      { dir: join9(rootHome, ".agents", "skills"), builtin: false },
-      { dir: join9(rootHome, ".gemini", "antigravity-cli", "builtin", "skills"), builtin: true },
-      { dir: join9(rootHome, ".gemini", "antigravity-cli", "builtin", "contrib", "skills"), builtin: true },
-      { dir: join9(rootHome, ".gemini", "antigravity", "builtin", "skills"), builtin: true },
-      { dir: join9(rootHome, ".gemini", "antigravity", "builtin", "contrib", "skills"), builtin: true }
+      { dir: join10(rootHome, ".gemini", "config", "skills"), builtin: false },
+      { dir: join10(rootHome, ".gemini", "skills"), builtin: false },
+      { dir: join10(rootHome, ".gemini", "antigravity", "skills"), builtin: false },
+      { dir: join10(rootHome, ".agents", "skills"), builtin: false },
+      { dir: join10(rootHome, ".gemini", "antigravity-cli", "builtin", "skills"), builtin: true },
+      { dir: join10(rootHome, ".gemini", "antigravity-cli", "builtin", "contrib", "skills"), builtin: true },
+      { dir: join10(rootHome, ".gemini", "antigravity", "builtin", "skills"), builtin: true },
+      { dir: join10(rootHome, ".gemini", "antigravity", "builtin", "contrib", "skills"), builtin: true }
     ]);
   }
   const WSL_SKILL_SCAN_SH = `
@@ -5830,7 +6108,7 @@ fi
     let cur = cwd;
     for (let depth = 0; depth < 20; depth += 1) {
       try {
-        if (existsSync4(join9(cur, ".git"))) return cur;
+        if (existsSync4(join10(cur, ".git"))) return cur;
       } catch {
         break;
       }
@@ -5903,10 +6181,10 @@ fi
     if (typeof cwd === "string" && cwd.trim() !== "") {
       const addProject = (base, offset) => {
         roots.push(
-          { dir: join9(base, ".codex", "skills"), source: "project-codex", rank: 220 + offset },
-          { dir: join9(base, ".claude", "skills"), source: "project-claude", rank: 225 + offset },
-          { dir: join9(base, ".gemini", "skills"), source: "project-antigravity", rank: 230 + offset },
-          { dir: join9(base, ".grok", "skills"), source: "project-grok", rank: 235 + offset }
+          { dir: join10(base, ".codex", "skills"), source: "project-codex", rank: 220 + offset },
+          { dir: join10(base, ".claude", "skills"), source: "project-claude", rank: 225 + offset },
+          { dir: join10(base, ".gemini", "skills"), source: "project-antigravity", rank: 230 + offset },
+          { dir: join10(base, ".grok", "skills"), source: "project-grok", rank: 235 + offset }
         );
       };
       addProject(cwd, 0);
@@ -5918,12 +6196,12 @@ fi
     const home = homedir7();
     if (typeof home === "string" && home !== "") {
       roots.push(
-        { dir: join9(home, ".codex", "skills"), source: "user-codex", rank: 520 },
-        { dir: join9(home, ".claude", "skills"), source: "user-claude", rank: 525 },
-        { dir: join9(home, ".gemini", "config", "skills"), source: "user-antigravity", rank: 530 },
-        { dir: join9(home, ".gemini", "skills"), source: "user-antigravity", rank: 531 },
-        { dir: join9(home, ".gemini", "antigravity", "skills"), source: "user-antigravity", rank: 532 },
-        { dir: join9(home, ".grok", "skills"), source: "user-grok", rank: 535 }
+        { dir: join10(home, ".codex", "skills"), source: "user-codex", rank: 520 },
+        { dir: join10(home, ".claude", "skills"), source: "user-claude", rank: 525 },
+        { dir: join10(home, ".gemini", "config", "skills"), source: "user-antigravity", rank: 530 },
+        { dir: join10(home, ".gemini", "skills"), source: "user-antigravity", rank: 531 },
+        { dir: join10(home, ".gemini", "antigravity", "skills"), source: "user-antigravity", rank: 532 },
+        { dir: join10(home, ".grok", "skills"), source: "user-grok", rank: 535 }
       );
     }
     const byName = /* @__PURE__ */ new Map();
@@ -5936,7 +6214,7 @@ fi
       }
       for (const entry of entries) {
         if (entry.name.startsWith(".")) continue;
-        const entryDir = join9(root.dir, entry.name);
+        const entryDir = join10(root.dir, entry.name);
         if (!entry.isDirectory()) {
           if (!entry.isSymbolicLink()) continue;
           try {
@@ -5945,7 +6223,7 @@ fi
             continue;
           }
         }
-        const hostPath = join9(entryDir, "SKILL.md");
+        const hostPath = join10(entryDir, "SKILL.md");
         const candidate = buildSkillCandidate({
           entryName: entry.name,
           hostPath,
@@ -6142,9 +6420,9 @@ fi
 
 // plugins/cli-bridge/src/host/stream.js
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { mkdirSync as mkdirSync2 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join as join10 } from "node:path";
+import { mkdirSync as mkdirSync3 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { join as join11 } from "node:path";
 var AGY_NETWORK_WARNING = /(?:^|\r?\n)[ \t]*⚠\uFE0F?[ \t]+(There was a network issue connecting to the server, please try again\.)\s*$/i;
 function createStreamService(rt) {
   const {
@@ -6306,7 +6584,7 @@ function createStreamService(rt) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const attemptPlan = plan;
       const isDeltaAttempt = attemptPlan.mode === "delta";
-      const tempDir = acceptsImages ? join10(tmpdir(), "dsh-cli-bridge", randomBytes2(6).toString("hex")) : void 0;
+      const tempDir = acceptsImages ? join11(tmpdir2(), "dsh-cli-bridge", randomBytes2(6).toString("hex")) : void 0;
       let nextIndex = 0;
       let open = null;
       let openTool = null;
@@ -6659,7 +6937,7 @@ ${mark} \xB7 ${detail}`)) yield event;
       }
       let retainedAcpSession = false;
       try {
-        if (tempDir !== void 0) mkdirSync2(tempDir, { recursive: true });
+        if (tempDir !== void 0) mkdirSync3(tempDir, { recursive: true });
         const savedImages = [];
         let prompt;
         try {
@@ -7146,9 +7424,9 @@ ${stderr.slice(-1500)}`}`,
 // plugins/cli-bridge/src/host/wsl-env.js
 import { spawn as spawn4 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
-import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname5, join as join11 } from "node:path";
+import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync4, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { tmpdir as tmpdir3 } from "node:os";
+import { dirname as dirname5, join as join12 } from "node:path";
 function buildLinuxLoginShellCommand(binPath, loginArgs) {
   const binDir = posixDirname(binPath);
   const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(" ");
@@ -7169,6 +7447,7 @@ function createWslEnvService(rt, deps = {}) {
     saveState,
     timeoutMs,
     contextWindow,
+    probeCache,
     inFlightActions,
     wslProbeCache,
     services,
@@ -7646,9 +7925,9 @@ ${verRun.err}`);
     try {
       const cutoff = Date.now() - 60 * 6e4;
       for (const entry of readdirSync3(dir)) {
-        const full = join11(dir, entry);
+        const full = join12(dir, entry);
         try {
-          if (statSync3(full).mtimeMs < cutoff) rmSync2(full, { force: true });
+          if (statSync3(full).mtimeMs < cutoff) rmSync3(full, { force: true });
         } catch {
         }
       }
@@ -7663,12 +7942,12 @@ ${verRun.err}`);
     const action = operation === "update" ? "Update" : "Sign in to";
     const title = operation === "update" ? "Update" : "Sign in";
     const completion = operation === "update" ? "Update finished. Click Refresh in DeepSeek Harness to check the CLI version." : "Sign-in finished. You can return to DeepSeek Harness.";
-    const loginDir = join11(tmpdir2(), "dsh-cli-bridge", "login");
-    mkdirSync3(loginDir, { recursive: true });
+    const loginDir = join12(tmpdir3(), "dsh-cli-bridge", "login");
+    mkdirSync4(loginDir, { recursive: true });
     sweepOldLoginScripts(loginDir);
     const stamp = `${provider.id}-${Date.now()}-${randomBytes3(3).toString("hex")}`;
     if (process.platform === "win32") {
-      const scriptPath2 = join11(loginDir, `login-${stamp}.ps1`);
+      const scriptPath2 = join12(loginDir, `login-${stamp}.ps1`);
       const psArgs = args.map(psSingleQuote).join(", ");
       const invokeLines = distro !== null ? [
         `$env:WSL_UTF8 = '1'`,
@@ -7743,7 +8022,7 @@ ${verRun.err}`);
       });
       if (launch.ok) return { status: "launched", terminal: "powershell" };
       try {
-        rmSync2(scriptPath2, { force: true });
+        rmSync3(scriptPath2, { force: true });
       } catch {
       }
       return { status: "failed", error: conciseError(launch.err, "Failed to open PowerShell terminal.") };
@@ -7766,7 +8045,7 @@ ${verRun.err}`);
         if (launch.ok) return { status: "launched", terminal: "powershell" };
       }
     }
-    const scriptPath = join11(loginDir, `login-${stamp}.sh`);
+    const scriptPath = join12(loginDir, `login-${stamp}.sh`);
     const shCmd = [shSingleQuote(binPath), ...args.map(shSingleQuote)].join(" ");
     const binDir = dirname5(binPath);
     const shScript = [
@@ -7802,7 +8081,7 @@ ${verRun.err}`);
       ], 1e4, provider);
       if (osa.ok) return { status: "launched", terminal: "terminal" };
       try {
-        rmSync2(scriptPath, { force: true });
+        rmSync3(scriptPath, { force: true });
       } catch {
       }
       return { status: "manual" };
@@ -7829,7 +8108,7 @@ ${verRun.err}`);
       }
     }
     try {
-      rmSync2(scriptPath, { force: true });
+      rmSync3(scriptPath, { force: true });
     } catch {
     }
     return { status: "manual" };
@@ -8007,18 +8286,49 @@ ${run.err}`);
         result = { action: "update", status: "not-installed", beforeVersion: null, afterVersion: null };
       } else {
         const usesDesktop = !provider.customUpdateUnix && isCodexDesktopWslExecutable(provider, before.binPath);
-        const runLinuxScript = (script) => runWslCapture(["-d", distro, "--", "bash", "-s"], INSTALL_TIMEOUT_MS, script);
+        const runLinuxScript = (script, timeout = INSTALL_TIMEOUT_MS) => runWslCapture(["-d", distro, "--", "bash", "-s"], timeout, script);
+        const busyRetryOptions = {
+          ...typeof deps.updateBusyRetryMs === "number" ? { waitMs: deps.updateBusyRetryMs } : {},
+          ...typeof deps.updateBusyMaxWaitMs === "number" ? { maxWaitMs: deps.updateBusyMaxWaitMs } : {},
+          ...typeof deps.sleep === "function" ? { sleep: deps.sleep } : {},
+          ...typeof deps.now === "function" ? { now: deps.now } : {}
+        };
         let run;
+        let syncedDesktopRuntime = false;
         if (usesDesktop) {
           run = await services.detection.updateCodexStore(provider);
-        } else {
-          run = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }));
-          const fallback = provider.updateUnix ?? provider.installUnix;
-          if (!provider.customUpdateUnix && provider.npmPackage === void 0 && fallback != null && !run.ok && UNKNOWN_UPDATE_CMD_RE.test(`${run.out}
-${run.err}`)) {
-            run = await runLinuxScript(`${WSL_CLEAN_PATH_SH}
-${fallback}`);
+          if (run.ok) {
+            if (!run.upToDate && probeCache.has(provider.id)) {
+              await services.detection.refreshSystemPath();
+              await services.detection.refreshProvider(provider);
+            }
+            const localVersion = probeCache.get(provider.id)?.version ?? null;
+            const wslSemver = extractSemver(before.version);
+            const localSemver = extractSemver(localVersion);
+            const behindDesktop = localSemver !== null && (wslSemver === null || compareSemver(wslSemver, localSemver) < 0);
+            if (behindDesktop) {
+              const syncFn = typeof deps.syncCodexDesktopRuntime === "function" ? deps.syncCodexDesktopRuntime : syncCodexDesktopRuntime;
+              run = await syncFn({
+                version: localSemver,
+                runLinux: runLinuxScript,
+                fromWindowsPath: true,
+                ...typeof deps.fetch === "function" ? { fetchImpl: deps.fetch } : {}
+              });
+              syncedDesktopRuntime = true;
+            }
           }
+        } else {
+          const retried = await runUpdateWithBusyRetry(async () => {
+            let attempt = await runLinuxScript(linuxUpdateScript(provider, before.binPath, { wsl: true }));
+            const fallback = provider.updateUnix ?? provider.installUnix;
+            if (!provider.customUpdateUnix && provider.npmPackage === void 0 && fallback != null && !attempt.ok && UNKNOWN_UPDATE_CMD_RE.test(`${attempt.out}
+${attempt.err}`)) {
+              attempt = await runLinuxScript(`${WSL_CLEAN_PATH_SH}
+${fallback}`);
+            }
+            return attempt;
+          }, busyRetryOptions);
+          run = retried.run;
         }
         const combined = cleanOutput(`${run.out}
 ${run.err}`);
@@ -8032,13 +8342,27 @@ ${run.err}`);
             args: ["-c", CLAUDE_APT_UPDATE_COMMAND]
           });
           result = launch.status === "launched" ? { action: "update", status: "update-terminal-opened", beforeVersion: before.version } : { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to launch ${provider.name} update in ${distro}.`) };
+        } else if (!run.ok && isUpdateAlreadyInProgress(run)) {
+          const after = (await probeWslDistro(distro))?.providers?.[provider.id];
+          const afterVersion = after?.version ?? null;
+          if (before.version !== null && afterVersion !== null && before.version !== afterVersion) {
+            result = { action: "update", status: "updated", beforeVersion: before.version, afterVersion, latestVersion: null };
+          } else {
+            result = { action: "update", status: "update-in-progress", beforeVersion: before.version, afterVersion: afterVersion ?? before.version };
+          }
         } else if (!run.ok) {
           result = { action: "update", status: "failed", beforeVersion: before.version, error: conciseError(combined, `Failed to update ${provider.name} in ${distro}.`) };
         } else {
           const after = (await probeWslDistro(distro))?.providers?.[provider.id];
           const afterVersion = after?.version ?? null;
           let status = classifyUpdateOutcome({ beforeVersion: before.version, afterVersion, output: combined });
-          if (usesDesktop && !run.upToDate && status === "up-to-date") status = "updated-restart-needed";
+          if (usesDesktop && !syncedDesktopRuntime && status === "up-to-date") {
+            const localVersion = probeCache.get(provider.id)?.version ?? null;
+            const wslSemver = extractSemver(afterVersion);
+            const localSemver = extractSemver(localVersion);
+            const behindDesktop = wslSemver !== null && localSemver !== null && compareSemver(wslSemver, localSemver) < 0;
+            if (!run.upToDate || behindDesktop) status = "updated-restart-needed";
+          }
           result = { action: "update", status, beforeVersion: before.version, afterVersion, latestVersion: null };
         }
       }

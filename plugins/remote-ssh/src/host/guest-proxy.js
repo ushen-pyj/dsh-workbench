@@ -3,6 +3,25 @@ import { buildGuestProxyPath, GUEST_PROXY_PREFIX } from './state.js'
 
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux'
 const WS_HANDSHAKE_TIMEOUT_MS = 10_000
+const PATCHABLE_SCRIPT_PATH_RE = /^(?:\/assets\/.+\.m?js|\/plugins(?:\/|$))/i
+const DESKTOP_PRELOAD_GLOBALS = [
+  'dshDesktopBoot',
+  '__DSH_LOCALE__',
+  'dshOnboarding',
+  'dshPlatform',
+  '__DSH_DIRECTORY_PICKER__',
+  '__DSH_HOST_PATHS__',
+  'dshDesktop',
+]
+const DESKTOP_GLOBALS_ALT = DESKTOP_PRELOAD_GLOBALS.join('|')
+const DESKTOP_GLOBAL_IN_RE = new RegExp(
+  `(['"\`])(?:${DESKTOP_GLOBALS_ALT})\\1\\s*in\\s+(?:globalThis|window|self)\\b`,
+  'g',
+)
+const DESKTOP_GLOBAL_PROP_RE = new RegExp(
+  `\\b(?:globalThis|window|self)(?:(?:\\?\\.|\\.)(?:${DESKTOP_GLOBALS_ALT})\\b|(?:\\?\\.)?\\[(['"\`])(?:${DESKTOP_GLOBALS_ALT})\\1\\])(?!\\s*=(?!=))`,
+  'g',
+)
 
 const HOP_BY_HOP_REQ_HEADERS = new Set([
   'connection',
@@ -73,11 +92,33 @@ export function parseGuestProxyPath(pathname) {
  */
 export function patchGuestIndexHtml(html, { localOrigin, proxyPrefix }) {
   const streamTarget = JSON.stringify(`${localOrigin}${proxyPrefix}`).replaceAll('<', '\\u003c')
-  const script = `<script>(function(){var p=location.protocol;globalThis.__DSH_TRANSPORT__={ownsHost:true,streamBaseUrl:(p==="http:"||p==="https:")?document.baseURI:${streamTarget}};})()</script>`
+  const headInjection = `<script>(function(){var p=location.protocol;globalThis.__DSH_TRANSPORT__={ownsHost:true,streamBaseUrl:(p==="http:"||p==="https:")?document.baseURI:${streamTarget}};var r=document.documentElement;function c(){if(!r)return;if(r.hasAttribute("data-platform"))r.removeAttribute("data-platform");if(r.hasAttribute("data-windows-titlebar"))r.removeAttribute("data-windows-titlebar");if(r.hasAttribute("data-fullscreen"))r.removeAttribute("data-fullscreen");if(r.style&&r.style.getPropertyValue("--dsh-windows-titlebar-height"))r.style.removeProperty("--dsh-windows-titlebar-height");}c();try{if(r&&typeof MutationObserver==="function")new MutationObserver(c).observe(r,{attributes:true,attributeFilter:["data-platform","data-windows-titlebar","data-fullscreen","style"]});}catch(e){}if(typeof window!=="undefined"&&typeof window.addEventListener==="function")window.addEventListener("DOMContentLoaded",c);})()</script><style>[data-windows-menu]{display:none!important}</style>`
   const openHead = /<head(?:\s[^>]*)?>/i.exec(html)
-  if (openHead === null) return `${script}${html}`
+  if (openHead === null) return `${headInjection}${html}`
   const insertAt = openHead.index + openHead[0].length
-  return `${html.slice(0, insertAt)}${script}${html.slice(insertAt)}`
+  return `${html.slice(0, insertAt)}${headInjection}${html.slice(insertAt)}`
+}
+
+/**
+ * Neutralize Electron Desktop preload bridges inside proxied Guest scripts
+ * (`/assets/*.js` and `/plugins/...`) so sandboxed `dsh-app://app/...`
+ * subframes do not invoke main-frame-only Desktop IPCs (`dshDesktopBoot`,
+ * `__DSH_LOCALE__`, `dshOnboarding`, `dshPlatform`, etc.) or trip Desktop
+ * shortcuts/shell checks with a partial `dshDesktop` object.
+ */
+export function patchGuestEntryScript(source) {
+  if (typeof source !== 'string') return source
+  let hasMatch = false
+  for (const name of DESKTOP_PRELOAD_GLOBALS) {
+    if (source.includes(name)) {
+      hasMatch = true
+      break
+    }
+  }
+  if (!hasMatch) return source
+  return source
+    .replace(DESKTOP_GLOBAL_IN_RE, '(false)')
+    .replace(DESKTOP_GLOBAL_PROP_RE, 'undefined')
 }
 
 function isLoopbackHostHeader(hostHeader) {
@@ -91,7 +132,17 @@ function isLoopbackHostHeader(hostHeader) {
 }
 
 /** Gate proxy HTTP and WebSocket requests through local DSH's own connection admission. */
-export function admitProxyRequest(ctx, req) {
+export function admitProxyRequest(ctx, req, peer = undefined) {
+  // DSH >= 0.3.0-rc.1 `webServer` already runs `webserver/authorize` (source policy +
+  // authentication providers) for routes with default `auth: 'required'` and passes the
+  // admitted `Peer` directly. Calling `ctx.get('connection').admit(req)` from a plugin
+  // fiber that doesn't inject `connection.authentication` throws a Cordis access error.
+  if (peer !== undefined && peer !== null) {
+    if (peer.signal?.aborted) {
+      return { ok: false, status: 401 }
+    }
+    return { ok: true, status: 200 }
+  }
   const connection = ctx.get('connection')
   if (connection !== undefined && typeof connection.admit === 'function') {
     const admission = connection.admit(req)
@@ -110,11 +161,12 @@ function resolveUpstreamPort(target) {
   return Number.isInteger(target.remotePort) ? target.remotePort : target.port
 }
 
-function buildUpstreamRequestHeaders(reqHeaders, target) {
+function buildUpstreamRequestHeaders(reqHeaders, target, { stripConditional = false } = {}) {
   const out = {}
   for (const [rawKey, rawValue] of Object.entries(reqHeaders ?? {})) {
     const key = rawKey.toLowerCase()
     if (HOP_BY_HOP_REQ_HEADERS.has(key) || rawValue === undefined) continue
+    if (stripConditional && (key === 'if-none-match' || key === 'if-modified-since')) continue
     out[key] = rawValue
   }
   const upstreamPort = resolveUpstreamPort(target)
@@ -197,8 +249,8 @@ export function registerGuestProxy(ctx, { hostManager }) {
     }
   }
 
-  async function proxyHttpRequest(webServer, req, res) {
-    const admitted = admitProxyRequest(ctx, req)
+  async function proxyHttpRequest(webServer, req, res, peer) {
+    const admitted = admitProxyRequest(ctx, req, peer)
     if (!admitted.ok) {
       res.writeHead(admitted.status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
       res.end(admitted.status === 401 ? 'unauthorized' : 'forbidden')
@@ -239,6 +291,8 @@ export function registerGuestProxy(ctx, { hostManager }) {
 
     const method = req.method ?? 'GET'
     const canRetryOn401 = method === 'GET' || method === 'HEAD'
+    const isIndexPath = method === 'GET' && (parsed.upstreamPath === '/' || parsed.upstreamPath === '/index.html')
+    const isPatchableScriptPath = method === 'GET' && PATCHABLE_SCRIPT_PATH_RE.test(parsed.upstreamPath)
     const upstreamPathWithSearch = `${parsed.upstreamPath}${parsedUrl.search}`
     const proxyPrefix = buildGuestProxyPath(parsed.hostId)
     const localOrigin = resolveLocalOrigin(webServer, req)
@@ -256,7 +310,9 @@ export function registerGuestProxy(ctx, { hostManager }) {
         port: currentTarget.port,
         path: upstreamPathWithSearch,
         method,
-        headers: buildUpstreamRequestHeaders(req.headers, currentTarget),
+        headers: buildUpstreamRequestHeaders(req.headers, currentTarget, {
+          stripConditional: isIndexPath || isPatchableScriptPath,
+        }),
       }, (upstreamRes) => {
         const status = upstreamRes.statusCode ?? 502
 
@@ -284,12 +340,14 @@ export function registerGuestProxy(ctx, { hostManager }) {
         }
 
         const contentType = String(upstreamRes.headers['content-type'] ?? '').toLowerCase()
-        const isIndexHtml = method === 'GET'
+        const isIndexHtml = isIndexPath
           && status === 200
-          && (parsed.upstreamPath === '/' || parsed.upstreamPath === '/index.html')
           && contentType.includes('text/html')
+        const isPatchableScript = isPatchableScriptPath
+          && status === 200
+          && (contentType.includes('javascript') || contentType.includes('ecmascript'))
 
-        if (isIndexHtml) {
+        if (isIndexHtml || isPatchableScript) {
           const chunks = []
           upstreamRes.on('data', (chunk) => chunks.push(chunk))
           upstreamRes.on('error', () => {
@@ -302,8 +360,10 @@ export function registerGuestProxy(ctx, { hostManager }) {
             done()
           })
           upstreamRes.on('end', () => {
-            const rawHtml = Buffer.concat(chunks).toString('utf8')
-            const patched = patchGuestIndexHtml(rawHtml, { localOrigin, proxyPrefix })
+            const rawText = Buffer.concat(chunks).toString('utf8')
+            const patched = isIndexHtml
+              ? patchGuestIndexHtml(rawText, { localOrigin, proxyPrefix })
+              : patchGuestEntryScript(rawText)
             const buf = Buffer.from(patched, 'utf8')
             const headers = filterUpstreamResponseHeaders(upstreamRes.headers, { stripCaching: true })
             headers['cache-control'] = 'no-store'
@@ -353,8 +413,8 @@ export function registerGuestProxy(ctx, { hostManager }) {
     await forwardOnce(target, canRetryOn401)
   }
 
-  async function proxyUpgradeRequest(hostId, req, clientSocket, head) {
-    const admitted = admitProxyRequest(ctx, req)
+  async function proxyUpgradeRequest(hostId, req, clientSocket, head, peer) {
+    const admitted = admitProxyRequest(ctx, req, peer)
     if (!admitted.ok) {
       writeSocketRejection(clientSocket, admitted.status)
       return
@@ -466,7 +526,7 @@ export function registerGuestProxy(ctx, { hostManager }) {
       try {
         const dispose = activeWebServer.registerUpgrade({
           path: upgradePath,
-          handler: (req, socket, head) => proxyUpgradeRequest(hostId, req, socket, head),
+          handler: (req, socket, head, peer) => proxyUpgradeRequest(hostId, req, socket, head, peer),
         })
         upgradeDisposers.set(hostId, dispose)
       } catch { /* ignore duplicate registration */ }
@@ -493,7 +553,7 @@ export function registerGuestProxy(ctx, { hostManager }) {
       disposePrefix = webServer.register({
         kind: 'prefix',
         path: GUEST_PROXY_PREFIX,
-        handler: (req, res) => proxyHttpRequest(webServer, req, res),
+        handler: (req, res, peer) => proxyHttpRequest(webServer, req, res, peer),
       })
       if (hostManager.hostsById instanceof Map) {
         for (const [hostId, entry] of hostManager.hostsById.entries()) {

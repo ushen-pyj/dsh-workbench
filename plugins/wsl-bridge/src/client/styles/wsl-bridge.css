@@ -41,7 +41,7 @@
 .wslb-row-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wslb-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-idle-primary); }
 .wslb-dot[data-state="running"] { background: var(--dsw-alias-state-success-primary); }
-.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"] { background: var(--dsw-alias-state-warn-primary); }
+.wslb-dot[data-state="starting"], .wslb-dot[data-state="deploying"], .wslb-dot[data-state="updating"] { background: var(--dsw-alias-state-warn-primary); }
 .wslb-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary); }
 .wslb-distro-name { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .wslb-pill {

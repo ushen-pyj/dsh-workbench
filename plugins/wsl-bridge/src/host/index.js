@@ -66,7 +66,13 @@ export function apply(ctx, config) {
           if (autoConnect && hasWorkspaces) {
             void hostManager.startHost(item.name).catch(() => {})
           } else if (item.running) {
-            void hostManager.inspectDistro(item.name).catch(() => {})
+            void hostManager.inspectDistro(item.name).then((probe) => {
+              if (disposed) return null
+              if (probe?.dshReady && hostManager.shouldAutoSyncDsh(probe) && !hostManager.isHostRunning(item.name)) {
+                return hostManager.setupDistro(item.name, { preserveStatusOnError: true, reason: 'version-sync' })
+              }
+              return null
+            }).catch(() => {})
           }
         }
       })().catch(() => {})

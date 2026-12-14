@@ -4,6 +4,7 @@ import {
   bumpFrameTick,
   effectiveHostStatus,
   ensureDistroMounted,
+  inferStartPhase,
   refreshState,
   setDistroConnectError,
   setDistroConnecting,
@@ -38,7 +39,7 @@ export function WslWorkbenchPanel({ t }) {
   const pendingPhase = activeDistroName ? (store.connectingByDistro?.[activeDistroName] ?? null) : null
   const hostStatus = effectiveHostStatus(selected, pendingPhase)
   React.useEffect(() => {
-    if (hostStatus !== 'deploying' && hostStatus !== 'starting') return undefined
+    if (hostStatus !== 'deploying' && hostStatus !== 'updating' && hostStatus !== 'starting') return undefined
     const id = setInterval(() => {
       void refreshState()
     }, 1000)
@@ -57,9 +58,7 @@ export function WslWorkbenchPanel({ t }) {
     setActionError(null)
     if (action === 'start-host' || action === 'setup-host') {
       const targetInfo = visibleDistros.find((d) => d.name === targetDistro)
-      const phase = action === 'setup-host' || (targetInfo?.probe && !targetInfo.probe.dshReady)
-        ? 'deploying'
-        : 'starting'
+      const phase = action === 'setup-host' ? 'deploying' : inferStartPhase(targetInfo, data)
       setDistroConnecting(targetDistro, phase)
     }
     try {
@@ -93,19 +92,23 @@ export function WslWorkbenchPanel({ t }) {
   }
 
   if (visibleDistros.length === 0 || selected === null) {
-    if (activeDistroName && (pendingPhase === 'starting' || pendingPhase === 'deploying')) {
+    if (activeDistroName && (pendingPhase === 'starting' || pendingPhase === 'deploying' || pendingPhase === 'updating')) {
       return h('div', { className: 'wslb-wb' }, [
         h('style', { key: 's' }, CSS),
         h('div', { className: 'wslb-wb-empty', key: 'conn', 'data-state': pendingPhase }, [
           h(WslLoader, { key: 'ld', size: 56, iconSize: 24 }),
-          h('h2', { key: 'h', className: 'wslb-title' }, pendingPhase === 'deploying'
-            ? t('wbDeployingTitle', { distro: activeDistroName })
-            : t('wbConnectingTitle', { distro: activeDistroName })),
+          h('h2', { key: 'h', className: 'wslb-title' }, pendingPhase === 'updating'
+            ? t('wbUpdatingTitle', { distro: activeDistroName })
+            : pendingPhase === 'deploying'
+              ? t('wbDeployingTitle', { distro: activeDistroName })
+              : t('wbConnectingTitle', { distro: activeDistroName })),
           h('div', { key: 'hint', className: 'wslb-loading-status' }, [
             h(SpinnerSvg, { key: 'sp', size: 14 }),
-            h('span', { key: 'tx' }, pendingPhase === 'deploying'
-              ? t('wbDeployingHint', { distro: activeDistroName })
-              : t('wbStartingHint', { distro: activeDistroName })),
+            h('span', { key: 'tx' }, pendingPhase === 'updating'
+              ? t('wbUpdatingHint', { distro: activeDistroName })
+              : pendingPhase === 'deploying'
+                ? t('wbDeployingHint', { distro: activeDistroName })
+                : t('wbStartingHint', { distro: activeDistroName })),
           ]),
         ]),
       ])
@@ -121,7 +124,7 @@ export function WslWorkbenchPanel({ t }) {
 
   const host = selected.host ?? { status: 'stopped', url: null, logs: [] }
   const probe = selected.probe ?? null
-  const isConnecting = hostStatus === 'deploying' || hostStatus === 'starting'
+  const isConnecting = hostStatus === 'deploying' || hostStatus === 'updating' || hostStatus === 'starting'
   const connectError = store.connectErrorByDistro?.[selected.name] ?? null
 
   // Frameless full-bleed stage when running: WslFramePool positions the keep-alive iframe right over this element.
@@ -165,16 +168,20 @@ export function WslWorkbenchPanel({ t }) {
         ? h(WslLoader, { key: 'ld', size: 56, iconSize: 24 })
         : h(WslIcon, { key: 'ic', size: 36 }),
       h('h2', { key: 'h', className: 'wslb-title' }, isConnecting
-        ? (hostStatus === 'deploying'
-          ? t('wbDeployingTitle', { distro: selected.name })
-          : t('wbConnectingTitle', { distro: selected.name }))
+        ? (hostStatus === 'updating'
+          ? t('wbUpdatingTitle', { distro: selected.name })
+          : hostStatus === 'deploying'
+            ? t('wbDeployingTitle', { distro: selected.name })
+            : t('wbConnectingTitle', { distro: selected.name }))
         : t('wbSetupTitle', { distro: selected.name })),
       isConnecting
         ? h('div', { key: 'hint', className: 'wslb-loading-status' }, [
           h(SpinnerSvg, { key: 'sp', size: 14 }),
-          h('span', { key: 'tx' }, hostStatus === 'deploying'
-            ? t('wbDeployingHint', { distro: selected.name })
-            : t('wbStartingHint', { distro: selected.name })),
+          h('span', { key: 'tx' }, hostStatus === 'updating'
+            ? t('wbUpdatingHint', { distro: selected.name })
+            : hostStatus === 'deploying'
+              ? t('wbDeployingHint', { distro: selected.name })
+              : t('wbStartingHint', { distro: selected.name })),
         ])
         : h('p', { key: 'd', className: 'wslb-desc' }, t('wbSetupDesc', { distro: selected.name })),
       displayError

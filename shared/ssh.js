@@ -37,6 +37,7 @@ export function sshHostSlug(hostId) {
 export function buildRemoteLinuxPathSh(extraBins) {
   return `
 _extra="${extraBins.join(':')}"
+[ -d "$HOME/.local/share/codex/desktop-cli/public/current" ] && _extra="$_extra:$HOME/.local/share/codex/desktop-cli/public/current"
 for _codex_rt in $(ls -1dt "$HOME"/.local/share/codex/desktop-cli/public/runtime-* "$HOME"/.local/share/codex/runtime-* 2>/dev/null); do
   [ -d "$_codex_rt" ] && _extra="$_extra:$_codex_rt"
 done

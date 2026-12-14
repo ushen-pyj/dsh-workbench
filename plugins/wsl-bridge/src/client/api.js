@@ -45,7 +45,7 @@ let sharedState = {
   selectedDistro: null,
   activeTarget: null, // { distro, workspaceId, path, sessionId }
   guestLiveByDistro: {}, // distro -> { phase, activeWorkspaceId, activeSessionId, hasRunningSessions, workspaces }
-  connectingByDistro: {}, // distro -> 'starting' | 'deploying'
+  connectingByDistro: {}, // distro -> 'starting' | 'deploying' | 'updating'
   connectErrorByDistro: {}, // distro -> string
   warmingFrameByDistro: {}, // distro -> true while pre-mounted keep-alive iframe finishes initial load
   readyFrameKeyByDistro: {}, // distro -> `${distro}:${port}:${tick}` once iframe posts ready/state-sync or fallback fires
@@ -125,7 +125,7 @@ export function setDistroConnecting(distro, phase) {
   setSharedState((prev) => {
     const nextConnecting = { ...prev.connectingByDistro }
     const nextErrors = { ...prev.connectErrorByDistro }
-    if (phase === 'starting' || phase === 'deploying') {
+    if (phase === 'starting' || phase === 'deploying' || phase === 'updating') {
       nextConnecting[distro] = phase
       delete nextErrors[distro]
     } else {
@@ -150,9 +150,17 @@ export function setDistroConnectError(distro, error) {
 
 export function effectiveHostStatus(distroInfo, connectingPhase = null) {
   const raw = distroInfo?.host?.status ?? 'stopped'
-  if (raw === 'running' || raw === 'deploying' || raw === 'starting') return raw
-  if (connectingPhase === 'deploying' || connectingPhase === 'starting') return connectingPhase
+  if (raw === 'running' || raw === 'deploying' || raw === 'updating' || raw === 'starting') return raw
+  if (connectingPhase === 'deploying' || connectingPhase === 'updating' || connectingPhase === 'starting') return connectingPhase
   return raw
+}
+
+export function inferStartPhase(distroInfo, data = null) {
+  const raw = distroInfo?.host?.status ?? 'stopped'
+  if (raw === 'updating') return 'updating'
+  if (raw === 'deploying' || (distroInfo?.probe && !distroInfo.probe.dshReady)) return 'deploying'
+  if (distroInfo?.dshVersionOutdated === true && data?.settings?.syncDshVersion !== false) return 'updating'
+  return 'starting'
 }
 
 export function expectedFrameKey(store, distroInfo, distro) {
@@ -166,7 +174,7 @@ export function expectedFrameKey(store, distroInfo, distro) {
 export function isDistroConnecting(store, distroInfo, distro) {
   if (!distro) return false
   const status = effectiveHostStatus(distroInfo, store?.connectingByDistro?.[distro])
-  if (status === 'starting' || status === 'deploying') return true
+  if (status === 'starting' || status === 'deploying' || status === 'updating') return true
   if (status === 'running' && store?.warmingFrameByDistro?.[distro] === true) {
     const key = expectedFrameKey(store, distroInfo, distro)
     if (key !== null && store?.readyFrameKeyByDistro?.[distro] !== key) return true

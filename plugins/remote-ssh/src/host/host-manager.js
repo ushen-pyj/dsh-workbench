@@ -256,11 +256,15 @@ export function createHostManager({
       return { ok: false, skipped: true, status: 0, body: null }
     }
     touchActivity(hostId)
+    const headers = { 'x-dsh-workbench-ssh-token': host.token }
+    if (typeof host.authCookie === 'string' && host.authCookie !== '') {
+      headers.cookie = host.authCookie
+    }
     return postLoopbackJson(
       host.port,
       ROUTE_PATH,
       payload,
-      { 'x-dsh-workbench-ssh-token': host.token },
+      headers,
       timeoutMs,
       { remotePort: host.remotePort ?? host.port },
     )

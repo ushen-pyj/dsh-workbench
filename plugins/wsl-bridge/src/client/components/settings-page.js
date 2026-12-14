@@ -2,6 +2,7 @@ import { React, h } from '../../../../../shared/client/react.js'
 import {
   api,
   effectiveHostStatus,
+  inferStartPhase,
   PRESET_COLORS,
   refreshState,
   setDistroConnecting,
@@ -33,7 +34,7 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
 
   const anyBusy = (data?.distros ?? []).some((d) => {
     const status = effectiveHostStatus(d, store.connectingByDistro?.[d.name])
-    return status === 'deploying' || status === 'starting'
+    return status === 'deploying' || status === 'updating' || status === 'starting'
   }) || Object.keys(store.connectingByDistro ?? {}).length > 0
   React.useEffect(() => {
     if (!anyBusy) return
@@ -53,9 +54,15 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
   const runDistroAction = async (distro, action) => {
     setBusyDistro(`${distro}:${action}`)
     setActionError(null)
-    const isStartLike = action === 'start-host' || action === 'setup-host' || action === 'restart-host'
+    const isStartLike = action === 'start-host' || action === 'setup-host' || action === 'restart-host' || action === 'sync-dsh-version'
     if (isStartLike) {
-      setDistroConnecting(distro, action === 'setup-host' ? 'deploying' : 'starting')
+      const targetInfo = (data?.distros ?? []).find((d) => d.name === distro)
+      const phase = action === 'sync-dsh-version'
+        ? 'updating'
+        : action === 'setup-host'
+          ? 'deploying'
+          : inferStartPhase(targetInfo, data)
+      setDistroConnecting(distro, phase)
     }
     try {
       const res = await api('POST', { action, distro })
@@ -160,12 +167,13 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
           const host = item.host ?? { status: 'stopped', url: null, logs: [] }
           const hostStatus = effectiveHostStatus(item, store.connectingByDistro?.[item.name])
           const probe = item.probe ?? null
+          const dshOutdated = item.dshVersionOutdated === true && Boolean(data.targetDshVersion)
           const accent = colorForDistro(data, item.name)
           const hasDetails = probe !== null
           const isExpanded = openDistros[item.name] === true
           const detailsId = `wslb-details-${item.name}`
           const logsVisible = openLogs[item.name] === true
-          const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === 'deploying' || hostStatus === 'starting'
+          const isBusy = busyDistro?.startsWith(`${item.name}:`) || hostStatus === 'deploying' || hostStatus === 'updating' || hostStatus === 'starting'
 
           const toggleDistro = () => {
             if (!hasDetails) return
@@ -182,11 +190,12 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
             running: t('hostRunning'),
             starting: t('hostStarting'),
             deploying: t('hostDeploying'),
+            updating: t('hostUpdating'),
             stopped: probe?.dshReady ? t('hostStopped') : t('hostNotDeployed'),
             error: t('hostError'),
           }[hostStatus] ?? t('hostStopped')
 
-          const hostTone = hostStatus === 'running' ? 'ok' : hostStatus === 'error' ? 'err' : (hostStatus === 'starting' || hostStatus === 'deploying' ? 'warn' : undefined)
+          const hostTone = hostStatus === 'running' ? 'ok' : hostStatus === 'error' ? 'err' : (hostStatus === 'starting' || hostStatus === 'deploying' || hostStatus === 'updating' ? 'warn' : undefined)
 
           return h('div', {
             key: item.name,
@@ -214,11 +223,14 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                   h('span', { key: 'ver', className: 'wslb-pill' }, `WSL${item.version}`),
                   h('span', { key: 'wst', className: 'wslb-pill', 'data-tone': item.running ? 'ok' : undefined }, item.running ? t('statusRunning') : t('statusStopped')),
                   h('span', { key: 'hst', className: 'wslb-pill', 'data-tone': hostTone }, [
-                    hostStatus === 'starting' || hostStatus === 'deploying'
+                    hostStatus === 'starting' || hostStatus === 'deploying' || hostStatus === 'updating'
                       ? h(SpinnerSvg, { key: 'sp', size: 10 })
                       : null,
                     h('span', { key: 'tx' }, hostLabel),
                   ]),
+                  dshOutdated && hostStatus !== 'deploying' && hostStatus !== 'updating' && hostStatus !== 'starting'
+                    ? h('span', { key: 'vsync', className: 'wslb-pill', 'data-tone': 'warn' }, t('dshOutdatedPill', { version: data.targetDshVersion }))
+                    : null,
                 ]),
                 h('div', { className: 'wslb-row-right', key: 'r' }, [
                   host.status === 'running'
@@ -231,6 +243,12 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                         key: 'tab', type: 'button', className: 'wslb-btn',
                         onClick: () => window.open(host.authUrl || host.url, '_blank', 'noopener'),
                       }, t('btnOpenTab')),
+                      dshOutdated
+                        ? h('button', {
+                          key: 'syncver', type: 'button', className: 'wslb-btn', disabled: isBusy,
+                          onClick: () => void runDistroAction(item.name, 'sync-dsh-version'),
+                        }, t('btnSyncDsh'))
+                        : null,
                       h('button', {
                         key: 'restart', type: 'button', className: 'wslb-btn', disabled: isBusy,
                         onClick: () => void runDistroAction(item.name, 'restart-host'),
@@ -245,6 +263,12 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                         key: 'start', type: 'button', className: 'wslb-btn', 'data-primary': 'true', disabled: isBusy,
                         onClick: () => void runDistroAction(item.name, 'start-host'),
                       }, probe?.dshReady ? t('btnStart') : t('wbDeployAndStart')),
+                      dshOutdated
+                        ? h('button', {
+                          key: 'syncver', type: 'button', className: 'wslb-btn', disabled: isBusy,
+                          onClick: () => void runDistroAction(item.name, 'sync-dsh-version'),
+                        }, t('btnSyncDsh'))
+                        : null,
                       probe?.dshReady
                         ? h('button', {
                           key: 'redep', type: 'button', className: 'wslb-btn', disabled: isBusy,
@@ -302,7 +326,11 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
                   ]),
                   h('div', { key: 'd', className: 'wslb-meta-item' }, [
                     h('span', { key: 'k', className: 'wslb-meta-k' }, t('envDsh')),
-                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.dshReady ? (probe.dshVersion || t('envInstalled')) : t('envMissing')),
+                    h('span', { key: 'v', className: 'wslb-meta-v' }, probe.dshReady
+                      ? (dshOutdated && probe.dshVersion
+                        ? t('envDshOutdated', { current: probe.dshVersion, target: data.targetDshVersion })
+                        : (probe.dshVersion || t('envInstalled')))
+                      : t('envMissing')),
                   ]),
                   h('div', { key: 'c', className: 'wslb-meta-item' }, [
                     h('span', { key: 'k', className: 'wslb-meta-k' }, t('envCliBridge')),
@@ -407,6 +435,13 @@ export function WslSettingsPage({ t, openWorkbenchFor }) {
             onClick: () => void patchSettings({ idleSleepMinutes: mins }),
           }, label)),
         ]),
+      ]),
+      h('label', { className: 'wslb-check', key: 'syncver' }, [
+        h('input', {
+          key: 'cb', type: 'checkbox', checked: settings.syncDshVersion !== false,
+          onChange: (e) => void patchSettings({ syncDshVersion: e.target.checked }),
+        }),
+        h('span', { key: 'lb' }, t('syncDshVersionLabel')),
       ]),
       h('label', { className: 'wslb-check', key: 'syncdsh' }, [
         h('input', {

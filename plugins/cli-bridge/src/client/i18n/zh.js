@@ -60,6 +60,7 @@ export const ZH = {
   installedRestartNeeded: '安装已完成，但暂未检测到可执行文件，请稍后点击「重新检测」或重启 DSH。',
   codexDesktopUpdateRestart: 'Codex 桌面应用已更新。重新打开 Codex 后，点击「重新检测」查看随应用安装的 CLI 版本。',
   updateTerminalOpened: '请在弹出的终端中完成管理员验证。更新结束后，点击「重新检测」查看版本。',
+  updateInProgress: '后台更新正在进行中，请稍候片刻后点击「重新检测」查看最新版本号。',
   updateNotInstalled: '该 CLI 尚未安装。',
   installFailed: '安装失败：{error}',
   updateFailed: '更新失败：{error}',

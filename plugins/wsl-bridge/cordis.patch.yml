@@ -5,8 +5,9 @@
 #     - id: dsh-workbench-wsl-bridge
 #       name: '@dsh-workbench/wsl-bridge'
 #       config:
-#         dshVersion: 'latest'              # @deepseek-ai/dsh version to install inside WSL (or '0.2.2-rc.5')
-#         nodeVersion: '22.14.0'            # portable Node.js LTS version downloaded if WSL lacks Linux Node >= 20
+#         dshVersion: 'auto'                # @deepseek-ai/dsh version inside WSL ('auto' aligns with Windows DSH, or pin e.g. '0.3.0-rc.1')
+#         syncDshVersion: true              # auto-update WSL Linux DSH when Windows DSH version changes
+#         nodeVersion: '24.23.0'            # portable Node.js LTS version downloaded if WSL lacks Linux Node >= 24.9
 #         portBase: 17820                   # starting loopback port for WSL Linux DSH Hosts
 #         hiddenDistros:                    # system distros hidden by default in the picker
 #           - docker-desktop

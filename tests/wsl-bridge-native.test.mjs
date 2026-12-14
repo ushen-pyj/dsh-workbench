@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -7,7 +8,14 @@ import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import vm from 'node:vm'
-import { parseGuestProxyPath, patchGuestIndexHtml, registerGuestProxy } from '../plugins/wsl-bridge/src/host/guest-proxy.js'
+import {
+  compareDshVersions,
+  detectHostDshVersion,
+  needsDshVersionSync,
+  resolveTargetDshVersion,
+} from '../shared/dsh-version.js'
+import { parseGuestProxyPath, patchGuestEntryScript, patchGuestIndexHtml, registerGuestProxy } from '../plugins/wsl-bridge/src/host/guest-proxy.js'
+import { createHostManager } from '../plugins/wsl-bridge/src/host/host-manager.js'
 import { registerHttpRoute } from '../plugins/wsl-bridge/src/host/http.js'
 import { createLinuxFs, createLocalLinuxDir, listLocalLinuxDir } from '../plugins/wsl-bridge/src/host/linux-fs.js'
 import {
@@ -1419,4 +1427,424 @@ test('settings-sync collects syncable Windows DSH settings, filters OS-specific 
   // Second run with the same payload is a complete no-op
   const secondRun = await applyGuestSettingsSync(guestCtx, ubuntuPayload.sections)
   assert.equal(secondRun.applied.length, 0)
+})
+
+test('dsh-version helper detects desktop/CLI host version, migrates legacy defaults, and checks alignment', () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-ver-'))
+  try {
+    // 1. Desktop Electron Host layout (argv[2] = .../dsh)
+    const desktopDshDir = join(base, 'desktop', 'dsh')
+    const desktopCliPkg = join(desktopDshDir, 'node_modules', '@deepseek-ai', 'dsh')
+    mkdirSync(desktopCliPkg, { recursive: true })
+    writeFileSync(join(desktopCliPkg, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh',
+      version: '0.3.0-rc.1',
+    }))
+    assert.equal(
+      detectHostDshVersion({
+        argv: ['DeepSeek Harness.exe', join(desktopDshDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js'), desktopDshDir],
+        env: {},
+      }),
+      '0.3.0-rc.1',
+    )
+
+    // 2. CLI layout (walking up from argv[1])
+    const cliRoot = join(base, 'cli', 'node_modules', '@deepseek-ai', 'dsh')
+    mkdirSync(join(cliRoot, 'lib'), { recursive: true })
+    writeFileSync(join(cliRoot, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh',
+      version: '0.3.1',
+    }))
+    assert.equal(
+      detectHostDshVersion({
+        argv: ['node', join(cliRoot, 'lib', 'bin.js')],
+        env: {},
+      }),
+      '0.3.1',
+    )
+
+    // 3. Env override
+    assert.equal(detectHostDshVersion({ argv: ['node', 'other.js'], env: { DSH_VERSION: 'v0.4.0-rc.2' } }), '0.4.0-rc.2')
+
+    // 4. Resolution & legacy default migration ('0.2.2-rc.5' tracks host version)
+    assert.equal(
+      resolveTargetDshVersion({ cfgDshVersion: null, stateDshVersion: '0.2.2-rc.5', hostDshVersion: '0.3.0-rc.1' }),
+      '0.3.0-rc.1',
+    )
+    assert.equal(
+      resolveTargetDshVersion({ cfgDshVersion: null, stateDshVersion: 'auto', hostDshVersion: '0.3.0-rc.1' }),
+      '0.3.0-rc.1',
+    )
+    assert.equal(
+      resolveTargetDshVersion({ cfgDshVersion: '0.2.9', stateDshVersion: 'auto', hostDshVersion: '0.3.0-rc.1' }),
+      '0.2.9',
+    )
+    assert.equal(
+      resolveTargetDshVersion({ cfgDshVersion: null, stateDshVersion: 'auto', hostDshVersion: null }),
+      'latest',
+    )
+
+    // 5. Alignment checks & semver ordering
+    assert.equal(needsDshVersionSync({ installedVersion: '0.2.2-rc.5', targetVersion: '0.3.0-rc.1', syncEnabled: true }), true)
+    assert.equal(needsDshVersionSync({ installedVersion: '0.3.0-rc.1', targetVersion: '0.3.0-rc.1', syncEnabled: true }), false)
+    assert.equal(needsDshVersionSync({ installedVersion: '0.2.2-rc.5', targetVersion: '0.3.0-rc.1', syncEnabled: false }), false)
+    assert.equal(needsDshVersionSync({ installedVersion: '0.2.2-rc.5', targetVersion: 'latest', syncEnabled: true }), false)
+    assert.equal(compareDshVersions('0.2.2-rc.5', '0.3.0-rc.1'), -1)
+    assert.equal(compareDshVersions('0.3.0-alpha.1', '0.3.0-rc.1'), -1)
+    assert.equal(compareDshVersions('0.3.0-rc.1', '0.3.0'), -1)
+    assert.equal(compareDshVersions('0.3.0-rc.1', '0.3.0-rc.1'), 0)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('wsl-bridge hostManager auto-aligns WSL Linux DSH version on startHost, falls back gracefully on failure, and supports syncDistroDsh', async () => {
+  function makeMockChild(port) {
+    const child = new EventEmitter()
+    child.pid = 4242
+    child.stdin = { on: () => {}, end: () => {} }
+    child.stdout = new EventEmitter()
+    child.stdout.setEncoding = () => {}
+    child.stderr = new EventEmitter()
+    child.stderr.setEncoding = () => {}
+    child.kill = () => {
+      queueMicrotask(() => child.emit('close', 0, 'SIGTERM'))
+    }
+    queueMicrotask(() => {
+      child.stdout.emit('data', `dsh web: http://127.0.0.1:${port}/?token=tok_align_1\n`)
+    })
+    return child
+  }
+
+  function createHarness({
+    initialWslVersion = '0.2.2-rc.5',
+    hostDshVersion = '0.3.0-rc.1',
+    syncDshVersion = true,
+    failNpmInstall = false,
+  } = {}) {
+    let installedVersion = initialWslVersion
+    const stepScripts = []
+    const observedStepStatuses = []
+    const spawnedLaunchScripts = []
+    const state = {
+      ...defaultState({}),
+      syncDshVersion,
+      syncDshSettings: false,
+      syncCredentials: false,
+    }
+    const hm = createHostManager({
+      cfg: {},
+      state,
+      isWindowsController: true,
+      isGuest: false,
+      guestDistro: null,
+      deps: {
+        hostDshVersion,
+        writeState: () => true,
+        findFreePort: async () => 17820,
+        probeHttp: async () => ({ ok: true, status: 200 }),
+        exchangeLaunchCookie: async () => ({ ok: true, status: 303, cookie: 'dsh-auth-x=1' }),
+        postLoopbackJson: async () => ({ ok: true, status: 200, body: { ok: true, workspaces: [] } }),
+        runWsl: async (args) => {
+          if (args[0] === '-l' && args[1] === '-v') {
+            return { ok: true, code: 0, out: '  NAME      STATE           VERSION\n* Ubuntu    Running         2\n', err: '' }
+          }
+          if (args.includes('sh') && args.includes('-s')) {
+            return {
+              ok: true,
+              code: 0,
+              out: [
+                'HOME=/home/dev',
+                'ARCH=x86_64',
+                'NODE=/home/dev/.dsh-wsl/node/bin/node',
+                'NODE_VER=v24.23.0',
+                'NPM=/home/dev/.dsh-wsl/node/bin/npm',
+                'PNPM=/home/dev/.dsh-wsl/runtime/node_modules/.bin/pnpm',
+                'DSH=/home/dev/.dsh-wsl/runtime/node_modules/.bin/dsh',
+                `DSH_VER=${installedVersion}`,
+                'CLI_BRIDGE=1',
+                'WSL_BRIDGE=1',
+                'CLIS=codex:/usr/bin/codex',
+              ].join('\n'),
+              err: '',
+            }
+          }
+          return { ok: true, code: 0, out: '', err: '' }
+        },
+        runWslStep: async (_distro, shScript) => {
+          stepScripts.push(shScript)
+          observedStepStatuses.push(hm.hostsByDistro.get('Ubuntu')?.status ?? null)
+          const match = /@deepseek-ai\/dsh@([^\s"']+)/.exec(shScript)
+          if (match) {
+            if (failNpmInstall) return { ok: false, error: 'network offline' }
+            installedVersion = match[1]
+          }
+          return { ok: true }
+        },
+        spawn: (_cmd, _args) => {
+          const child = makeMockChild(17820)
+          child.stdin = {
+            on: () => {},
+            end: (script) => { spawnedLaunchScripts.push(script) },
+          }
+          return child
+        },
+      },
+    })
+    return { hm, stepScripts, observedStepStatuses, spawnedLaunchScripts, getInstalledVersion: () => installedVersion }
+  }
+
+  // 1. Auto-align on startHost when Windows DSH is 0.3.0-rc.1 and WSL has 0.2.2-rc.5
+  {
+    const { hm, stepScripts, observedStepStatuses, getInstalledVersion } = createHarness()
+    await hm.listDistros()
+    await hm.inspectDistro('Ubuntu')
+    const beforeSnap = hm.snapshot()
+    assert.equal(beforeSnap.hostDshVersion, '0.3.0-rc.1')
+    assert.equal(beforeSnap.targetDshVersion, '0.3.0-rc.1')
+    assert.equal(beforeSnap.distros[0].dshVersionOutdated, true)
+
+    const started = await hm.startHost('Ubuntu')
+    assert.equal(started.ok, true)
+    assert.equal(getInstalledVersion(), '0.3.0-rc.1')
+    assert.ok(stepScripts.some((s) => s.includes('--save-exact "@deepseek-ai/dsh@0.3.0-rc.1"')))
+    assert.ok(observedStepStatuses.includes('updating'), 'version-sync update must report host.status === "updating"')
+    assert.equal(observedStepStatuses.includes('deploying'), false, 'version-sync update must not report "deploying"')
+
+    const afterSnap = hm.snapshot()
+    assert.equal(afterSnap.distros[0].host.status, 'running')
+    assert.equal(afterSnap.distros[0].probe.dshVersion, '0.3.0-rc.1')
+    assert.equal(afterSnap.distros[0].dshVersionOutdated, false)
+    await hm.stopHost('Ubuntu')
+  }
+
+  // 2. Graceful fallback if npm auto-update fails (offline): existing WSL Host still starts
+  {
+    const { hm, getInstalledVersion } = createHarness({ failNpmInstall: true })
+    await hm.listDistros()
+    const started = await hm.startHost('Ubuntu')
+    assert.equal(started.ok, true, 'must fall back to starting installed WSL DSH if auto-update fails')
+    assert.equal(getInstalledVersion(), '0.2.2-rc.5')
+    const snap = hm.snapshot()
+    assert.equal(snap.distros[0].host.status, 'running')
+    assert.equal(snap.distros[0].dshVersionOutdated, true)
+    assert.ok(snap.distros[0].host.logs.some((line) => line.includes('WARN: Auto-update to @deepseek-ai/dsh@0.3.0-rc.1 failed')))
+    await hm.stopHost('Ubuntu')
+  }
+
+  // 3. Respects syncDshVersion = false on startHost, and syncDistroDsh aligns + restarts a running Host on demand
+  {
+    const { hm, stepScripts, observedStepStatuses, getInstalledVersion } = createHarness({ syncDshVersion: false })
+    await hm.listDistros()
+    const started = await hm.startHost('Ubuntu')
+    assert.equal(started.ok, true)
+    assert.equal(getInstalledVersion(), '0.2.2-rc.5')
+    assert.equal(stepScripts.some((s) => s.includes('@deepseek-ai/dsh@')), false)
+
+    observedStepStatuses.length = 0
+    const synced = await hm.syncDistroDsh('Ubuntu')
+    assert.equal(synced.ok, true)
+    assert.equal(getInstalledVersion(), '0.3.0-rc.1')
+    assert.ok(observedStepStatuses.includes('updating'), 'manual syncDistroDsh must report host.status === "updating"')
+    assert.equal(observedStepStatuses.includes('deploying'), false)
+    const snap = hm.snapshot()
+    assert.equal(snap.distros[0].host.status, 'running')
+    assert.equal(snap.distros[0].dshVersionOutdated, false)
+    await hm.stopHost('Ubuntu')
+  }
+
+  // 4. Plain setupDistro (initial deploy / redeploy) still reports host.status === "deploying"
+  {
+    const { hm, observedStepStatuses } = createHarness()
+    await hm.listDistros()
+    const deployed = await hm.setupDistro('Ubuntu')
+    assert.equal(deployed.ok, true)
+    assert.ok(observedStepStatuses.includes('deploying'))
+    assert.equal(observedStepStatuses.includes('updating'), false)
+  }
+})
+
+test('guest-proxy neutralizes Electron preload bridges in entry/plugin scripts and strips leaked DOM markers', async () => {
+  assert.equal(
+    patchGuestEntryScript('const qt=globalThis.dshDesktopBoot,Ul=e=>{if(qt===void 0)throw e}'),
+    'const qt=undefined,Ul=e=>{if(qt===void 0)throw e}',
+  )
+  assert.equal(
+    patchGuestEntryScript('const d=window["dshDesktopBoot"]||self.dshDesktopBoot;'),
+    'const d=undefined||undefined;',
+  )
+  assert.equal(
+    patchGuestEntryScript('const bridge=globalThis.__DSH_LOCALE__;if(bridge!==void 0)await bridge.read()'),
+    'const bridge=undefined;if(bridge!==void 0)await bridge.read()',
+  )
+  assert.equal(
+    patchGuestEntryScript('const desktop=`dshDesktop`in globalThis;const k=window.dshDesktop?.keyboard;const o=globalThis.dshOnboarding;const p=globalThis.dshPlatform;const dp=globalThis.__DSH_DIRECTORY_PICKER__;const hp=globalThis.__DSH_HOST_PATHS__;'),
+    'const desktop=(false);const k=undefined?.keyboard;const o=undefined;const p=undefined;const dp=undefined;const hp=undefined;',
+  )
+  assert.equal(
+    patchGuestEntryScript('function f(){return`dshDesktop`in globalThis}'),
+    'function f(){return(false)}',
+  )
+  assert.equal(patchGuestEntryScript('console.log("plain")'), 'console.log("plain")')
+
+  const patchedHtml = patchGuestIndexHtml('<!doctype html><html><head><title>x</title></head><body></body></html>', {
+    winOrigin: 'http://127.0.0.1:57259',
+    proxyPrefix: '/plugin/dsh-workbench/wsl-bridge/guest/Ubuntu/',
+  })
+  assert.ok(patchedHtml.includes('data-platform'))
+  assert.ok(patchedHtml.includes('data-windows-titlebar'))
+  assert.ok(patchedHtml.includes('[data-windows-menu]{display:none!important}'))
+
+  const upstreamRequests = []
+  const upstreamServer = http.createServer((req, res) => {
+    upstreamRequests.push({ url: req.url, headers: req.headers })
+    if (req.url === '/assets/index-DhwETCdw.js') {
+      if (req.headers['if-none-match']) {
+        res.writeHead(304)
+        res.end()
+        return
+      }
+      const js = 'const qt=globalThis.dshDesktopBoot;console.log(qt);'
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        etag: 'W/"abc"',
+        'cache-control': 'no-cache',
+      })
+      res.end(js)
+      return
+    }
+    if (req.url === '/plugins/??@deepseek-ai/dsh-client-locale/client.js&rev=1') {
+      const js = 'const b=globalThis.__DSH_LOCALE__;const d=`dshDesktop`in globalThis;const k=window.dshDesktop?.keyboard;'
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=31536000, immutable',
+      })
+      res.end(js)
+      return
+    }
+    if (req.url === '/plugins/??@deepseek-ai/dsh-client-locale/client.js.map&rev=1') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"sources":["globalThis.__DSH_LOCALE__"]}')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstreamServer.address().port
+
+  let prefixHandler = null
+  const winServer = http.createServer((req, res) => {
+    if (prefixHandler) void prefixHandler(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+  await new Promise((r) => winServer.listen(0, '127.0.0.1', r))
+  const winPort = winServer.address().port
+
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') {
+        return {
+          protocol: 'http:',
+          port: winPort,
+          getOrigin: () => `http://127.0.0.1:${winPort}`,
+          register({ handler }) { prefixHandler = handler; return () => { prefixHandler = null } },
+          registerUpgrade() { return () => {} },
+        }
+      }
+      return undefined
+    },
+    effect(fn) { fn() },
+    on() { return () => {} },
+  }
+  const hostManager = {
+    hostsByDistro: new Map([['Ubuntu', { status: 'running' }]]),
+    onHostChange() { return () => {} },
+    async getProxyTarget(distro) {
+      return distro === 'Ubuntu'
+        ? { distro, port: upstreamPort, origin: `http://127.0.0.1:${upstreamPort}`, authCookie: 'dsh-auth-a=1' }
+        : null
+    },
+  }
+
+  registerGuestProxy(ctx, { hostManager })
+  try {
+    const res = await fetch(`http://127.0.0.1:${winPort}/plugin/dsh-workbench/wsl-bridge/guest/Ubuntu/assets/index-DhwETCdw.js`, {
+      headers: { 'if-none-match': 'W/"abc"' },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    assert.equal(res.headers.get('etag'), null)
+    const body = await res.text()
+    assert.equal(body, 'const qt=undefined;console.log(qt);')
+    assert.equal(upstreamRequests[0].headers['if-none-match'], undefined)
+
+    const comboRes = await fetch(`http://127.0.0.1:${winPort}/plugin/dsh-workbench/wsl-bridge/guest/Ubuntu/plugins/??@deepseek-ai/dsh-client-locale/client.js&rev=1`)
+    assert.equal(comboRes.status, 200)
+    assert.equal(comboRes.headers.get('cache-control'), 'no-store')
+    assert.equal(await comboRes.text(), 'const b=undefined;const d=(false);const k=undefined?.keyboard;')
+
+    const mapRes = await fetch(`http://127.0.0.1:${winPort}/plugin/dsh-workbench/wsl-bridge/guest/Ubuntu/plugins/??@deepseek-ai/dsh-client-locale/client.js.map&rev=1`)
+    assert.equal(mapRes.status, 200)
+    assert.equal(await mapRes.text(), '{"sources":["globalThis.__DSH_LOCALE__"]}')
+  } finally {
+    await new Promise((r) => { winServer.close(r); winServer.closeAllConnections?.() })
+    await new Promise((r) => { upstreamServer.close(r); upstreamServer.closeAllConnections?.() })
+  }
+})
+
+test('wsl-bridge guest HTTP route grants anonymous webServer auth only to valid per-process guestToken', async () => {
+  const { registerHttpRoute } = await import('../plugins/wsl-bridge/src/host/http.js')
+  let registered = null
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') {
+        return {
+          register(route) { registered = route; return () => {} },
+        }
+      }
+      return undefined
+    },
+    effect(fn) { fn() },
+    on() { return () => {} },
+  }
+  registerHttpRoute(ctx, {
+    nonce: 'n1',
+    guestToken: 'guest-secret',
+    isGuest: true,
+    isWindowsController: false,
+    guestDistro: 'Ubuntu',
+    hostManager: { hostsByDistro: new Map(), onHostChange: () => () => {} },
+    linuxFs: {},
+  })
+  assert.equal(typeof registered?.auth, 'function')
+  assert.equal(registered.auth({ headers: { 'x-dsh-workbench-wsl-token': 'guest-secret' } }), 'anonymous')
+  assert.equal(registered.auth({ headers: { 'x-dsh-workbench-wsl-token': 'wrong' } }), 'required')
+  assert.equal(registered.auth({ headers: {} }), 'required')
+})
+
+test('wsl-bridge admitProxyRequest trusts webServer-admitted peer without calling connection.admit', async () => {
+  const { admitProxyRequest } = await import('../plugins/wsl-bridge/src/host/guest-proxy.js')
+  const throwingCtx = {
+    get(name) {
+      if (name === 'connection') {
+        return {
+          admit() {
+            throw new Error('cannot get property "connection.authentication" without inject')
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const activePeer = { id: 'p1', signal: { aborted: false } }
+  const abortedPeer = { id: 'p2', signal: { aborted: true } }
+  assert.deepEqual(admitProxyRequest(throwingCtx, { headers: { host: '127.0.0.1:56241' } }, activePeer), {
+    ok: true,
+    status: 200,
+  })
+  assert.deepEqual(admitProxyRequest(throwingCtx, { headers: { host: '127.0.0.1:56241' } }, abortedPeer), {
+    ok: false,
+    status: 401,
+  })
 })

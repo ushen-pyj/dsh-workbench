@@ -2,6 +2,7 @@ import { React, ReactDOM, h } from '../../../../../shared/client/react.js'
 import {
   effectiveHostStatus,
   isDistroConnecting,
+  refreshState,
   setSharedState,
   useSharedState,
   workspaceKey,
@@ -86,11 +87,26 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
     t,
   ])
 
+  const anyHostBusy = items.some((item) => (
+    item.distroStatus === 'starting' || item.distroStatus === 'deploying' || item.distroStatus === 'updating'
+  ))
+  React.useEffect(() => {
+    if (!anyHostBusy) return undefined
+    const id = setInterval(() => { void refreshState() }, 1200)
+    return () => clearInterval(id)
+  }, [anyHostBusy])
+
   // Hide the WSL section until at least one WSL workspace has been added via the unified "Add workspace" flow.
   if (items.length === 0) return null
 
   const anyConnecting = items.some((item) => item.distroBusy)
+  const anyUpdating = items.some((item) => item.distroBusy && item.distroStatus === 'updating')
   const anyDeploying = items.some((item) => item.distroBusy && item.distroStatus === 'deploying')
+  const headBusyLabel = anyUpdating
+    ? t('hostUpdating')
+    : anyDeploying
+      ? t('hostDeploying')
+      : t('sbConnecting')
 
   const toggleExpand = (key) => {
     setSharedState((prev) => ({
@@ -110,7 +126,7 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
       anyConnecting
         ? h('span', { key: 'conn', className: 'wslb-sb-head-status', 'aria-live': 'polite' }, [
           h(SpinnerSvg, { key: 'sp', size: 11, className: 'wslb-sb-spinner' }),
-          h('span', { key: 'tx' }, anyDeploying ? t('hostDeploying') : t('sbConnecting')),
+          h('span', { key: 'tx' }, headBusyLabel),
         ])
         : null,
     ]),
@@ -123,7 +139,11 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
           && ((item.workspaceId !== null && store.activeTarget?.workspaceId === item.workspaceId)
             || store.activeTarget?.path === item.path)
         const hasRunning = !item.distroBusy && item.distroRunning && item.sessions.some((s) => s.running)
-        const busyLabel = item.distroStatus === 'deploying' ? t('hostDeploying') : t('sbConnecting')
+        const busyLabel = item.distroStatus === 'updating'
+          ? t('hostUpdating')
+          : item.distroStatus === 'deploying'
+            ? t('hostDeploying')
+            : t('sbConnecting')
 
         return h('div', {
           key: item.key,
