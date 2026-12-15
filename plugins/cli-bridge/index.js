@@ -3894,37 +3894,61 @@ function createDetectionService(rt, deps = {}) {
     const shellArgs = shellBin === "/bin/bash" ? ["-lc", command] : ["-c", command];
     return runCapture(shellBin, shellArgs, timeout, provider);
   }
-  async function refreshSystemPath() {
-    if (process.platform !== "win32") return;
-    try {
-      const psCmd = [
-        "$paths = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) -join ';'",
-        "$codexDirs = @(Get-ItemProperty 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\OpenAI.Codex_*' -ErrorAction SilentlyContinue | Sort-Object PSChildName -Descending | ForEach-Object { if ($_.PackageRootFolder) { Join-Path $_.PackageRootFolder 'app\\resources' } })",
-        "($paths + ';' + ($codexDirs -join ';'))"
-      ].join("; ");
-      const run = await runCapture(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          psCmd
-        ],
-        5e3
-      );
-      if (!run.ok) return;
-      const entries = cleanOutput(run.out).split(/\r?\n/).join(";").split(";").map((entry) => entry.trim()).filter((entry) => entry !== "");
-      const seen = /* @__PURE__ */ new Set();
-      const next = [];
-      for (const dir of entries) {
-        const key = dir.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        next.push(dir);
+  let systemPathRefreshInFlight = null;
+  function refreshSystemPath() {
+    if (process.platform !== "win32") return Promise.resolve();
+    if (systemPathRefreshInFlight !== null) return systemPathRefreshInFlight;
+    const operation = (async () => {
+      try {
+        const psCmd = [
+          "$paths = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) -join ';'",
+          "$codexDirs = @(Get-ItemProperty 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\OpenAI.Codex_*' -ErrorAction SilentlyContinue | Sort-Object PSChildName -Descending | ForEach-Object { if ($_.PackageRootFolder) { Join-Path $_.PackageRootFolder 'app\\resources' } })",
+          "($paths + ';' + ($codexDirs -join ';'))"
+        ].join("; ");
+        const run = await runCapture(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            psCmd
+          ],
+          5e3
+        );
+        if (!run.ok) return;
+        const entries = cleanOutput(run.out).split(/\r?\n/).join(";").split(";").map((entry) => entry.trim()).filter((entry) => entry !== "");
+        const seen = /* @__PURE__ */ new Set();
+        const next = [];
+        for (const dir of entries) {
+          const key = dir.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          next.push(dir);
+        }
+        setDiscoveredPathDirs(next);
+      } catch {
       }
-      setDiscoveredPathDirs(next);
-    } catch {
+    })();
+    systemPathRefreshInFlight = operation;
+    const clear = () => {
+      if (systemPathRefreshInFlight === operation) systemPathRefreshInFlight = null;
+    };
+    operation.then(clear, clear);
+    return operation;
+  }
+  async function resolveLocalBinary(provider) {
+    let detected = quickDetect(provider);
+    if (detected.binPath !== null || process.platform !== "win32") return detected.binPath;
+    await refreshSystemPath();
+    detected = quickDetect(provider);
+    if (detected.binPath !== null) {
+      const cached = probeCache.get(provider.id);
+      if (cached?.missing === true) {
+        probeCache.set(provider.id, { ...cached, missing: false });
+        emitModelsUpdated(provider.route);
+      }
     }
+    return detected.binPath;
   }
   async function probeVersion(binPath, provider) {
     if (binPath === null || binPath === void 0) return { version: null, broken: false };
@@ -4520,6 +4544,7 @@ ${run.err}`);
     runCapture,
     runShellCommand,
     refreshSystemPath,
+    resolveLocalBinary,
     probeVersion,
     fetchCodexQuota,
     refreshProvider,
@@ -6542,8 +6567,8 @@ function createStreamService(rt) {
         return;
       }
     } else {
-      const detected = quickDetect(provider);
-      if (detected.binPath === null) {
+      const binPath = typeof services.detection?.resolveLocalBinary === "function" ? await services.detection.resolveLocalBinary(provider) : quickDetect(provider).binPath;
+      if (binPath === null) {
         yield {
           type: "finish",
           reason: {
@@ -6556,7 +6581,7 @@ function createStreamService(rt) {
         };
         return;
       }
-      resolvedBinPath = detected.binPath;
+      resolvedBinPath = binPath;
     }
     const cwd = wslDistro !== null ? toWslLinuxPath(wslDistro, hostCwd) : hostCwd;
     const acceptsImages = provider.supportsImages === true;

@@ -154,8 +154,10 @@ export function createStreamService(rt) {
         return
       }
     } else {
-      const detected = quickDetect(provider)
-      if (detected.binPath === null) {
+      const binPath = typeof services.detection?.resolveLocalBinary === 'function'
+        ? await services.detection.resolveLocalBinary(provider)
+        : quickDetect(provider).binPath
+      if (binPath === null) {
         yield {
           type: 'finish',
           reason: {
@@ -168,7 +170,7 @@ export function createStreamService(rt) {
         }
         return
       }
-      resolvedBinPath = detected.binPath
+      resolvedBinPath = binPath
     }
 
     const cwd = wslDistro !== null ? toWslLinuxPath(wslDistro, hostCwd) : hostCwd
