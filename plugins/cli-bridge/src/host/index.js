@@ -2,6 +2,7 @@
  * dsh-workbench · CLI bridge — Host entry.
  */
 import { createAcpSession, createAcpSessionPool } from './acp.js'
+import { createActivityStore } from './activity.js'
 import { createStateController } from './controller.js'
 import { createDetectionService } from './detection.js'
 import { registerHttpRoute } from './http.js'
@@ -27,6 +28,7 @@ export const inject = ['llm']
 
 export function apply(ctx, config) {
   const rt = createRuntimeContext(ctx, config)
+  rt.services.activity = createActivityStore()
 
   const stream = createStreamService(rt)
   const detection = createDetectionService(rt)
@@ -57,6 +59,7 @@ export function apply(ctx, config) {
     }
     return () => {
       rt.sessionStore.clear()
+      rt.services.activity.clear()
       rt.probeCache.clear()
       rt.wslProbeCache.clear()
     }

@@ -1,4 +1,5 @@
 import { React, ReactDOM, h } from '../../../../../shared/client/react.js'
+import { useSidebarPortal } from '../../../../../shared/client/sidebar-portal.js'
 import {
   effectiveHostStatus,
   isDistroConnecting,
@@ -282,56 +283,8 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
   ])
 }
 
-/**
- * Portals `WslSidebarSection` cleanly into DSH's native left sidebar scroll area
- * (`[class*="regionArea"]`) without replacing or disrupting Windows `WorkspaceBrowser`.
- */
 export function WslSidebarPortal(props) {
-  const [mountNode, setMountNode] = React.useState(null)
-
-  React.useEffect(() => {
-    if (typeof document === 'undefined' || document.body == null) return undefined
-
-    let hostEl = null
-
-    const ensureMounted = () => {
-      const regionArea = document.querySelector('[class*="regionArea"]')
-      if (regionArea === null) {
-        if (hostEl !== null) {
-          hostEl = null
-          setMountNode(null)
-        }
-        return
-      }
-      let existing = regionArea.querySelector(`[${PORTAL_ATTR}="true"]`)
-      if (existing === null) {
-        existing = document.createElement('div')
-        existing.setAttribute(PORTAL_ATTR, 'true')
-        existing.className = 'wslb-sb-portal-host'
-        regionArea.appendChild(existing)
-      }
-      if (hostEl !== existing) {
-        hostEl = existing
-        setMountNode(existing)
-      }
-    }
-
-    ensureMounted()
-    const observer = typeof MutationObserver === 'function'
-      ? new MutationObserver(ensureMounted)
-      : null
-    if (observer !== null) {
-      observer.observe(document.body, { childList: true, subtree: true })
-    }
-
-    return () => {
-      if (observer !== null) observer.disconnect()
-      if (hostEl !== null && hostEl.parentNode !== null) {
-        hostEl.parentNode.removeChild(hostEl)
-      }
-    }
-  }, [])
-
+  const mountNode = useSidebarPortal(PORTAL_ATTR, 'wslb-sb-portal-host')
   if (mountNode === null) return null
   return ReactDOM.createPortal(h(WslSidebarSection, props), mountNode)
 }

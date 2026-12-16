@@ -2714,6 +2714,39 @@ function WslSettingsPage({ t, openWorkbenchFor }) {
   ]);
 }
 
+// shared/client/sidebar-portal.js
+function useSidebarPortal(attribute, className) {
+  const [mountNode, setMountNode] = React.useState(null);
+  React.useEffect(() => {
+    if (typeof document === "undefined" || !document.body) return;
+    const host = document.createElement("div");
+    host.className = className;
+    host.setAttribute(attribute, "true");
+    host.setAttribute("data-workbench-sidebar", "");
+    const ensureMounted = () => {
+      const list = document.querySelector("[data-sidebar-list-area]");
+      const target = list ?? document.querySelector('[class*="regionArea"]');
+      const tree = list?.querySelector(":scope > :not([data-workbench-sidebar])");
+      if (!target || list && !tree) {
+        host.remove();
+        return;
+      }
+      if (host.parentNode !== target || tree && host.compareDocumentPosition(tree) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        target.appendChild(host);
+      }
+    };
+    ensureMounted();
+    setMountNode(host);
+    const observer = typeof MutationObserver === "function" ? new MutationObserver(ensureMounted) : null;
+    observer?.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer?.disconnect();
+      host.remove();
+    };
+  }, [attribute, className]);
+  return mountNode;
+}
+
 // plugins/wsl-bridge/src/client/components/sidebar-workspaces.js
 var PORTAL_ATTR = "data-wslb-sidebar-root";
 function ChevronSvg({ expanded }) {
@@ -2942,43 +2975,7 @@ function WslSidebarSection({ openWslWorkspace, openWslSession, newWslSession, on
   ]);
 }
 function WslSidebarPortal(props) {
-  const [mountNode, setMountNode] = React.useState(null);
-  React.useEffect(() => {
-    if (typeof document === "undefined" || document.body == null) return void 0;
-    let hostEl = null;
-    const ensureMounted = () => {
-      const regionArea = document.querySelector('[class*="regionArea"]');
-      if (regionArea === null) {
-        if (hostEl !== null) {
-          hostEl = null;
-          setMountNode(null);
-        }
-        return;
-      }
-      let existing = regionArea.querySelector(`[${PORTAL_ATTR}="true"]`);
-      if (existing === null) {
-        existing = document.createElement("div");
-        existing.setAttribute(PORTAL_ATTR, "true");
-        existing.className = "wslb-sb-portal-host";
-        regionArea.appendChild(existing);
-      }
-      if (hostEl !== existing) {
-        hostEl = existing;
-        setMountNode(existing);
-      }
-    };
-    ensureMounted();
-    const observer = typeof MutationObserver === "function" ? new MutationObserver(ensureMounted) : null;
-    if (observer !== null) {
-      observer.observe(document.body, { childList: true, subtree: true });
-    }
-    return () => {
-      if (observer !== null) observer.disconnect();
-      if (hostEl !== null && hostEl.parentNode !== null) {
-        hostEl.parentNode.removeChild(hostEl);
-      }
-    };
-  }, []);
+  const mountNode = useSidebarPortal(PORTAL_ATTR, "wslb-sb-portal-host");
   if (mountNode === null) return null;
   return ReactDOM.createPortal(h(WslSidebarSection, props), mountNode);
 }

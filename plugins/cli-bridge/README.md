@@ -6,12 +6,71 @@ Part of the [`dsh-workbench`](../../README.md) repository
 Uses the AI vendor CLIs already installed and signed in on this machine as
 selectable model providers inside DeepSeek Harness.
 
+## CLI controls in the composer
+
+After rebuilding an already linked bundle, restart the DSH host when its
+active tasks finish. A refreshed Web client can still be talking to an old
+host. In that case Activity displays a restart notice.
+
+Select a bridge model and open **Activity** above the composer. It shows the
+latest provider step for this session and local or WSL route. Tool rows expand
+to show the output supplied by the CLI, including multiline logs, ACP resources
+and images, file changes, tasks and plan progress. Codex app-server also streams
+command output, reasoning summaries and the cumulative diff. The inspector
+keeps up to 256 rows and 4,194,304 text characters in memory per step, marks
+truncation and evicts older inactive sessions. It does not recover data the CLI
+omitted. The usual compact transcript remains available after restart.
+
+Codex and Claude questions appear above the composer. Choose answers, enter
+custom text where offered or skip. The bridge sends replies to the requesting
+process only. **Steer** sends text directly to the running Codex turn and waits
+for its acknowledgement. Use the normal DSH inbox for follow-ups that must
+remain in the DSH transcript. ACP subagents appear separately when announced.
+Only a running child with cancellation support has a stop button.
+
+Type `/` at the start of a message. The CLI group uses a prefix to avoid
+collisions with DSH commands and skills. Send each command as its own message.
+
+| Command | Effect |
+| --- | --- |
+| `/cli-review` | Review uncommitted changes in Codex |
+| `/cli-review base main` | Review against a branch |
+| `/cli-review commit abc1234` | Review a commit |
+| `/cli-fork` | Switch this DSH session to a fork of its resumable Codex thread |
+| `/cli-model MODEL PROMPT` | Select a listed Antigravity model for this request |
+| `/cli-NAME arguments` | Send a command advertised by the current ACP or Claude session |
+
+Start with a normal message for discovery. Dynamic commands require a live or
+resumable session and depend on the installed CLI. The bridge refuses stale
+commands and avoids replaying them through another transport. Codex review
+and fork require app-server. A DSH plan or a cross-provider handoff must finish
+before native commands can run.
+
+**Native terminal** waits for a running reply to finish, then launches the
+detected CLI in the center pane with the matching native conversation ID.
+A blank chat starts a new conversation. If the bridge cannot verify a match,
+complete a normal chat turn with the selected CLI and try again.
+The host stores the ID and an answer hash under `cli-bridge.json.terminals`
+in the plugin state directory. Older local Antigravity chats can also be
+recovered from a native tool output link and a matching transcript.
+
+The CLI handles its own workspace trust and permissions. Terminal messages
+stay in the native conversation. Avoid concurrent writes from chat and the
+terminal. Restoring a snapshot can overwrite local changes.
+
+The terminal entries provide commands and key hints for Claude shell mode,
+rewind and background jobs, Antigravity swarm, artifact review, teams and
+voice, and Grok workflows, messaging, dashboard and cloud handoff. Grok
+workflow and agent suggestions use filenames in project and user directories.
+Selecting a terminal suggestion opens the helper. Execute it inside the native
+CLI. These panels and shortcuts depend on the vendor version and terminal.
+
 Supported out of the box:
 
 | Provider | Command | Headless / ACP form | Sign-in hint |
 | --- | --- | --- | --- |
 | Claude Code | `claude` | `claude -p [--resume ID] --output-format stream-json` | `claude auth login` |
-| Codex | `codex` | `codex exec [--json] -` / `codex exec resume ID --json -` | `codex login` |
+| Codex | `codex` | `codex exec` or `codex app-server --listen stdio://` | `codex login` |
 | Google Antigravity | `agy` | `agy acp` (pooled, fallback: `agy [--resume ID] --output-format stream-json`) | `agy` (Google OAuth) |
 | Grok Build | `grok` | `grok --no-auto-update agent stdio` (pooled, fallback: `grok --output-format streaming-json -p PROMPT`) | `grok login` |
 
@@ -39,27 +98,52 @@ Supported out of the box:
   `dsh-workbench-codex`, `dsh-workbench-antigravity`,
   `dsh-workbench-grok`), so its models appear in the composer model picker and
   in `/model` under their own provider group.
-- **The Session's permission mode reaches the CLI's own sandbox.** A vendor CLI
-  runs its own tools, so the Harness sandbox does not wrap them. Instead the
-  composer's permission mode is forwarded to the switches each vendor exposes:
-  Claude Code `--permission-mode` (`plan` / `acceptEdits` /
-  `bypassPermissions`), Codex `--sandbox` (`read-only` / `workspace-write` /
-  `danger-full-access`) with `approval_policy="never"`, Antigravity `--mode` +
-  `--sandbox` / `--dangerously-skip-permissions` plus ACP `session/set_mode` and
-  rejected permission requests when read-only, and Grok Build `--sandbox`
-  (`read-only` / `workspace` / `off`) + `--always-approve` plus ACP permission
-  handling. Set `respectPermissionPresets: false` to keep every CLI at full
-  access.
-- **CLI prompts** omit the Harness system and developer instructions, automatic
-  reminders (including the skill catalog), and bridge reply rules by default.
-  The CLI still receives conversation history, explicitly invoked skills,
-  attachments, workspace and permission context. Set `includeSystemPrompt: true`
-  to restore forwarding for all CLI Bridge routes. Other Harness providers
-  are unaffected.
-- **Capability chips per CLI.** Each card shows what that vendor actually
-  supports (images, live steps, streaming, usage, permission mapping), and the
-  settings page states plainly that skills, plugins and MCP servers belong to
-  the CLI: they run exactly as that CLI is configured, not through Harness.
+- **Permissions and approvals.** Each CLI runs its own sandbox. The bridge
+  maps the resolved session preset to the closest supported mode. Unknown
+  presets and missing policy services default to read-only. An explicit
+  `respectPermissionPresets: false` keeps the existing full-access override.
+  Plan mode always requests read-only. A CLI mode such as Claude's `plan`
+  is a behavioral restriction and may differ from the file policy in DSH.
+  Interactive Web sessions and workspace-write sessions with a DSH approver
+  use Codex app-server or Claude stream-json permission requests. Grok and
+  Antigravity use ACP. Workspace-write accepts only explicit one-time grants.
+  Read-only denies approval requests. In full-access Web sessions, an ACP
+  request offering persistent choices requires an explicit selection before
+  saving a rule. The headless fallback cannot display ACP approval prompts.
+- **Tools and plan review.** Each CLI uses its own tools by default. Set
+  `harnessTools: true` to append DSH tool instructions and the current step's
+  declarations, including exposed MCP tools, custom tools and subagents.
+  A CLI can return one structured request as its entire answer, marked with
+  a fresh per-step identifier. The adapter emits a DSH tool call only for
+  an offered name. DSH validates arguments, runs the tool under its normal
+  policy, and supplies the result to the next step. Large catalogs use a
+  temporary schema file. In plan mode, only the offered plan review and
+  question tools are available through this channel. DSH handles approval
+  of the plan through `exit_plan_mode`.
+- **Steering.** A direct user insertion into the active session's
+  `next-step` inbox stops the running CLI step. DSH claims the new input
+  once and rebuilds context on the next step. Existing file edits remain.
+  Normal queued follow-ups and messages from other sessions do not interrupt.
+- **CLI input.** A new conversation or ordinary native resume sends just
+  the new request by default. The CLI receives the working directory and
+  permissions through its launch options or protocol. History rebuilds and
+  provider switches still include the relevant transcript.
+  Enter `/name` in DSH for every CLI, including Codex.
+  The bridge converts resolved skill references to `$name` only in the outgoing
+  Codex request. The DSH transcript and other routes keep `/name`.
+  The bridge includes the loaded instructions and
+  resource directory even when the target CLI has no copy of the skill.
+  Set `includeSkillCatalog: true` for a bounded skill summary on new sessions
+  or `includeSessionInstructions: true` for DSH system and project instructions.
+  The broader `includeSystemPrompt: true` option forwards all automatic context,
+  including reminders, workspace and permission guidance. These options add
+  text to the CLI's saved messages. Tool bridging is a separate opt-in.
+- **File references** retain their read-only paths. Windows paths in uploaded
+  file handles, explicit @ mentions and skill directories are mapped for WSL.
+  ACP also receives file resource links. A CLI still needs permission to open
+  the referenced files. When the current request alone exceeds the text
+  budget, the bridge puts oversized skill instructions or the full request in
+  temporary Markdown files and sends their paths. These files last one turn.
 - **The model picker & active selection follow the workspace.** The Host-wide
   catalog is filtered per Session: a Windows workspace lists only the Windows
   CLI models, a `\\wsl.localhost\<distro>` workspace lists only that
@@ -96,6 +180,16 @@ Supported out of the box:
   `~/.codex/plugins/cache`, `~/.codex/skills`; Grok Build: `grok inspect --json`
   / `grok plugin list` / `grok mcp list`, `~/.grok/skills`, `~/.agents/skills`)
   — for both Windows local and each WSL distro.
+- **Reasoning effort follows the model.** Switching models in the composer
+  or `/model` restores the last accepted effort for each provider and model
+  across workspaces, even with workspace filtering off. Choosing Default
+  clears that override. If a saved level is unavailable, the picker uses
+  the model's current default.
+- **Effort and speed.** Claude Code receives `--effort` for non-Haiku
+  models. Compatible Opus and Fable models can receive the session-level
+  `fastMode` setting. Actual availability depends on the CLI and account.
+  Grok receives the reasoning effort on both transports and resets its ACP
+  process when effort changes. Antigravity uses concrete model variants.
 - **Codex Fast Mode** — reads each model's advertised `service_tiers` /
   `additional_speed_tiers` from `~/.codex/models_cache.json` and top-level
   `service_tier` from `~/.codex/config.toml` (both Windows local and WSL).
@@ -105,11 +199,12 @@ Supported out of the box:
   model's advertised fast tier id, falling back to `"fast"`) to `codex exec`;
   disabling it sends `-c service_tier="default"` so an existing fast setting in
   `~/.codex/config.toml` does not silently stay active.
-- **Image input** for Claude Code, Antigravity, Codex (via native `-i <file>`
-  plus inline file path references), and Grok Build. Attached images are written
-  to a per-request temporary directory (translated to Linux paths inside WSL)
-  and referenced inline at their originating turn. Model metadata advertises
-  `text` + `image` so the Harness stops projecting images away.
+- **Image input** uses Codex `-i` or app-server `localImage`, Claude Code `--input-format stream-json`
+  with base64 image blocks, and ACP image blocks for Antigravity and Grok
+  Build when the agent advertises image support. Text-only ACP sessions and
+  headless fallbacks receive temporary paths. Grok uses `--prompt-file` for
+  long headless prompts. Resume checks compare DSH attachment IDs so
+  replacing an earlier image with a same-name image rebuilds the session.
 - **Hybrid native session reuse & cross-vendor handoff** — Each DSH session
   maintains per-vendor native CLI session bindings guarded by strict message
   prefix & assistant-text hashing plus workspace/permission/system checks:
@@ -133,13 +228,12 @@ Supported out of the box:
   (`grok --no-auto-update agent stdio`) are driven over **ACP** (JSON-RPC over
   stdio) on both Windows and WSL, selecting the chosen model via
   `session/set_model` and syncing mode via `session/set_mode`. Codex is driven
-  over `codex exec --json` (JSONL event stream). Every tool call opens its own
+  over `codex exec --json` or the app-server event stream. Every tool call opens its own
   row the moment it starts (`▸ …`), stays live while running, and takes the
   outcome when it finishes (`✓ · …`), while thought summaries become their own
   rows. If ACP is unavailable the plugin falls back to headless streaming JSON.
-- **The real thought summary** (`✻ …`). Neither headless transport carries it:
-  stream-json's step events only include `text_delta`, and ACP never emits
-  `agent_thought_chunk`. The CLI does write it, per planner step, into
+- **Antigravity thought summaries** (`✻ …`). Some versions omit
+  `agent_thought_chunk`. Antigravity also writes planner step summaries into
   `~/.gemini/antigravity-cli/brain/<conversation>/​.system_generated/logs/transcript.jsonl`.
   The plugin follows that file while the turn runs and gives each `thinking`
   entry its own row in the message, so the list reads step by step: what the
@@ -177,15 +271,13 @@ Supported out of the box:
 
 ## What it does not do
 
-- **No Harness tools.** The vendor CLI is itself an agent with its own tools; it
-  answers with text only, so Harness tools are not forwarded to it.
-- **Plugins and MCP servers belong to each CLI.** Custom CLI and workspace
-  skills are surfaced in DSH's `/` menu and injected into the prompt when
-  invoked, while plugins and MCP servers continue to run as each CLI is
-  configured.
-- **No Harness plan mode or approval prompts.** Plan mode depends on the Harness
-  exit tool, which a CLI model cannot call; the CLI's own permission prompts are
-  answered by the bridge according to the mapped mode instead.
+- **No credential or plugin synchronization.** Each CLI keeps its own plugins
+  and MCP configuration. DSH tool requests rely on the CLI following the
+  response format. The bridge never copies MCP credentials to a CLI or
+  directly executes commands embedded in model output.
+- **No automatic rollback.** Normal DSH steering interrupts and continues
+  via the inbox. Codex Activity can also send a live instruction with
+  `turn/steer`. Neither path rewinds a partially completed native command.
 - **No full private reasoning.** Antigravity reports only how many thinking
   tokens it spent; the rows show the CLI's own thought summaries and tool steps,
   not a first-party reasoning stream.
@@ -206,7 +298,12 @@ The plugin row in `cordis.patch.yml` accepts (all optional):
     maxPromptChars: 120000     # transcript characters sent to the CLI
     contextWindow: 200000      # advertised context window
     maxOutputTokens: 32000     # advertised output cap
-    includeSystemPrompt: false # opt in to Harness prompts and automatic reminders
+    includeSkillCatalog: false # bounded skill names and descriptions on fresh sessions
+    includeSessionInstructions: false # typed DSH system and project messages
+    harnessTools: false        # request tools through the DSH agent loop
+    interruptOnSteer: true     # end the CLI step on new next-step user input
+    codexAppServer: true       # interactive Web sessions or workspace-write with a DSH approver
+    # includeSystemPrompt: true  # additionally include automatic context and reminders
     estimateUsage: true        # character-based token estimates (real counters win)
     thoughts: true             # read the CLI's on-disk thought summary
     thoughtDir: null           # override ~/.gemini/antigravity-cli/brain

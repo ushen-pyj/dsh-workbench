@@ -1,3 +1,4 @@
+import { createInterface } from 'node:readline'
 import { spawn } from 'node:child_process'
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -230,7 +231,7 @@ export function spawnDescriptor(binPath, argv) {
  * when the child never starts. `idle` events prove the child is still alive
  * while it works without printing anything.
  */
-export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, idleMs = 15_000, controller = null }) {
+export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, approve, ask, protocol, idleMs = 15_000, controller = null }) {
   let child
   const stdio = stdinText === undefined ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe']
   try {
@@ -245,10 +246,9 @@ export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdi
 
   if (stdinText !== undefined && child.stdin !== null) {
     try {
-      // The whole prompt goes in one write and stdin closes, so the CLI reads it
-      // as a single non-interactive prompt.
       child.stdin.on('error', () => {})
-      child.stdin.end(stdinText, 'utf8')
+      if (approve || protocol) child.stdin.write(stdinText, 'utf8')
+      else child.stdin.end(stdinText, 'utf8')
     } catch {
       /* a CLI that ignores stdin simply never reads it */
     }
@@ -283,12 +283,66 @@ export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdi
   }
 
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (chunk) => {
+  const enqueue = (chunk) => {
     pendingIdle = false
     armIdle()
     queue.push(chunk)
     wake()
-  })
+  }
+  const requests = new Map()
+  if (protocol) {
+    const scope = new AbortController()
+    requests.set('protocol', scope)
+    const send = (packet) => {
+      if (!settled && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(packet) + '\n')
+    }
+    const emit = (event) => enqueue(JSON.stringify(event) + '\n')
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+      let packet
+      try { packet = JSON.parse(line) } catch { return }
+      protocol.handle(packet, send, emit, scope.signal)
+      if (protocol.done && !child.stdin.writableEnded) child.stdin.end()
+    })
+  } else if (!approve) child.stdout.on('data', enqueue)
+  else {
+    // Claude stream-json multiplexes permission requests and assistant events.
+    // Keep stdin open until the terminal result, without blocking cancellation.
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+      let packet
+      try { packet = JSON.parse(line) } catch { return enqueue(line + '\n') }
+      const id = packet?.request_id
+      if (packet?.type === 'control_cancel_request') {
+        requests.get(id)?.abort()
+        requests.delete(id)
+        return
+      }
+      if (packet?.type === 'control_request' && id) {
+        const req = packet.request
+        const scope = new AbortController()
+        requests.set(id, scope)
+        const respond = (allowed, updatedInput = req?.input) => {
+          if (scope.signal.aborted || settled || child.stdin.writableEnded) return
+          requests.delete(id)
+          const response = allowed === true ? { behavior: 'allow', updatedInput }
+            : { behavior: 'deny', message: 'Permission not granted by DSH.' }
+          child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id, response } }) + '\n')
+        }
+        if (req?.subtype !== 'can_use_tool') respond(false)
+        else if (req.tool_name === 'AskUserQuestion') {
+          const questions = req.input?.questions
+          Promise.resolve().then(() => ask?.(questions, scope.signal)).then(values => {
+            if (!values) return respond(false)
+            const answers = Object.fromEntries(questions.map((q, i) => [q.question, values[i].join(', ')]))
+            respond(true, { questions, answers })
+          }).catch(() => respond(false))
+        }
+        else Promise.resolve().then(() => approve(req.tool_name, req.input, scope.signal)).then(respond, () => respond(false))
+        return
+      }
+      if (packet?.type === 'result') child.stdin.end()
+      enqueue(line + '\n')
+    })
+  }
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-16_000)
@@ -298,6 +352,8 @@ export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdi
   const settle = (next) => {
     if (settled) return
     settled = true
+    for (const req of requests.values()) req.abort()
+    requests.clear()
     outcome = next
     if (timer !== undefined) clearTimeout(timer)
     if (idleTimer !== undefined) clearTimeout(idleTimer)
@@ -386,6 +442,7 @@ export async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdi
     if (idleTimer !== undefined) clearTimeout(idleTimer)
     if (finishTimer !== undefined) clearTimeout(finishTimer)
     if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+    for (const req of requests.values()) req.abort()
     if (!settled) {
       // The consumer stopped iterating before the child settled: never leak it.
       try {

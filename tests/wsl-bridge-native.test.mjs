@@ -904,7 +904,7 @@ test('wsl-bridge client auto-connects existing WSL workspaces on boot, blocks si
       return [slotsArr[idx], setVal]
     },
     useEffect(fn) {
-      if (currentComponent && currentComponent.name === 'WslSidebarPortal') {
+      if (currentComponent && currentComponent.name === 'WslSidebarPortal' && !syncSidebar) {
         const clean = fn()
         if (typeof clean === 'function') effectCleanups.push(clean)
       } else if (currentComponent && currentComponent.name === 'WslFramePool') {
@@ -985,11 +985,15 @@ test('wsl-bridge client auto-connects existing WSL workspaces on boot, blocks si
     }
   }
 
-  const portalHost = {
-    setAttribute() {},
-    appendChild() {},
-    querySelector: () => null,
-    parentNode: null,
+  let nativeTree = {}
+  let mountedHost
+  let syncSidebar
+  const listArea = {
+    querySelector: () => nativeTree,
+    appendChild(node) {
+      mountedHost = node
+      node.parentNode = this
+    },
   }
   const sandbox = {
     window: {
@@ -1004,13 +1008,17 @@ test('wsl-bridge client auto-connects existing WSL workspaces on boot, blocks si
       head: { appendChild: () => {} },
       body: {},
       getElementById: () => null,
-      createElement: () => ({ id: '', textContent: '', setAttribute() {}, remove() {}, parentNode: null }),
-      querySelector: (sel) => (sel.includes('regionArea') ? portalHost : null),
+      createElement: () => ({ id: '', textContent: '', setAttribute() {}, remove() { this.parentNode = null }, parentNode: null }),
+      querySelector: (sel) => (sel === '[data-sidebar-list-area]' ? listArea : null),
       querySelectorAll: () => [],
     },
     navigator: { platform: 'Win32' },
     fetch: fetchImpl,
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback }
+      observe() { if (currentComponent?.name === 'WslSidebarPortal') syncSidebar = this.callback }
+      disconnect() {}
+    },
     requestAnimationFrame: () => 0,
     cancelAnimationFrame: () => {},
     URL,
@@ -1084,12 +1092,19 @@ test('wsl-bridge client auto-connects existing WSL workspaces on boot, blocks si
     assert.equal(startHostCalls, 1, 'existing WSL workspace must trigger automatic start-host on boot')
     assert.equal(activePanelId, null, 'boot auto-connect must not hijack the active main panel')
 
-    // 2. Render sidebar while start-host is in flight (first render mounts portalHost, second renders portal contents)
+    // 2. Remote rows must scroll with the native sessions, including after rail mode.
     const renderOverlay = () => {
       const overlayWrapped = overlaySlot.comp({})
       return renderTree(overlayWrapped)
     }
     renderOverlay()
+    assert.equal(mountedHost.className, 'wslb-sb-portal-host')
+    nativeTree = null
+    syncSidebar()
+    assert.equal(mountedHost.parentNode, null)
+    nativeTree = {}
+    syncSidebar()
+    assert.equal(mountedHost.parentNode, listArea, 'WSL belongs inside the native session scroller')
     const busyOverlayTree = renderOverlay()
     const busyText = collectText(busyOverlayTree).join(' ')
     assert.ok(busyText.includes('连接中…'), `sidebar header should show connecting status, got: ${busyText}`)

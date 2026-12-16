@@ -142,6 +142,7 @@ export function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKE
     assistantText = '',
     transport,
     nativeSessionId = null,
+    commands,
     acpSession = null,
   }) {
     if (typeof dshSessionId !== 'string' || dshSessionId === '') {
@@ -179,6 +180,7 @@ export function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKE
         wslDistro,
         transport,
         nativeSessionId: canKeepAcp ? (acpSession.conversationId ?? nativeSessionId ?? null) : nativeSessionId,
+        commands,
         acpSession: canKeepAcp ? acpSession : null,
         cwd,
         permissionMode,

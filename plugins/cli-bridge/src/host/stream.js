@@ -22,6 +22,10 @@ import {
 } from './tool-summary.js'
 import { installCommandFor, isDefaultModel, pathDirs, runCli, shSingleQuote, whichSync } from './process.js'
 import { buildDeltaPrompt, buildPrompt, estimateMessagesChars, hashText, selectCliMessages } from './prompt.js'
+import { headlessInput, nativeSkillCatalog } from './native-input.js'
+import { beginHarnessTurn, createToolChannel, harnessTools, toolCallEvents } from './harness.js'
+import { codexTurn } from './codex-turn.js'
+import { nativeCommand, observeOutput } from './activity.js'
 import { quickDetect } from './providers.js'
 
 // agy sends this warning as assistant text and still returns ACP end_turn.
@@ -33,6 +37,8 @@ export function createStreamService(rt) {
     providers,
     state,
     includeSystemPrompt,
+    includeSessionInstructions: sessionInstructions,
+    harnessToolsEnabled,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,
     preserveToolLedger,
@@ -47,7 +53,6 @@ export function createStreamService(rt) {
     services,
     spawnEnv,
     sessionCwd,
-    permissionModeOf,
     resolveServiceTier,
     modelsOf,
     modelInfo,
@@ -64,6 +69,18 @@ export function createStreamService(rt) {
   let wslAdapterHandle = null
 
   async function* stream(provider, options, explicitWslDistro = null) {
+    const turn = beginHarnessTurn(rt, options, provider)
+    try {
+      const route = explicitWslDistro ? wslRouteFor(explicitWslDistro, provider.id) : provider.route
+      turn.activity = services.activity?.begin(options.sessionId, route)
+      yield* runTurn(provider, options, explicitWslDistro, turn)
+    } finally {
+      turn.activity?.close()
+      turn.close()
+    }
+  }
+
+  async function* runTurn(provider, options, explicitWslDistro, turn) {
     const hostCwd = sessionCwd(options)
     const uncWorkspace = process.platform === 'win32' ? parseWslUncPath(hostCwd) : null
     let wslDistro = explicitWslDistro
@@ -175,16 +192,24 @@ export function createStreamService(rt) {
 
     const cwd = wslDistro !== null ? toWslLinuxPath(wslDistro, hostCwd) : hostCwd
     const acceptsImages = provider.supportsImages === true
-    const permissionMode = permissionModeOf(options)
+    const { permissionMode } = turn
+    const offered = harnessTools(options, turn.plan, harnessToolsEnabled)
     const dshSessionId = typeof options?.sessionId === 'string' && options.sessionId.trim() !== ''
       ? options.sessionId.trim()
       : null
     const allowNative = nativeSessionsEnabled && provider.nativeSession === true && dshSessionId !== null
     // Changing DSH snapshots must not invalidate a native CLI session or count
     // toward the CLI's estimated context when they aren't sent.
-    const messages = selectCliMessages(options?.messages, includeSystemPrompt)
-    const systemHash = includeSystemPrompt ? hashText(typeof options?.system === 'string' ? options.system : '') : ''
-    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt)
+    const messages = selectCliMessages(options?.messages, includeSystemPrompt, sessionInstructions)
+    const skillCatalog = !includeSystemPrompt && rt.includeSkillCatalog
+      ? nativeSkillCatalog(options.messages) : ''
+    // Grok reads effort on process startup. A pooled process cannot inherit
+    // a changed value. Likewise don't reuse a plan or a revoked tool catalog.
+    const systemHash = hashText(JSON.stringify([
+      includeSystemPrompt ? options.system : skillCatalog, turn.plan, [...offered.values()],
+      provider.id === 'grok' ? options.reasoningEffort : null, turn.codexServer, turn.writableRoots,
+    ]))
+    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt) + skillCatalog.length
     const vendorKey = sessionStore.vendorKeyOf(provider.id, wslDistro)
     const translatePath = wslDistro !== null ? (file) => toWslLinuxPath(wslDistro, file) : null
     const activeThoughtRoot = provider.thoughtSummaries === true
@@ -193,7 +218,7 @@ export function createStreamService(rt) {
         : thoughtRoot)
       : null
 
-    const effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro)
+    let effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro)
 
     let plan = sessionStore.planTurn({
       dshSessionId,
@@ -207,10 +232,25 @@ export function createStreamService(rt) {
       allowNative,
     })
 
+    let command
+    let oneTurnText
+    try {
+      command = nativeCommand(messages, provider, turn, plan)
+      if (command?.model) {
+        const models = wslDistro ? wslModelsOf(wslDistro, provider) : modelsOf(provider)
+        if (!models.some(m => m.id === command.model) || isDefaultModel(command.model)) throw Error('请选择列表中的模型 ID。')
+        effectiveModel = resolveCliModelId(provider, command.model, options.reasoningEffort, wslDistro)
+        oneTurnText = command.text
+        command = undefined
+      }
+    } catch (error) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: error.message, code: 'CLI_COMMAND' } } }
+      return
+    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const attemptPlan = plan
       const isDeltaAttempt = attemptPlan.mode === 'delta'
-      const tempDir = acceptsImages ? join(tmpdir(), 'dsh-cli-bridge', randomBytes(6).toString('hex')) : undefined
+      const tempDir = join(tmpdir(), 'dsh-cli-bridge', randomBytes(12).toString('hex'))
 
       /**
        * Blocks take the next free index in arrival order and exactly one is open at
@@ -244,6 +284,7 @@ export function createStreamService(rt) {
       let usedTransport = null
       let retryFullAfterFinally = false
       const cliController = {}
+      let channel
 
       function* endBlock() {
         if (open === null) return
@@ -325,13 +366,17 @@ export function createStreamService(rt) {
         for (const event of emitProcess(chunk)) yield event
       }
 
-      function* emitText(chunk) {
+      function* emitText(chunk, trusted = true) {
+        text += chunk
+        yield* answer(channel ? channel.filter(chunk, trusted) : chunk)
+      }
+
+      function* answer(chunk) {
         if (chunk === '') return
         if (open === null || open.type !== 'text') {
           for (const event of closeRows()) yield event
           for (const event of beginBlock('text')) yield event
         }
-        text += chunk
         for (const event of appendOpen(chunk)) yield event
       }
 
@@ -351,9 +396,10 @@ export function createStreamService(rt) {
           payload = JSON.parse(trimmed)
         } catch {
           // A CLI that mixes human-readable logs into stdout still reaches the user.
-          for (const event of emitText(cleanOutput(line))) yield event
+          for (const event of emitText(cleanOutput(line), false)) yield event
           return
         }
+        observeOutput(turn.activity, payload)
         if (typeof payload?.session_id === 'string' && payload.session_id !== '') {
           capturedNativeSessionId = payload.session_id
         }
@@ -463,6 +509,10 @@ export function createStreamService(rt) {
           return
         }
         // Codex CLI (`codex exec --json`) JSONL events.
+        if (payload?.type === 'bridge.notice') {
+          yield* emitProcess('⋯ ' + payload.text)
+          return
+        }
         if (payload?.type === 'thread.started') {
           if (typeof payload.thread_id === 'string' && payload.thread_id !== '') {
             capturedNativeSessionId = payload.thread_id
@@ -622,37 +672,25 @@ export function createStreamService(rt) {
 
       let retainedAcpSession = false
       try {
-        if (tempDir !== undefined) mkdirSync(tempDir, { recursive: true })
-        const savedImages = []
+        const native = { provider: provider.id, images: [], files: [] }
         let prompt
         try {
+          mkdirSync(tempDir, { recursive: true, mode: 0o700 })
+          const config = {
+            cwd, includeSystemPrompt, sessionInstructions, skillCatalog, maxPromptChars, native,
+            attachments: attachmentsService(), images: acceptsImages,
+            tempDir, translatePath, permissionMode, preserveToolLedger, handoff: attemptPlan.handoff,
+          }
+          if (harnessToolsEnabled) {
+            channel = createToolChannel(offered, turn.plan, config)
+            config.toolInstructions = channel.instructions
+          }
+          // Only replace the outgoing request. Continuity hashes use the original DSH message.
+          const input = isDeltaAttempt ? attemptPlan.deltaMessages : options.messages
+          const outgoing = oneTurnText ? [...input.slice(0, -1), { ...input.at(-1), content: oneTurnText }] : input
           prompt = isDeltaAttempt
-            ? await buildDeltaPrompt(attemptPlan.deltaMessages, {
-              cwd,
-              includeSystemPrompt,
-              maxPromptChars,
-              attachments: attachmentsService(),
-              images: acceptsImages,
-              tempDir,
-              translatePath,
-              permissionMode,
-              savedImages,
-              preserveToolLedger,
-              handoff: attemptPlan.handoff,
-            })
-            : await buildPrompt(options, {
-              cwd,
-              includeSystemPrompt,
-              maxPromptChars,
-              attachments: attachmentsService(),
-              images: acceptsImages,
-              tempDir,
-              translatePath,
-              permissionMode,
-              savedImages,
-              preserveToolLedger,
-              handoff: attemptPlan.handoff,
-            })
+            ? await buildDeltaPrompt(outgoing, config)
+            : await buildPrompt({ ...options, messages: outgoing }, config)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           yield { type: 'finish', reason: { kind: 'error', failure: { message: `Could not build the prompt: ${message}`, code: 'PROMPT_FAILED' } } }
@@ -660,10 +698,11 @@ export function createStreamService(rt) {
         }
 
         const resumeCliOnly = isDeltaAttempt && attemptPlan.resumeEntry?.transport === 'cli'
-        const useAcp = provider.acp === true && !resumeCliOnly
+        const useAcp = !turn.signal.aborted && provider.acp === true && !resumeCliOnly
 
         // A silent step is not a frozen one: the open row keeps shimmering and the
         // Harness shows the Turn's elapsed time, so no heartbeat row is added.
+        let acpSubmitted = false
         let acpProduced = false
         if (useAcp) {
           const acpArgv = typeof provider.acpArgs === 'function'
@@ -694,15 +733,21 @@ export function createStreamService(rt) {
           // still-alive session so the turn completes seamlessly instead of discarding progress.
           const MAX_EMPTY_REPLY_CONTINUES = 2
           const CONTINUE_PROMPT = 'Continue and complete any remaining work, then provide your final reply to the user.'
-          let acpPrompt = prompt
+          let acpPrompt = command?.acp ?? prompt
           let emptyReplyContinues = 0
           while (true) {
             for await (const event of activeAcpSession.runTurn({
               prompt: acpPrompt,
+              native: emptyReplyContinues === 0 ? native : undefined,
               model: effectiveModel,
               timeoutMs,
-              signal: options.signal,
+              signal: turn.signal,
               permissionMode,
+              approve: turn.approve,
+              activity: turn.activity,
+              ask: turn.web ? turn.activity?.ask : undefined,
+              nativeCommand: command?.acp,
+              onSubmitted: () => { acpSubmitted = true },
               keepAlive: true,
             })) {
               if (event.kind === 'acp-session') {
@@ -780,6 +825,7 @@ export function createStreamService(rt) {
               !aborted
               && failure === undefined
               && acpProduced
+              && !command
               && text.trim() === ''
               && activeAcpSession.isAlive()
               && emptyReplyContinues < MAX_EMPTY_REPLY_CONTINUES
@@ -798,14 +844,14 @@ export function createStreamService(rt) {
 
           // Reused ACP session died or rejected model switch before emitting anything:
           // invalidate it and retry cleanly once with a fresh ACP session + full handoff.
-          if (isDeltaAttempt && !emittedAnyOutput && !aborted && (failure !== undefined || text.trim() === '')) {
+          if (!command && isDeltaAttempt && !acpSubmitted && !emittedAnyOutput && !aborted && (failure !== undefined || text.trim() === '')) {
             acpPool.release(activeAcpSession)
             activeAcpSession = null
             retryFullAfterFinally = true
           } else {
             // Nothing came out on a fresh ACP start and ACP itself refused: retry once on
             // the headless fallback transport, which older CLIs without ACP still support.
-            const acpRefused = !isDeltaAttempt
+            const acpRefused = !isDeltaAttempt && !acpSubmitted
               && !acpProduced
               && failure !== undefined
               && (failure.code === 'ACP_FAILED' || failure.code === 'CLI_START_FAILED')
@@ -821,7 +867,9 @@ export function createStreamService(rt) {
           }
         }
 
-        const useLegacy = !retryFullAfterFinally && (!useAcp || (!acpProduced && failure === undefined))
+        // Once a prompt reached ACP, even a silent exit may have changed files.
+        const useLegacy = !turn.signal.aborted && !aborted && !retryFullAfterFinally &&
+          (!useAcp || (!command && !acpSubmitted && !acpProduced && failure === undefined))
 
         if (useLegacy) {
           usedTransport = 'cli'
@@ -831,20 +879,36 @@ export function createStreamService(rt) {
           const serviceTier = resolveServiceTier(provider, options.model, wslDistro)
           const resumeSessionId = resumeCliOnly ? attemptPlan.resumeEntry?.nativeSessionId : undefined
           const persistSession = allowNative && resumeSessionId === undefined
-          const argv = [
+          let input
+          try {
+            input = headlessInput(provider, command?.claude ?? prompt, native, tempDir, translatePath)
+          } catch (error) {
+            yield { type: 'finish', reason: { kind: 'error', failure: { message: String(error), code: 'PROMPT_FAILED' } } }
+            return
+          }
+          const protocol = turn.codexServer ? codexTurn({
+            activity: turn.activity, ask: turn.web ? turn.activity?.ask : undefined, permissionMode, command,
+            cwd, model: effectiveModel, prompt, effort: options.reasoningEffort, serviceTier,
+            imageFiles: native.images.map((image) => image.path), resumeSessionId, persistSession,
+            approve: turn.approve, writableRoots: turn.writableRoots.map(path => translatePath ? translatePath(path) : path),
+          }) : undefined
+          const argv = protocol ? [...provider.extraArgs, 'app-server', '--listen', 'stdio://'] : [
             ...provider.extraArgs,
             ...provider.args(effectiveModel, prompt, {
               effort: options.reasoningEffort,
               serviceTier,
               printTimeout,
               permissionMode,
-              imageFiles: savedImages,
+              imageFiles: native.images.map((image) => image.path),
+              streamInput: input.streamInput,
+              approvalStdio: input.streamInput && turn.approvalStdio,
+              promptFile: input.promptFile,
               resumeSessionId,
               persistSession,
             }),
           ]
           // A prompt on stdin keeps argv short no matter how long the transcript is.
-          const stdinText = provider.promptOnStdin === true ? prompt : undefined
+          const stdinText = protocol?.initial ?? input.stdinText
           const cliExecTarget = wslDistro !== null
             ? {
               binPath: 'wsl.exe',
@@ -872,9 +936,12 @@ export function createStreamService(rt) {
             cwd: cliExecTarget.cwd,
             env: cliExecTarget.env,
             timeoutMs,
-            signal: options.signal,
+            signal: turn.signal,
             stdinText,
             controller: cliController,
+            protocol,
+            ask: turn.web ? turn.activity?.ask : undefined,
+            approve: input.streamInput && turn.approvalStdio ? turn.approve : undefined,
           })) {
             if (event.kind === 'data') {
               if (provider.streamJson === true) {
@@ -886,7 +953,7 @@ export function createStreamService(rt) {
                 }
               } else {
                 const clean = cleanOutput(event.text)
-                for (const chunk of emitText(clean)) yield chunk
+                for (const chunk of emitText(clean, false)) yield chunk
               }
               // Same thought summaries as ACP: they only exist on disk.
               if (thoughtTailer === null && streamConversationId !== null && typeof activeThoughtRoot === 'string') {
@@ -922,6 +989,9 @@ export function createStreamService(rt) {
               failure = { message: `Could not start ${provider.vendor}: ${message}`, code: 'CLI_START_FAILED' }
               continue
             }
+            if (event.kind === 'exit' && !aborted && protocol && !protocol.done && event.code === 0) {
+              failure = { message: 'Codex app-server closed before the turn completed.', code: 'CLI_FAILED' }
+            }
             if (event.kind === 'exit' && !aborted && event.code !== 0) {
               const stderr = cleanOutput(event.stderr ?? '').trim()
               failure = {
@@ -938,12 +1008,21 @@ export function createStreamService(rt) {
 
           // Resumed CLI session failed before producing any visible output (e.g. session
           // expired or removed on disk): invalidate and retry once with full handoff.
-          if (isDeltaAttempt && !emittedAnyOutput && !aborted && (failure !== undefined || text.trim() === '')) {
+          if (!command && isDeltaAttempt && !turn.asked && !protocol?.submitted && !emittedAnyOutput && !aborted && (failure !== undefined || text.trim() === '')) {
             retryFullAfterFinally = true
           }
         }
 
-        if (retryFullAfterFinally && attempt === 0) {
+        if (turn.signal.aborted) aborted = true
+        if (turn.steered) {
+          sessionStore.invalidateVendor(dshSessionId, vendorKey)
+          yield* closeRows()
+          yield* emitNote('⋯ 已收到插话，当前 CLI 步骤已中断。已完成的操作可能仍然生效。')
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+
+        if (!aborted && retryFullAfterFinally && attempt === 0) {
           sessionStore.invalidateVendor(dshSessionId, vendorKey)
           plan = sessionStore.planTurn({
             dshSessionId,
@@ -959,8 +1038,11 @@ export function createStreamService(rt) {
           continue
         }
 
-        for (const event of endBlock()) yield event
-        for (const event of flushNotes()) yield event
+        if (command?.acp && acpSubmitted && !failure && !aborted && !text.trim()) yield* emitText('CLI 命令已完成。', false)
+        const call = !command && !aborted && !failure && !turn.signal.aborted ? channel?.call() : undefined
+        if (!call && channel?.pending && !failure && !aborted) yield* answer(channel.pending)
+        yield* closeRows()
+        if (call) yield* toolCallEvents(call, nextIndex++)
 
         if (!aborted) {
           // The CLI's counters are summed over its own internal steps, so they are
@@ -1013,8 +1095,21 @@ export function createStreamService(rt) {
           return
         }
 
+        if (call) {
+          // Rebuild from the committed DSH tool call + result. Never resume
+          // the vendor's private copy of the wire response or the old nonce.
+          sessionStore.invalidateVendor(dshSessionId, vendorKey)
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
         if (dshSessionId !== null) {
-          const keepAcp = allowNative && usedTransport === 'acp' ? activeAcpSession : null
+          if (allowNative) {
+            const route = explicitWslDistro ? wslRouteFor(explicitWslDistro, provider.id) : provider.route
+            turn.activity?.update({ nativeId: capturedNativeSessionId })
+            rt.terminalBindings.save(dshSessionId, route, hostCwd, text, capturedNativeSessionId)
+          }
+          const keepAcp = allowNative && usedTransport === 'acp' && !(oneTurnText && isDefaultModel(options.model))
+            ? activeAcpSession : null
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
@@ -1027,6 +1122,7 @@ export function createStreamService(rt) {
             assistantText: text,
             transport: usedTransport,
             nativeSessionId: allowNative ? capturedNativeSessionId : null,
+            commands: turn.activity?.snapshot({}).commands,
             acpSession: keepAcp,
           })
           retainedAcpSession = keepAcp !== null

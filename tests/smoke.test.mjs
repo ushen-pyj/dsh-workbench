@@ -74,18 +74,20 @@ function createStubHostCtx() {
   }
 }
 
-function loadClientBundle(relPath) {
+function loadClientBundle(relPath, reactOverrides = {}) {
   const code = readFileSync(resolve(relPath), 'utf8')
   let spec = null
   const React = {
     createElement: (...args) => ({ type: args[0], props: args[1] ?? {}, children: args.slice(2) }),
     useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
     useEffect: () => {},
+    useLayoutEffect: () => {},
     useCallback: (fn) => fn,
     useMemo: (fn) => fn(),
     useRef: (v) => ({ current: v }),
     useSyncExternalStore: (_sub, getSnap) => getSnap(),
     Fragment: 'Fragment',
+    ...reactOverrides,
   }
   const ReactDOM = { createPortal: (node) => node }
   const sandbox = {
@@ -213,6 +215,8 @@ test('cli-bridge client bundle loads and registers slots', () => {
   assert.ok(registeredSlots.some((s) => s.name === 'settings.section' && s.id === 'dsh-workbench-cli-bridge'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-codex-fast'))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.input.right' && s.id === 'dsh-workbench-cli-quota'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.session.header.utilities' && s.id === 'dsh-workbench-cli-terminal-toggle'))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.hero.frame' && s.id === 'dsh-workbench-cli-terminal-frame'))
 
   const status = registeredSlots.find((s) => s.name === 'conversation.input.dock' && s.id === 'dsh-workbench-steering-status')
   assert.ok(status)
@@ -226,10 +230,75 @@ test('cli-bridge client bundle loads and registers slots', () => {
     assert.equal(region.props.role, 'status')
     return region.children[0]
   }
-  assert.equal(statusText({ 'next-step': [awaitingUser] }), 'Follow-up received. Waiting for the current step to finish.')
+  assert.equal(statusText({ 'next-step': [awaitingUser] }), 'Follow-up received. DSH will process it in the next step.')
   assert.equal(statusText({ 'next-step': [awaitingUser] }, false), 'Follow-up received. Waiting for the conversation to resume.')
   assert.equal(statusText({ 'next-turn': [awaitingUser], 'next-step': [{ source: { kind: 'developer' } }] }), null)
   assert.equal(statusText({ 'next-step': [] }), null)
+})
+
+test('native terminal keeps frame hooks stable as session metadata arrives and follows the header toggle', () => {
+  let sessionId = ''
+  let terminal = null
+  let renderingPane = false
+  const { plugin } = loadClientBundle('plugins/cli-bridge/client.js', {
+    useState: (v) => [renderingPane && v === null ? terminal : v?.sessionId === '' ? { ...v, sessionId } : v, () => {}],
+  })
+  const slots = new Map()
+  plugin.apply({
+    locale: {},
+    effect: (fn) => fn(),
+    inject: () => {},
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: ({ id }, view) => slots.set(id, view),
+    },
+  })
+  const hooks = []
+  const sessions = { byId: { s1: { cwd: 'D:/repo' } } }
+  const props = {
+    getDirectory: () => ({ store: { getSnapshot: () => ({ current: { provider: 'dsh-workbench-antigravity' } }) } }),
+    useSessions(select) { hooks.push('sessions'); return select(sessions) },
+    useWorkspaces(select) { hooks.push('workspaces'); return select({ items: [] }) },
+  }
+  const render = (id, extra) => {
+    const el = slots.get(id)({ ...props, ...extra })
+    return el.type(el.props)
+  }
+  const frame = () => render('dsh-workbench-cli-terminal-frame', { children: 'chat' })
+  const button = () => render('dsh-workbench-cli-terminal-toggle', { sessionId: 's1' })
+  frame()
+  const initialHooks = hooks.splice(0)
+  // Simulate the layout effect reading the session ID from the conversation DOM.
+  sessionId = 's1'
+  frame()
+  assert.deepEqual(hooks, initialHooks)
+  button().props.onClick()
+  assert.equal(button().props['aria-pressed'], 'true')
+  const [chat, pane] = frame().children[0]
+  assert.equal(chat.props.className, 'clib-hero-chat-hidden')
+  assert.equal(pane.props.cwd, 'D:/repo')
+  assert.equal(pane.props.vendor, 'antigravity')
+  button().props.onClick()
+  assert.equal(frame().children[0][0].props.className, 'clib-hero-chat-slot')
+
+  // The new-session header can be absent, including while the host is busy.
+  for (terminal of [null, { error: 'cliTerminalBusy' }, { error: 'cliTerminalNoSession' }, { status: 'blank' }]) {
+    button().props.onClick()
+    assert.equal(button().children[0][1].children[0], 'Back to chat')
+    const current = frame().children[0][1]
+    renderingPane = true
+    const section = current.type(current.props)
+    renderingPane = false
+    const row = section.children.flat()[0]
+    const back = row.children.flat().find(el => el?.type === 'button' && el.children[0] === 'Back to chat')
+    assert.ok(back)
+    back.props.onClick()
+    assert.equal(frame().children[0][0].props.className, 'clib-hero-chat-slot')
+    assert.equal(button().props['aria-pressed'], 'false')
+    sessionId = 'new-session'
+    assert.equal(frame().children[0][1], null)
+    sessionId = 's1'
+  }
 })
 
 test('wsl-bridge client bundle loads and registers slots', () => {

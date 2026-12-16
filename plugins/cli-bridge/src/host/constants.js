@@ -42,5 +42,5 @@ export const CLAUDE_PERMISSION_MODE = {
 }
 
 export function effectiveSandboxMode(mode) {
-  return SANDBOX_MODES.has(mode) ? mode : 'danger-full-access'
+  return SANDBOX_MODES.has(mode) ? mode : 'read-only'
 }

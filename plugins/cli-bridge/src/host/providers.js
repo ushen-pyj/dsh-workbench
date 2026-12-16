@@ -5,6 +5,10 @@ import { cleanOutput } from '../../../../shared/wsl.js'
 import { CLAUDE_PERMISSION_MODE, effectiveSandboxMode, ROUTE_PREFIX } from './constants.js'
 import { isAnyFile, isDefaultModel, isDir, pathDirs, whichSync } from './process.js'
 
+export function claudeFastModel(id) {
+  return /^(?:opus|claude-opus-5(?:-5)?|claude-fable-5-2)(?:\[1m\])?$/i.test(id)
+}
+
 /**
  * Built-in provider table: sane defaults for each vendor's published headless
  * interface. The plugin row's `config.providers` can override `bin`, `models`,
@@ -30,7 +34,8 @@ export const BUILTIN = [
     credentialPaths: ['.claude/.credentials.json', '.claude/credentials.json'],
     probeArgs: ['auth', 'status'],
     streamJson: true,
-    /** Claude Code's file-reading tool accepts image files written to disk. */
+    supportsFastMode: true,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     supportsImages: true,
     /** Supports `claude -p --resume <session_id>` for same-vendor continuation and model switches. */
     nativeSession: true,
@@ -47,6 +52,12 @@ export const BUILTIN = [
     args: (model, prompt, options) => {
       const permissionMode = CLAUDE_PERMISSION_MODE[effectiveSandboxMode(options?.permissionMode)]
       const argv = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', permissionMode]
+      if (options?.streamInput) argv.push('--input-format', 'stream-json')
+      if (options?.approvalStdio) argv.push('--permission-prompt-tool', 'stdio')
+      if (options?.effort && !/haiku/i.test(model)) argv.push('--effort', options.effort)
+      if (options?.serviceTier && claudeFastModel(model)) {
+        argv.push('--settings', JSON.stringify({ fastMode: options.serviceTier === 'fast' }))
+      }
       if (typeof options?.resumeSessionId === 'string' && options.resumeSessionId !== '') {
         argv.push('--resume', options.resumeSessionId)
       }
@@ -229,8 +240,9 @@ export const BUILTIN = [
       const argv = ['--no-auto-update']
       const mode = effectiveSandboxMode(options?.permissionMode)
       if (mode === 'read-only') argv.push('--sandbox', 'read-only')
-      else if (mode === 'workspace-write') argv.push('--sandbox', 'workspace', '--always-approve')
+      else if (mode === 'workspace-write') argv.push('--sandbox', 'workspace')
       else argv.push('--sandbox', 'off', '--always-approve')
+      if (options?.effort) argv.push('--reasoning-effort', options.effort)
       argv.push('agent', 'stdio')
       return argv
     },
@@ -248,11 +260,12 @@ export const BUILTIN = [
       const argv = ['--no-auto-update', '--no-alt-screen', '--output-format', 'streaming-json']
       const mode = effectiveSandboxMode(options?.permissionMode)
       if (mode === 'read-only') argv.push('--sandbox', 'read-only')
-      else if (mode === 'workspace-write') argv.push('--sandbox', 'workspace', '--always-approve')
+      else if (mode === 'workspace-write') argv.push('--sandbox', 'workspace')
       else argv.push('--sandbox', 'off', '--always-approve')
       if (!isDefaultModel(model)) argv.push('--model', model)
       if (typeof options?.effort === 'string' && options.effort !== '') argv.push('--effort', options.effort)
-      argv.push('-p', prompt)
+      if (options?.promptFile) argv.push('--prompt-file', options.promptFile)
+      else argv.push('-p', prompt)
       return argv
     },
   },
@@ -302,7 +315,7 @@ export function buildProviders(config) {
       credentialPaths: Array.isArray(extra.credentialPaths) ? extra.credentialPaths : base.credentialPaths,
       env: extra.env !== null && typeof extra.env === 'object' ? extra.env : {},
       supportsImages: typeof extra.images === 'boolean' ? extra.images : base.supportsImages === true,
-      supportsFastMode: typeof extra.fastMode === 'boolean' ? true : base.supportsFastMode === true,
+      supportsFastMode: base.supportsFastMode === true,
       defaultFastMode: typeof extra.fastMode === 'boolean' ? extra.fastMode : undefined,
       streamJson: typeof extra.streamJson === 'boolean' ? extra.streamJson : base.streamJson === true,
       acp: typeof extra.acp === 'boolean' ? extra.acp : base.acp === true,

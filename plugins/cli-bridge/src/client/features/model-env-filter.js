@@ -176,8 +176,12 @@ function sameSelection(a, b) {
     && (a.reasoningEffort ?? undefined) === (b.reasoningEffort ?? undefined)
 }
 
+function modelKey(selection) {
+  return JSON.stringify([selection.provider, selection.model])
+}
+
 function loadWorkspaceModelPrefs() {
-  const empty = { byWorkspace: {}, byEnv: {} }
+  const empty = { byWorkspace: {}, byEnv: {}, effortByModel: Object.create(null) }
   try {
     const raw = globalThis.localStorage?.getItem(WORKSPACE_MODELS_STORAGE_KEY)
     if (!raw) return empty
@@ -197,7 +201,18 @@ function loadWorkspaceModelPrefs() {
         if (clean !== null) byEnv[k] = clean
       }
     }
-    return { byWorkspace, byEnv }
+    const effortByModel = Object.create(null)
+    if (parsed.effortByModel && typeof parsed.effortByModel === 'object') {
+      for (const [key, effort] of Object.entries(parsed.effortByModel)) {
+        if (effort === null || (typeof effort === 'string' && effort !== '')) effortByModel[key] = effort
+      }
+    } else {
+      // Older installations only stored the last selection for each workspace/environment.
+      for (const selection of [...Object.values(byWorkspace), ...Object.values(byEnv)]) {
+        effortByModel[modelKey(selection)] = selection.reasoningEffort ?? null
+      }
+    }
+    return { byWorkspace, byEnv, effortByModel }
   } catch {
     return empty
   }
@@ -211,6 +226,30 @@ function persistWorkspaceModelPrefs() {
   } catch {
     /* ignore storage quota / private mode */
   }
+}
+
+function restoreModelEffort(selection, current, groups) {
+  // On the current model, an omitted effort is an explicit reset to Default.
+  if (current && current.provider === selection.provider && current.model === selection.model) return selection
+  const effort = workspaceModelPrefs.effortByModel[modelKey(selection)]
+  if (!effort) return selection
+  const group = groups?.find((g) => g.id === selection.provider)
+  const reasoning = group?.models?.find((m) => m.id === selection.model)?.reasoning
+  // The composer sends just the model. /model also sends its catalog default.
+  if (selection.reasoningEffort !== undefined && selection.reasoningEffort !== reasoning?.defaultEffort) return selection
+  return reasoning?.efforts?.some((level) => level.id === effort)
+    ? { ...selection, reasoningEffort: effort }
+    : selection
+}
+
+function rememberModelEffort(selection, previous) {
+  const { effortByModel } = workspaceModelPrefs
+  // Capture a session opened before the upgrade without reviving a cleared preference.
+  if (previous?.reasoningEffort && effortByModel[modelKey(previous)] === undefined) {
+    effortByModel[modelKey(previous)] = previous.reasoningEffort
+  }
+  effortByModel[modelKey(selection)] = selection.reasoningEffort ?? null
+  persistWorkspaceModelPrefs()
 }
 
 function selectionMatchesEnv(selection, env, groups = null) {
@@ -350,6 +389,7 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
   const store = directory?.store
   if (store === null || typeof store !== 'object' || typeof store.getSnapshot !== 'function') return
   if (store.__dshWorkbenchEnvFilter === true) return
+  if (!envFilterEnabled && directory.__dshWorkbenchSelectWrapped === true) return
   const originalGetSnapshot = store.getSnapshot.bind(store)
   const originalSubscribe = typeof store.subscribe === 'function' ? store.subscribe.bind(store) : null
   const originalSelect = typeof directory.select === 'function' ? directory.select.bind(directory) : null
@@ -462,15 +502,21 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
       const version = ++manualSelectionVersion
       manualSelectionsInFlight += 1
       try {
-        const result = await originalSelect(selection)
-        const clean = sanitizeSelection(selection)
+        const raw = originalGetSnapshot()
+        const previous = envFilterEnabled && acceptedManualChoice && !acceptedManualChoice.projected
+          ? acceptedManualChoice.selection
+          : raw.current
+        const target = restoreModelEffort(selection, previous, raw.groups)
+        const result = await originalSelect(target)
+        const clean = sanitizeSelection(target)
         if (clean !== null && result?.ok !== false && version > (acceptedManualChoice?.version ?? 0)) {
+          rememberModelEffort(clean, previous)
           acceptedManualChoice = { version, selection: clean, remembered: false, projected: false }
         }
         return result
       } finally {
         manualSelectionsInFlight -= 1
-        scheduleWorkspaceModelSync()
+        if (envFilterEnabled) scheduleWorkspaceModelSync()
       }
     }
     try {
@@ -480,6 +526,8 @@ function wrapDirectory(directory, sessionId, sessions, getWorkspaces, metaWatche
     }
   }
 
+  // Model effort memory is independent of workspace filtering and auto-sync.
+  if (!envFilterEnabled) return
   store.getSnapshot = () => {
     const raw = originalGetSnapshot()
     try {
@@ -677,15 +725,7 @@ export function installModelEnvironmentFilter(context) {
           }
         })
 
-        if (!envFilterEnabled) {
-          scope.effect(() => () => {
-            unsubVisibilitySync()
-            trackedRefs.clear()
-          })
-          return
-        }
-
-        seedPrefsFromSessionList(sessions)
+        if (envFilterEnabled) seedPrefsFromSessionList(sessions)
         const getWorkspaces = () => workspacesService ?? scope.get('workspaces')
         const original = rawResolver.directoryFor
         const hasOwnOriginal = Object.prototype.hasOwnProperty.call(rawResolver, 'directoryFor')
@@ -700,7 +740,7 @@ export function installModelEnvironmentFilter(context) {
             trackDirectory(directory)
             const already = directory.store?.__dshWorkbenchEnvFilter === true
             wrapDirectory(directory, id, sessions, getWorkspaces, metaWatchers)
-            if (!already) {
+            if (envFilterEnabled && !already) {
               try { void directory.load?.().catch?.(() => {}) } catch { /* subagent or cold session */ }
             }
           }

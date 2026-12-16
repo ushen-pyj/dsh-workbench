@@ -29,7 +29,8 @@ test('CLI prompts omit automatic instructions on fresh, resumed and cross-vendor
   const handoff = await buildDeltaPrompt(history, { ...config, handoff: { kind: 'cross-vendor-return' } })
   for (const prompt of [full, delta, handoff]) {
     assert.doesNotMatch(prompt, /policy|runtime snapshot|automatic|system-reminder|one model turn|do not ask/i)
-    for (const part of ['review this', 'notes.txt', 'image attachment', 'requested skill', '/repo', 'READ-ONLY']) {
+    assert.doesNotMatch(prompt, /Session workspace|PERMISSION MODE|\/repo/)
+    for (const part of ['review this', 'notes.txt', 'image attachment', 'requested skill']) {
       assert.ok(prompt.includes(part), part)
     }
   }
@@ -76,7 +77,14 @@ test('changing omitted snapshots keeps the native CLI thread and sends only the 
   `, resumeSessionId ?? 'fresh']
   async function run(system, input) {
     let reply = ''
-    for await (const chunk of service.stream(codex, { model: 'default', sessionId: 'session', system, messages: input })) {
+    const tools = [{ name: 'read', description: system.repeat(1300) }]
+    const context = [
+      { role: 'system', source: { kind: 'system-prompt' }, content: system },
+      { role: 'user', source: { kind: 'system-prompt' }, content: system },
+      { role: 'user', source: { kind: 'agent-instructions' }, content: system },
+      { role: 'user', source: { kind: 'skill-catalog', entries: [{ name: 'audit', description: system }] }, content: system },
+    ]
+    for await (const chunk of service.stream(codex, { model: 'default', sessionId: 'session', system, tools, messages: [...context, ...input] })) {
       if (chunk.type === 'text-delta') reply += chunk.text
       if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop', chunk.reason.failure?.message)
     }
@@ -85,14 +93,12 @@ test('changing omitted snapshots keeps the native CLI thread and sends only the 
   const request = { role: 'user', content: 'first request' }
   const first = await run('original policy', [request, messages[2]])
   assert.equal(first.resume, 'fresh')
-  assert.match(first.prompt, /first request/)
-  assert.doesNotMatch(first.prompt, /snapshot|policy/)
+  assert.equal(first.prompt, request.content)
   const next = await run('new policy', [
     request, { ...messages[2], content: 'updated snapshot' },
     { role: 'assistant', content: JSON.stringify(first) },
     { role: 'user', content: 'next request' }, { role: 'user', content: reminder },
   ])
   assert.equal(next.resume, 'thread-1')
-  assert.match(next.prompt, /next request/)
-  assert.doesNotMatch(next.prompt, /first request|snapshot|policy|reminder/)
+  assert.equal(next.prompt, 'next request')
 })

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { nativeMessages } from './native-input.js'
 import { DEFAULT_MAX_PROMPT_CHARS } from './constants.js'
 
 /** Normalize text for stable hashing (LF line endings, trimmed). */
@@ -50,24 +51,24 @@ export function hashMessages(messages) {
         if (block.type === 'text') {
           canonicalBlocks.push(['text', String(block.text ?? '').replace(/\r\n/g, '\n')])
         } else if (block.type === 'tool-call') {
-          canonicalBlocks.push(['tool-call', String(block.name ?? ''), String(block.arguments ?? '')])
+          canonicalBlocks.push(['tool-call', block.id, String(block.name ?? ''), String(block.arguments ?? '')])
         } else if (block.type === 'image') {
           const att = block.attachment ?? {}
-          canonicalBlocks.push(['image', String(att.id ?? att.path ?? att.name ?? att.mediaType ?? '')])
+          canonicalBlocks.push(['image', String(att.attachmentId ?? att.id ?? att.path ?? att.name ?? att.mediaType ?? '')])
         } else if (block.type === 'file') {
           const att = block.attachment ?? {}
-          canonicalBlocks.push(['file', String(att.id ?? att.path ?? att.name ?? '')])
+          canonicalBlocks.push(['file', String(att.attachmentId ?? att.id ?? att.path ?? att.name ?? '')])
         }
       }
     }
-    hash.update(JSON.stringify([role, canonicalBlocks]) + '\n', 'utf8')
+    hash.update(JSON.stringify([role, message.source?.kind, message.source?.name, message.toolCallId, message.isError, canonicalBlocks]) + '\n', 'utf8')
   }
   return hash.digest('hex')
 }
 
 // DSH stores automatic context alongside real user messages. Keep the original
 // session immutable, including user-authored examples that quote reminder tags.
-const automaticSources = new Set(['runtime-context', 'skill-catalog', 'agent-instructions', 'time-context', 'latest-reminder'])
+const automaticSources = new Set(['runtime-context', 'skill-catalog', 'agent-instructions', 'system-prompt', 'time-context', 'latest-reminder'])
 
 function isReminder(text) {
   if (typeof text !== 'string') return false
@@ -75,12 +76,17 @@ function isReminder(text) {
   return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
 }
 
-export function selectCliMessages(messages, includeSystemPrompt = false) {
+export function selectCliMessages(messages, includeSystemPrompt = false, sessionInstructions = false) {
   if (!Array.isArray(messages)) return []
   if (includeSystemPrompt) return messages
   const selected = []
   for (const message of messages) {
-    if (!message || message.role === 'system' || message.role === 'developer') continue
+    if (!message) continue
+    if (sessionInstructions && (message.source?.kind === 'agent-instructions' || message.source?.kind === 'system-prompt')) {
+      selected.push(message)
+      continue
+    }
+    if (message.role === 'system' || message.role === 'developer') continue
     const kind = message.source?.kind
     if (message.role === 'user' && kind !== 'user' && kind !== 'skill-invocation') {
       if (automaticSources.has(kind)) continue
@@ -156,7 +162,7 @@ export function blocksToText(blocks, { images, imageSlots, preserveToolLedger = 
         parts.push(String(block.text ?? ''))
         break
       case 'tool-call':
-        parts.push(`[assistant called tool "${block.name}" with ${String(block.arguments ?? '').slice(0, 2000)}]`)
+        parts.push(`[assistant called tool "${block.name}"${block.id ? ` (${block.id})` : ''} with ${String(block.arguments ?? '').slice(0, 2000)}]`)
         break
       case 'image':
         // A provider that cannot read images still gets a marker, so the model
@@ -231,14 +237,16 @@ export async function saveImageToDisk(attachments, ref, dir, index) {
   const extension = IMAGE_EXTENSIONS[ref?.mediaType] ?? 'png'
   const file = join(dir, `image-${index}.${extension}`)
   try {
-    const hostPath = attachments !== undefined && typeof attachments.imageHostPath === 'function'
+    const hostPath = typeof attachments?.imageHostPath === 'function'
       ? attachments.imageHostPath(ref)
       : undefined
     if (typeof hostPath === 'string' && hostPath !== '' && existsSync(hostPath)) {
       copyFileSync(hostPath, file)
       return file
     }
-    if (attachments !== undefined && typeof attachments.readImage === 'function') {
+  } catch { /* a backing path may be inaccessible even if the store can read it */ }
+  try {
+    if (typeof attachments?.readImage === 'function') {
       const stored = await attachments.readImage(ref)
       if (stored?.data !== undefined && stored.data !== null) {
         writeFileSync(file, stored.data)
@@ -279,7 +287,7 @@ export function trimTranscriptEntries(entries, budget) {
 
   const lastIndex = entries.length - 1
   const lastEntry = entries[lastIndex]
-  if (lastEntry.text.length >= budget) {
+  if (lastEntry.text.length + 120 >= budget) {
     return sliceOversizedText(lastEntry.text, budget)
   }
 
@@ -360,7 +368,7 @@ export function formatHandoffSection(handoff) {
 }
 
 /** Persist queued image slots to disk, substitute inline markers in entries, and return the `### IMAGES` section if any. */
-export async function materializeImageSlots(entries, imageSlots, { images, tempDir, attachments, savedImages, translatePath }) {
+export async function materializeImageSlots(entries, imageSlots, { images, tempDir, attachments, savedImages, translatePath, native }) {
   if (images !== true || imageSlots.length === 0 || tempDir === undefined) {
     return null
   }
@@ -371,7 +379,13 @@ export async function materializeImageSlots(entries, imageSlots, { images, tempD
     if (rawFile !== undefined) {
       const displayFile = typeof translatePath === 'function' ? translatePath(rawFile) : rawFile
       saved.push(displayFile)
-      replacements.set(slot.token, `[Attached image #${slot.index}: ${displayFile}]`)
+      const marker = `[Attached image #${slot.index}: ${displayFile}]`
+      native?.images.push({
+        marker, hostPath: rawFile, path: displayFile,
+        name: slot.attachment.name || 'image-' + slot.index,
+        mimeType: slot.attachment.mediaType ?? 'image/png',
+      })
+      replacements.set(slot.token, marker)
     } else {
       replacements.set(slot.token, `[image attachment #${slot.index} unavailable]`)
     }
@@ -382,7 +396,7 @@ export async function materializeImageSlots(entries, imageSlots, { images, tempD
     }
   }
   if (Array.isArray(savedImages)) savedImages.push(...saved)
-  if (saved.length === 0) return null
+  if (native || saved.length === 0) return null
   return [
     `### IMAGES (${saved.length})`,
     'The user attached these image files to the conversation (also referenced inline at each turn). Open each one with',
@@ -392,7 +406,7 @@ export async function materializeImageSlots(entries, imageSlots, { images, tempD
 }
 
 /** Format a list of DSH messages into transcript entries, collecting image slots when `images === true`. */
-export function formatTranscriptEntries(messages, { includeSystemPrompt, images, imageSlots, preserveToolLedger }) {
+export function formatTranscriptEntries(messages, { includeSystemPrompt, images, imageSlots, preserveToolLedger, simple = false }) {
   const entries = []
   for (const message of messages ?? []) {
     if (message === null || typeof message !== 'object') continue
@@ -400,7 +414,7 @@ export function formatTranscriptEntries(messages, { includeSystemPrompt, images,
       imageSlots: images === true ? imageSlots : undefined,
       preserveToolLedger,
     }
-    if (message.role === 'system' || message.role === 'developer') {
+    if (message.role === 'system' || message.role === 'developer' || (includeSystemPrompt && message.source?.kind === 'agent-instructions')) {
       if (!includeSystemPrompt) continue
       const text = blocksToText(message.content, blockOpts)
       if (text !== '') entries.push({ role: 'system', text: `### SYSTEM\n${text}` })
@@ -408,7 +422,7 @@ export function formatTranscriptEntries(messages, { includeSystemPrompt, images,
     }
     if (message.role === 'user') {
       const text = blocksToText(message.content, blockOpts)
-      if (text !== '') entries.push({ role: 'user', text: `### USER\n${text}` })
+      if (text !== '') entries.push({ role: 'user', skill: message.source?.kind === 'skill-invocation', text: simple ? text : `### USER\n${text}` })
       continue
     }
     if (message.role === 'assistant') {
@@ -418,7 +432,9 @@ export function formatTranscriptEntries(messages, { includeSystemPrompt, images,
     }
     if (message.role === 'tool') {
       const text = blocksToText(message.content, blockOpts)
-      if (text !== '') entries.push({ role: 'tool', text: `### TOOL RESULT\n${text}` })
+      const id = message.toolCallId ?? message.source?.callId
+      const label = message.isError ? 'TOOL ERROR' : 'TOOL RESULT'
+      entries.push({ role: 'tool', text: `### ${label}${id ? ' ' + id : ''}\n${text || '[empty result]'}` })
     }
   }
   return entries
@@ -443,162 +459,115 @@ export function formatPermissionSection(permissionMode) {
   return null
 }
 
-/**
- * Build the full prompt string a vendor CLI receives for a fresh session or
- * cross-vendor handoff rebuild.
- *
- * A vendor CLI runs its own agent loop. Only opt-in requests receive Harness
- * workflow guidance alongside the transcript.
- */
-export async function buildPrompt(options, {
-  cwd,
-  includeSystemPrompt,
-  maxPromptChars,
-  attachments,
-  images,
-  tempDir,
-  translatePath = null,
-  permissionMode = null,
-  savedImages = null,
-  preserveToolLedger = true,
-  handoff = null,
-}) {
-  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
-  const imageSlots = []
-  const entries = formatTranscriptEntries(selectCliMessages(options.messages, includeSystemPrompt), {
-    includeSystemPrompt,
-    images,
-    imageSlots,
-    preserveToolLedger,
-  })
-  const imageSection = await materializeImageSlots(entries, imageSlots, {
-    images,
-    tempDir,
-    attachments,
-    savedImages,
-    translatePath,
-  })
-
-  const prefixSections = []
-  const systemText = typeof options.system === 'string' ? options.system.trim() : ''
-  if (includeSystemPrompt && systemText !== '') {
-    const sysCap = Math.max(4000, Math.floor(limit * 0.25))
-    const boundedSystem = systemText.length > sysCap ? sliceOversizedText(systemText, sysCap) : systemText
-    prefixSections.push(`<harness_system_prompt>\n${boundedSystem}\n</harness_system_prompt>`)
+// Budget the latest user messages and their skill injections as one unit.
+// Large instructions remain readable for the lifetime of this CLI request.
+function budgetNativeTurn(entries, budget, { native, tempDir, translatePath }) {
+  const start = entries.findLastIndex((e) => e.role === 'assistant' || e.role === 'tool') + 1
+  const current = entries.slice(start)
+  if (!current.some((entry) => entry.role === 'user')) return entries
+  const combined = () => current.map((entry) => entry.text).join('\n\n')
+  if (tempDir && combined().length > budget) {
+    const spill = (name, text) => {
+      const hostPath = join(tempDir, name)
+      writeFileSync(hostPath, text, { mode: 0o600 })
+      const path = translatePath ? translatePath(hostPath) : hostPath
+      const marker = 'Read the full ' + name + ' before answering: ' + JSON.stringify(path)
+      native.files.push({ name, path, marker })
+      return marker
+    }
+    let index = 0
+    for (const entry of current) {
+      if (entry.skill && combined().length > budget) {
+        entry.text = spill('skill-' + (++index) + '.md', entry.text)
+      }
+    }
+    if (combined().length > budget) {
+      const full = combined()
+      const ref = spill('request.md', full)
+      if (budget < ref.length) throw new Error('maxPromptChars is too small for the request file path.')
+      // Preserve the native attachments even when the corresponding marker
+      // sits in the omitted middle. The complete text is also in request.md.
+      let preview = full
+      const kept = [ref]
+      let remaining = budget - ref.length
+      for (const { marker } of [...native.images, ...native.files]) {
+        if (!preview.includes(marker) || marker.length + 2 > remaining) continue
+        kept.push(marker)
+        remaining -= marker.length + 2
+        preview = preview.replaceAll(marker, '')
+      }
+      kept.push(sliceOversizedText(preview, Math.max(0, remaining - 2)))
+      return [{ role: 'user', text: kept.filter(Boolean).join('\n\n') }]
+    }
   }
-  const handoffSection = formatHandoffSection(handoff)
-  if (handoffSection !== null) prefixSections.push(handoffSection)
+  return [...entries.slice(0, start), { role: 'user', text: combined() }]
+}
 
-  const suffixSections = []
-  if (imageSection !== null) suffixSections.push(imageSection)
-  const permSection = formatPermissionSection(permissionMode)
-  if (permSection !== null) suffixSections.push(permSection)
+async function composePrompt(options, config, delta) {
+  const { cwd, includeSystemPrompt, maxPromptChars, images, preserveToolLedger = true,
+    permissionMode, handoff = null, native, skillCatalog } = config
+  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
+  const list = selectCliMessages(options.messages, includeSystemPrompt, config.sessionInstructions)
+  const simple = !handoff && list.every((m) => m?.role === 'user')
+  const imageSlots = []
+  let entries = formatTranscriptEntries(native ? await nativeMessages(list, config) : list, {
+    includeSystemPrompt: includeSystemPrompt || config.sessionInstructions, images, imageSlots, preserveToolLedger, simple,
+  })
+  const imageSection = await materializeImageSlots(entries, imageSlots, config)
+
+  const prefix = []
+  const system = typeof options.system === 'string' ? options.system.trim() : ''
+  if (!delta && includeSystemPrompt && system) {
+    const cap = Math.floor(limit * 0.25)
+    prefix.push('<harness_system_prompt>\n' + sliceOversizedText(system, cap) + '\n</harness_system_prompt>')
+  }
+  if (!delta && skillCatalog) {
+    const cap = Math.min(16000, Math.floor(limit * 0.15))
+    if (cap > 120) {
+      const catalog = skillCatalog.length > cap ? skillCatalog.slice(0, skillCatalog.lastIndexOf('\n', cap)) : skillCatalog
+      if (catalog.includes('\n')) prefix.push(catalog)
+    }
+  }
+  const notice = formatHandoffSection(handoff)
+  if (notice) prefix.push(notice)
+
+  // The CLI already receives cwd and sandbox policy via its native transport.
+  const suffix = [imageSection, config.toolInstructions].filter(Boolean)
   if (includeSystemPrompt) {
-    suffixSections.push([
-      'DeepSeek Harness is routing one model turn to you.',
-      `Session workspace: ${cwd}`,
+    const permission = formatPermissionSection(permissionMode)
+    if (permission) suffix.push(permission)
+    suffix.push([
+      delta ? 'DeepSeek Harness is continuing this session with one model turn.' : 'DeepSeek Harness is routing one model turn to you.',
+      'Session workspace: ' + cwd,
       'Reply with the assistant message for this session, in the language of the last USER message.',
       'Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.',
       'If the request needs file edits or commands, do them in the session workspace.',
     ].join('\n'))
-  } else if (cwd) {
-    suffixSections.push(`Session workspace: ${cwd}`)
   }
 
-  const overheadChars = [...prefixSections, ...suffixSections].join('\n\n').length + 4
-  const transcriptBudget = Math.max(1000, limit - overheadChars)
-  const transcriptText = trimTranscriptEntries(entries, transcriptBudget)
-
-  const sections = [...prefixSections]
-  if (transcriptText !== '') sections.push(transcriptText)
-  sections.push(...suffixSections)
-  const prompt = sections.join('\n\n')
-  return prompt.length > limit ? sliceOversizedText(prompt, limit) : prompt
-}
-
-/**
- * Build an incremental delta prompt for resuming an existing native CLI session.
- *
- * For pure same-vendor turns, sends only the new user turn (plus any newly
- * attached images). For cross-vendor round-trips (`A -> B -> A`), includes a
- * concise handoff header and the intervening turns handled by vendor B.
- */
-export async function buildDeltaPrompt(deltaMessages, {
-  cwd,
-  includeSystemPrompt,
-  maxPromptChars,
-  attachments,
-  images,
-  tempDir,
-  translatePath = null,
-  permissionMode = null,
-  savedImages = null,
-  preserveToolLedger = true,
-  handoff = null,
-}) {
-  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
-  const list = selectCliMessages(deltaMessages, includeSystemPrompt)
-  const hasInterveningTurns = handoff !== null || list.some((m) => m?.role === 'assistant' || m?.role === 'tool')
-  const imageSlots = []
-  let entries
-
-  if (hasInterveningTurns) {
-    entries = formatTranscriptEntries(list, {
-      includeSystemPrompt,
-      images,
-      imageSlots,
-      preserveToolLedger,
-    })
-  } else {
-    // Pure same-vendor continuation: avoid redundant `### USER` scaffolding when
-    // only user message(s) arrived since the last native turn.
-    entries = []
-    for (const message of list) {
-      if (message === null || typeof message !== 'object') continue
-      if ((message.role === 'system' || message.role === 'developer') && !includeSystemPrompt) continue
-      const text = blocksToText(message.content, {
-        imageSlots: images === true ? imageSlots : undefined,
-        preserveToolLedger,
-      })
-      if (text !== '') entries.push({ role: message.role, text })
+  const overhead = [...prefix, ...suffix].reduce((sum, section) => sum + section.length + 2, 0)
+  if (config.toolInstructions && overhead >= limit) throw new Error('maxPromptChars is too small for tool and permission instructions.')
+  const budget = Math.max(0, limit - overhead)
+  if (native) entries = budgetNativeTurn(entries, budget, config)
+  const body = trimTranscriptEntries(entries, budget)
+  let prompt = [...prefix, body, ...suffix].filter(Boolean).join('\n\n')
+  if (native) {
+    native.images = native.images.filter((image) => prompt.includes(image.marker))
+    if (config.savedImages) config.savedImages.splice(0, config.savedImages.length, ...native.images.map((i) => i.path))
+    // Both Codex transports attach images separately (-i or localImage).
+    if (native.provider === 'codex' && native.images.length) {
+      for (const image of native.images) prompt = prompt.replace(image.marker, '')
+      prompt = prompt.trim()
     }
   }
+  return sliceOversizedText(prompt, limit)
+}
 
-  const imageSection = await materializeImageSlots(entries, imageSlots, {
-    images,
-    tempDir,
-    attachments,
-    savedImages,
-    translatePath,
-  })
+export function buildPrompt(options, config) {
+  return composePrompt(options, config, false)
+}
 
-  const prefixSections = []
-  const handoffSection = formatHandoffSection(handoff)
-  if (handoffSection !== null) prefixSections.push(handoffSection)
-
-  const suffixSections = []
-  if (imageSection !== null) suffixSections.push(imageSection)
-  const permSection = formatPermissionSection(permissionMode)
-  if (permSection !== null) suffixSections.push(permSection)
-  if (includeSystemPrompt) {
-    suffixSections.push([
-      'DeepSeek Harness is continuing this session with one model turn.',
-      `Session workspace: ${cwd}`,
-      'Reply with the assistant message for this session, in the language of the latest user request.',
-      'Do not echo headers or transcripts, and do not ask interactive follow-up questions.',
-    ].join('\n'))
-  } else if (cwd) {
-    suffixSections.push(`Session workspace: ${cwd}`)
-  }
-
-  const overheadChars = [...prefixSections, ...suffixSections].join('\n\n').length + 4
-  const bodyBudget = Math.max(1000, limit - overheadChars)
-  const bodyText = trimTranscriptEntries(entries, bodyBudget)
-
-  const sections = [...prefixSections]
-  if (bodyText !== '') sections.push(bodyText)
-  sections.push(...suffixSections)
-  const prompt = sections.join('\n\n')
-  return prompt.length > limit ? sliceOversizedText(prompt, limit) : prompt
+export function buildDeltaPrompt(messages, config) {
+  return composePrompt({ messages }, config, true)
 }
 

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DEFAULT_ACP_IDLE_TTL_MS, DEFAULT_MAX_ACP_POOL_SIZE } from './constants.js'
 import { describeAcpToolCall, describeToolOutput } from './tool-summary.js'
 import { isDefaultModel, spawnDescriptor } from './process.js'
+import { acpContent } from './native-input.js'
 
 /**
  * Where the Antigravity CLI keeps its per-conversation brain directory. It is
@@ -200,7 +201,27 @@ export function createAcpSession({
   let buffer = ''
   let nextId = 1
   let sessionReady = false
+  let promptCapabilities = {}
   let conversationId = null
+  let commands = []
+  let inspector
+  const children = new Map()
+  function childUpdate(parent, update) {
+    const id = update.sessionId
+    if (!id || typeof id !== 'string' || id === conversationId || id === parent) return
+    const prior = children.get(id)
+    if (prior ? prior.parent !== parent : children.size >= 128) return
+    const info = { ...prior, ...update, parent }
+    children.set(id, info)
+    inspector?.record('agent:' + id, info.title || id, info, info.state?.state ?? 'unknown')
+  }
+  function publishCommands(update) {
+    commands = (Array.isArray(update.availableCommands) ? update.availableCommands : [])
+      .filter(c => typeof c?.name === 'string' && /^[\w.:-]{1,100}$/.test(c.name))
+      .slice(0, 512).map(c => ({ name: c.name, description: String(c.description ?? '').slice(0, 500),
+        hint: String(c.input?.hint ?? '').slice(0, 200) }))
+    inspector?.update({ commands })
+  }
   let currentModelId = null
   let currentModeId = null
   let availableModes = []
@@ -226,6 +247,8 @@ export function createAcpSession({
   const notifyClosed = () => {
     if (closedNotified) return
     closedNotified = true
+    inspector?.update({ commands: [] })
+    inspector = undefined
     if (typeof onClosed === 'function') {
       try { onClosed(session) } catch { /* ignore */ }
     }
@@ -262,7 +285,11 @@ export function createAcpSession({
         buffer = buffer.slice(index + 1)
         if (line === '') continue
         try {
-          inbox.push(JSON.parse(line))
+          const msg = JSON.parse(line)
+          if (msg?.method === 'session/update' && msg.params?.update?.sessionUpdate === 'available_commands_update' &&
+              conversationId && msg.params.sessionId === conversationId) {
+            publishCommands(msg.params.update)
+          } else inbox.push(msg)
         } catch {
           /* a non-JSON line on the protocol stream is not fatal */
         }
@@ -324,6 +351,7 @@ export function createAcpSession({
   }
 
   const session = {
+    get commands() { return commands },
     get conversationId() { return conversationId },
     get currentModelId() { return currentModelId },
     get busy() { return busy },
@@ -346,6 +374,12 @@ export function createAcpSession({
     destroy,
     async *runTurn({
       prompt,
+      native,
+      approve,
+      activity,
+      ask,
+      nativeCommand,
+      onSubmitted,
       model = null,
       timeoutMs,
       signal,
@@ -381,6 +415,7 @@ export function createAcpSession({
       let setupQueue = []
       let promptId = null
       let usage
+      const permissionScope = new AbortController()
       let done = false
       let failure
       let timedOut = false
@@ -420,7 +455,14 @@ export function createAcpSession({
           return
         }
         activeSetup = null
-        promptId = request('session/prompt', { sessionId: conversationId, prompt: [{ type: 'text', text: prompt }] })
+        if (nativeCommand && !commands.some(c => '/' + c.name === nativeCommand.split(' ')[0])) {
+          failure = { message: 'CLI command no longer available', code: 'CLI_COMMAND' }
+          done = true
+          return
+        }
+        const content = native ? acpContent(prompt, native, cwd, promptCapabilities) : [{ type: 'text', text: prompt }]
+        onSubmitted?.()
+        promptId = request('session/prompt', { sessionId: conversationId, prompt: content })
       }
 
       const onAbort = () => {
@@ -440,6 +482,16 @@ export function createAcpSession({
         if (typeof timer.unref === 'function') timer.unref()
       }
 
+      inspector = activity
+      activity?.update({ commands })
+      for (const info of children.values()) childUpdate(info.parent, info)
+      activity?.bindCancel(id => {
+        const child = children.get(id)
+        if (done || destroyed || !child?.capabilities?.cancel || !['running', 'requires_action'].includes(child.state?.state)) {
+          throw Error('Cannot cancel this agent')
+        }
+        write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: id } })
+      })
       if (!aborted) {
         if (startedAlreadyReady) {
           queueModelAndMode()
@@ -447,33 +499,82 @@ export function createAcpSession({
         } else {
           initId = request('initialize', {
             protocolVersion: 1,
-            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
+              ...(activity ? { subagents: {} } : {}) },
           })
         }
       }
 
       try {
-        while (!aborted && !timedOut) {
+        while (!done && !aborted && !timedOut) {
           if ((closed !== null || destroyed) && inbox.length === 0) break
           const out = []
           while (inbox.length > 0) {
             const message = inbox.shift()
             if (message.method === 'session/request_permission') {
-              const options = Array.isArray(message.params?.options) ? message.params.options : []
-              const allow = options.find((option) => option?.kind === 'allow_once' || option?.kind === 'allow_always')
-                ?? options.find((option) => typeof option?.optionId === 'string' && /allow|approve|proceed/i.test(option.optionId))
-                ?? options[0]
-              // Read-only: the CLI asked for something it may not do in this mode.
-              const reject = permissionMode === 'read-only'
-                ? (options.find((option) => option?.kind === 'reject_once' || option?.kind === 'reject_always')
-                  ?? options.find((option) => typeof option?.optionId === 'string' && /reject|deny/i.test(option.optionId)))
-                : undefined
-              const chosen = reject ?? allow
-              write({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'selected', optionId: chosen?.optionId } } })
+              const child = children.get(message.params?.sessionId)
+              const related = promptId !== null && (!message.params?.sessionId || message.params.sessionId === conversationId || !!child)
+              const choices = (Array.isArray(message.params?.options) ? message.params.options : [])
+                .filter(c => typeof c?.optionId === 'string' && ['allow_once', 'reject_once', 'allow_always', 'reject_always'].includes(c.kind))
+              const allow = choices.find((choice) => choice.kind === 'allow_once')
+              const reject = choices.find((choice) => choice.kind === 'reject_once')
+              const tool = message.params?.toolCall ?? {}
+              if (related) activity?.record('approval:' + message.id, tool.title ?? 'ACP',
+                { options: choices.map(c => ({ name: c.name, kind: c.kind })), input: tool.rawInput ?? tool.locations }, 'DSH')
+              const select = chosen => {
+                if (permissionScope.signal.aborted || destroyed || done) return
+                const outcome = chosen?.optionId ? { outcome: 'selected', optionId: chosen.optionId } : { outcome: 'cancelled' }
+                write({ jsonrpc: '2.0', id: message.id, result: { outcome } })
+              }
+              const respond = granted => select(granted === true ? allow : reject)
+              if (!related || permissionMode === 'read-only' || !approve) respond(false)
+              else if (permissionMode === 'danger-full-access' && ask && choices.some(c => c.kind.endsWith('_always'))) {
+                // Never translate an allowed-once DSH grant into a saved rule.
+                // In unrestricted sessions the user can explicitly choose a vendor scope.
+                const options = choices.map((c, i) => ({ label: (i + 1) + ' · ' + c.kind, description: String(c.name ?? '') }))
+                const question = [tool.title ?? tool.kind, JSON.stringify(tool.rawInput ?? tool.locations)].join('\n')
+                Promise.resolve().then(() => ask([{ header: 'ACP · '+ (child?.title ?? conversationId),
+                  question, isOther: false, options }], permissionScope.signal)).then(values => {
+                  select(choices[options.findIndex(o => o.label === values?.[0]?.[0])] ?? reject)
+                }).catch(() => respond(false))
+              }
+              else if (!allow) respond(false)
+              else {
+                const input = tool.rawInput ?? tool.locations
+                const details = child ? { agent: child.sessionId, cwd: child.cwd, input } : input
+                Promise.resolve().then(() => approve(tool.title || tool.kind || 'tool', details, permissionScope.signal))
+                  .then(respond, () => respond(false))
+              }
               continue
             }
             if (message.method === 'session/update') {
+              const owner = message.params?.sessionId ?? conversationId
+              if (owner !== conversationId && !children.has(owner)) continue
               const update = message.params?.update ?? {}
+              if (update.sessionUpdate === 'subagent_update') {
+                childUpdate(owner, update)
+                continue
+              }
+              if (owner !== conversationId || ['session_message', 'session_message_chunk'].includes(update.sessionUpdate)) {
+                const label = children.get(owner)?.title || owner
+                const body = update.content?.text ?? JSON.stringify(update) + '\n'
+                activity?.record('child-output:' + owner, label, body, update.sessionUpdate, true)
+                lastActivity = Date.now()
+                continue
+              }
+              if (update.sessionUpdate === 'available_commands_update') publishCommands(update)
+              if (update.sessionUpdate === 'plan') activity?.update({ plan: update.entries })
+              if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+                const detail = { input: update.rawInput, output: update.rawOutput, content: update.content, locations: update.locations }
+                const value = Object.values(detail).some(v => v != null) ? JSON.stringify(detail) + '\n' : undefined
+                activity?.record(update.toolCallId, update.title ?? update.kind, value, update.status, true)
+              }
+              if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type !== 'text' && update.content?.type) {
+                activity?.record('media:' + update.content.type, update.content.type, JSON.stringify(update.content) + '\n', null, true)
+              }
+              if (['config_option_update', 'current_mode_update', 'session_info_update'].includes(update.sessionUpdate)) {
+                activity?.record(update.sessionUpdate, update.sessionUpdate, update)
+              }
               if (update.sessionUpdate === 'agent_message_chunk') {
                 const text = typeof update.content?.text === 'string' ? update.content.text : ''
                 if (text !== '') {
@@ -520,10 +621,10 @@ export function createAcpSession({
                 if (message.error !== undefined) {
                   // On a reused session, a rejected `session/set_model` fails before
                   // prompt dispatch so the caller can respawn cleanly with the new model.
-                  if (startedAlreadyReady && finishedStep?.kind === 'set_model') {
+                  if (finishedStep?.kind === 'set_mode' || finishedStep?.kind === 'set_model') {
                     failure = {
-                      message: `${binPath} ACP rejected model switch: ${message.error.message ?? JSON.stringify(message.error)}`,
-                      code: 'ACP_MODEL_SWITCH_FAILED',
+                      message: `${binPath} ACP rejected ${finishedStep.method}: ${message.error.message ?? JSON.stringify(message.error)}`,
+                      code: startedAlreadyReady ? 'ACP_MODEL_SWITCH_FAILED' : 'ACP_FAILED',
                     }
                     done = true
                     continue
@@ -545,6 +646,7 @@ export function createAcpSession({
               }
               if (message.id === initId) {
                 initId = null
+                promptCapabilities = message.result?.agentCapabilities?.promptCapabilities ?? {}
                 if (acpAuth === true) {
                   const methods = new Set((message.result?.authMethods ?? []).map((m) => m?.id).filter(Boolean))
                   const methodId = env?.XAI_API_KEY && methods.has('xai.api_key')
@@ -640,6 +742,8 @@ export function createAcpSession({
           }
         }
       } finally {
+        activity?.bindCancel(undefined)
+        permissionScope.abort()
         if (timer !== undefined) clearTimeout(timer)
         if (signal !== undefined) signal.removeEventListener('abort', onAbort)
         busy = false

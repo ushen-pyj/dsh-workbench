@@ -25,8 +25,9 @@ import {
   readCodexConfigFastMode,
 } from './parsers.js'
 import { envWithDiscoveredPath, isDefaultModel, pathDirs } from './process.js'
-import { buildProviders, quickDetect } from './providers.js'
+import { buildProviders, claudeFastModel, quickDetect } from './providers.js'
 import { createSessionContinuityStore } from './session-continuity.js'
+import { createTerminalBindings } from './terminal-session.js'
 import {
   readModelCache,
   readState,
@@ -222,28 +223,22 @@ export function createRuntimeContext(ctx, config) {
   }
 
   /**
-   * The Session's current DSH permission mode, or null when the composition
-   * exposes none.
+   * Use the resolved DSH policy. An unavailable policy must never grant write access.
    *
    * A vendor CLI runs its own tools, so the Harness sandbox never wraps them.
    * The closest faithful translation is to hand the mode to the CLI's own
    * sandbox/permission switches (see each provider's `args`).
    */
   function permissionModeOf(options) {
-    if (cfg.respectPermissionPresets === false) return null
+    if (cfg.respectPermissionPresets === false) return 'danger-full-access'
     try {
-      const sessions = ctx.get('sessions')
-      const session = options?.sessionId !== undefined && sessions !== undefined
-        ? sessions.get(options.sessionId)
-        : undefined
-      if (session === undefined) return null
+      const session = options?.sessionId && ctx.get('sessions')?.get(options.sessionId)
+      if (!session) return 'read-only'
       const policy = ctx.get('sandboxPolicy')
-      const own = policy?.overrideOf?.(session)
-      if (typeof own === 'string' && own !== '') return own
-      const fallback = policy?.defaultMode
-      return typeof fallback === 'string' && fallback !== '' ? fallback : null
+      return effectiveSandboxMode(policy?.resolve?.({ session })?.mode
+        ?? policy?.overrideOf?.(session) ?? policy?.defaultMode)
     } catch {
-      return null
+      return 'read-only'
     }
   }
 
@@ -266,7 +261,9 @@ export function createRuntimeContext(ctx, config) {
       if (Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
         item.contextWindow = model.contextWindow
       }
-      if (model.fastTier !== undefined) {
+      if (provider.id === 'claude' && !claudeFastModel(model.id)) {
+        item.fastTier = null
+      } else if (model.fastTier !== undefined) {
         item.fastTier = model.fastTier
       }
       out.push(item)
@@ -325,6 +322,10 @@ export function createRuntimeContext(ctx, config) {
     if (provider.supportsFastMode !== true) return undefined
     const route = distro !== null ? wslRouteFor(distro, provider.id) : provider.route
     const enabled = effectiveFastMode(provider, distro)
+    if (provider.id === 'claude') {
+      if (!claudeFastModel(modelId)) return undefined
+      return enabled ? 'fast' : (state.fastMode?.[route] === false ? 'default' : undefined)
+    }
     const models = distro !== null
       ? wslAvailableModelsOf(distro, provider)
       : availableModelsOf(provider)
@@ -408,7 +409,7 @@ export function createRuntimeContext(ctx, config) {
     const efforts = Array.isArray(match?.reasoningEfforts) && match.reasoningEfforts.length > 0
       ? match.reasoningEfforts
       : (Array.isArray(provider.reasoningEfforts) ? provider.reasoningEfforts : [])
-    if (efforts.length > 0) {
+    if (efforts.length > 0 && !(provider.id === 'claude' && /haiku/i.test(modelId))) {
       const defaultEffort = typeof match?.defaultReasoningEffort === 'string' && efforts.includes(match.defaultReasoningEffort)
         ? match.defaultReasoningEffort
         : undefined
@@ -584,6 +585,9 @@ export function createRuntimeContext(ctx, config) {
     hiddenModelsOf,
     isModelHidden,
     includeSystemPrompt,
+    includeSkillCatalog: cfg.includeSkillCatalog === true,
+    includeSessionInstructions: cfg.includeSessionInstructions === true,
+    harnessToolsEnabled: cfg.harnessTools === true,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,
     preserveToolLedger,
@@ -597,6 +601,7 @@ export function createRuntimeContext(ctx, config) {
     thoughtRoot,
     acpPool,
     sessionStore,
+    terminalBindings: createTerminalBindings(stateFile),
     probeCache,
     advertisedCache,
     inFlightActions,

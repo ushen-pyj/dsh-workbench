@@ -43,7 +43,7 @@ function installEnvFilter(resolver, sessions, storage = new Map()) {
   })
 }
 
-function runEnvFilterScenario(cwd) {
+function runEnvFilterScenario(cwd, storage) {
   const baseGroups = () => [
     { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-flash' }] },
     { id: 'dsh-workbench-codex', name: 'Codex (CLI)', models: [{ id: 'gpt-win' }] },
@@ -62,7 +62,7 @@ function runEnvFilterScenario(cwd) {
   const resolver = { directoryFor: () => ({ store }) }
   const sessions = { list: { getSnapshot: () => ({ byId: { s1: { cwd } } }) } }
 
-  installEnvFilter(resolver, sessions)
+  installEnvFilter(resolver, sessions, storage)
 
   const dir = resolver.directoryFor('s1')
   const first = dir.store.getSnapshot()
@@ -84,6 +84,112 @@ test('model environment filter scopes Windows workspaces to local + DeepSeek gro
 test('model environment filter scopes WSL workspaces to matching distro + DeepSeek groups', () => {
   const groups = runEnvFilterScenario('\\\\wsl.localhost\\Ubuntu\\home\\ushen\\proj')
   assert.deepEqual(groups, ['deepseek-account', 'dsh-workbench-wsl-ubuntu-codex'])
+})
+
+const modelA = { provider: 'dsh-workbench-codex', model: 'a' }
+const modelB = { provider: modelA.provider, model: 'b' }
+const otherB = { provider: 'other-provider', model: 'b' }
+
+function modelPicker({ storage = new Map(), current = modelB, cwd = 'D:\\work', levels = ['low', 'medium', 'high'] } = {}) {
+  const efforts = levels.map(id => ({ id }))
+  const groups = [
+    { id: modelA.provider, models: [
+      { id: modelA.model, reasoning: { efforts, defaultEffort: 'medium' } },
+      { id: modelB.model, reasoning: { efforts } },
+    ] },
+    { id: otherB.provider, models: [{ id: otherB.model, reasoning: { efforts } }] },
+  ]
+  let raw = { current, groups, status: 'ready', pending: null }
+  let accept = true
+  const calls = []
+  const directory = {
+    store: { getSnapshot: () => raw },
+    async select(selection) {
+      calls.push({ ...selection })
+      if (accept) raw = { ...raw, current: selection }
+      return { ok: accept }
+    },
+  }
+  const resolver = { directoryFor: () => directory }
+  const sessions = { list: { getSnapshot: () => ({ byId: { s: { cwd } } }) } }
+  installEnvFilter(resolver, sessions, storage)
+  const wrapped = resolver.directoryFor('s')
+  return async (selection, ok = true) => {
+    accept = ok
+    const before = calls.length
+    await wrapped.select(selection)
+    assert.equal(calls.length, before + 1)
+    return calls.at(-1)
+  }
+}
+
+test('switching B → A → B restores each effort in the composer and /model, including after reload', async () => {
+  const storage = new Map()
+  const pick = modelPicker({ storage })
+  const high = { ...modelB, reasoningEffort: 'high' }
+  const low = { ...modelA, reasoningEffort: 'low' }
+  await pick(high)
+  assert.deepEqual(await pick(modelA), modelA)
+  await pick(low)
+  assert.deepEqual(await pick(modelB), high)
+  assert.deepEqual(await pick({ ...modelA, reasoningEffort: 'medium' }), low)
+  const reloaded = modelPicker({ storage, current: low, cwd: 'D:\\other' })
+  assert.deepEqual(await reloaded(otherB), otherB)
+  assert.deepEqual(await reloaded(modelB), high)
+  assert.deepEqual(await reloaded(modelA), low)
+})
+
+test('resetting the current model to provider default sticks, and rejected changes do not', async () => {
+  const storage = new Map()
+  const pick = modelPicker({ storage })
+  const high = { ...modelB, reasoningEffort: 'high' }
+  await pick(high)
+  await pick(modelB, false)
+  await pick(modelA)
+  assert.deepEqual(await pick(modelB), high)
+  assert.deepEqual(await pick(modelB), modelB)
+  await pick(modelA)
+  const reloaded = modelPicker({ storage, current: modelA })
+  assert.deepEqual(await reloaded(modelB), modelB)
+})
+
+test('switching away remembers an existing effort, respects overrides and skips unsupported levels', async () => {
+  const storage = new Map()
+  const high = { ...modelB, reasoningEffort: 'high' }
+  const pick = modelPicker({ storage, current: high })
+  await pick(modelA)
+  assert.deepEqual(await pick(modelB), high)
+  await pick(modelA)
+  const low = { ...modelB, reasoningEffort: 'low' }
+  assert.deepEqual(await pick(low), low)
+  await pick(modelA)
+  const changed = modelPicker({ storage, current: modelA, levels: ['medium', 'high'] })
+  assert.deepEqual(await changed(modelB), modelB)
+})
+
+test('model effort memory works with workspace filtering disabled and leaves the catalog unfiltered', async () => {
+  const storage = new Map([['dsh-workbench-cli-env-filter', '0']])
+  const groups = runEnvFilterScenario('D:\\work', storage)
+  assert.equal(groups.length, 4)
+  const pick = modelPicker({ storage })
+  const high = { ...modelB, reasoningEffort: 'high' }
+  await pick(high)
+  await pick(modelA)
+  assert.deepEqual(await pick(modelB), high)
+  const prefs = JSON.parse(storage.get('dsh-workbench-cli-workspace-models-v1'))
+  assert.deepEqual(prefs.byWorkspace, {})
+  assert.deepEqual(prefs.byEnv, {})
+})
+
+test('upgrading preserves the previous workspace and environment efforts on the first switch', async () => {
+  const high = { ...modelB, reasoningEffort: 'high' }
+  const low = { ...modelA, reasoningEffort: 'low' }
+  const storage = new Map([['dsh-workbench-cli-workspace-models-v1', JSON.stringify({
+    byWorkspace: { 'd:\\work': high }, byEnv: { windows: low },
+  })]])
+  const pick = modelPicker({ storage, current: otherB })
+  assert.deepEqual(await pick(modelA), low)
+  assert.deepEqual(await pick(modelB), high)
 })
 
 test('new sessions inherit the last accepted model and effort while the selection projection catches up', async () => {

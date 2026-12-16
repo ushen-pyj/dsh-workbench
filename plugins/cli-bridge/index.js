@@ -2,9 +2,9 @@
 
 // plugins/cli-bridge/src/host/acp.js
 import { spawn as spawn2 } from "node:child_process";
-import { readFileSync as readFileSync2 } from "node:fs";
+import { readFileSync as readFileSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // plugins/cli-bridge/src/host/constants.js
 import { homedir } from "node:os";
@@ -171,7 +171,7 @@ var CLAUDE_PERMISSION_MODE = {
   "danger-full-access": "bypassPermissions"
 };
 function effectiveSandboxMode(mode) {
-  return SANDBOX_MODES.has(mode) ? mode : "danger-full-access";
+  return SANDBOX_MODES.has(mode) ? mode : "read-only";
 }
 
 // plugins/cli-bridge/src/host/tool-summary.js
@@ -252,9 +252,9 @@ function unwrapShellWrapper(command) {
   if (typeof command !== "string") return "";
   let current = command.replace(/\r\n/g, "\n").trim();
   for (let depth = 0; depth < 3; depth += 1) {
-    const posix = /^(?:\/\S*\/)?(?:ba|z|da|a)?sh(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+([\s\S]+)$/.exec(current);
-    if (posix !== null) {
-      const inner = posix[1].trim();
+    const posix2 = /^(?:\/\S*\/)?(?:ba|z|da|a)?sh(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+([\s\S]+)$/.exec(current);
+    if (posix2 !== null) {
+      const inner = posix2[1].trim();
       const unwrapped = unquoteShellArg(inner);
       if (unwrapped !== "" && unwrapped !== current) {
         current = unwrapped;
@@ -882,8 +882,8 @@ function describeToolStep(name, parameters, prefix = "") {
     return formatToolBlock("\u66F4\u65B0\u4EFB\u52A1\u6E05\u5355", "", prefix);
   }
   if (/^(?:skill|load_skill)$/.test(lower)) {
-    const skillName = pickParam(params, ["name", "skill", "skill_name"]);
-    return formatToolBlock(skillName ? `\u52A0\u8F7D\u6280\u80FD ${skillName}` : "\u52A0\u8F7D\u6280\u80FD", "", prefix);
+    const skillName2 = pickParam(params, ["name", "skill", "skill_name"]);
+    return formatToolBlock(skillName2 ? `\u52A0\u8F7D\u6280\u80FD ${skillName2}` : "\u52A0\u8F7D\u6280\u80FD", "", prefix);
   }
   const args = params !== null ? Object.values(params).map((value) => shortValue(value, 80)).filter((value) => value !== "") : [];
   const detail = args.length === 0 ? "" : ` ${args.slice(0, 2).join(" \xB7 ")}`;
@@ -949,6 +949,7 @@ function describeAcpToolCall(update) {
 }
 
 // plugins/cli-bridge/src/host/process.js
+import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
@@ -1125,7 +1126,7 @@ function spawnDescriptor(binPath, argv) {
   }
   return { file: binPath, args: argv, shell: false };
 }
-async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, idleMs = 15e3, controller = null }) {
+async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, approve, ask, protocol, idleMs = 15e3, controller = null }) {
   let child;
   const stdio = stdinText === void 0 ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"];
   try {
@@ -1139,7 +1140,8 @@ async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, 
     try {
       child.stdin.on("error", () => {
       });
-      child.stdin.end(stdinText, "utf8");
+      if (approve || protocol) child.stdin.write(stdinText, "utf8");
+      else child.stdin.end(stdinText, "utf8");
     } catch {
     }
   }
@@ -1170,12 +1172,70 @@ async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, 
     if (typeof idleTimer.unref === "function") idleTimer.unref();
   };
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
+  const enqueue = (chunk) => {
     pendingIdle = false;
     armIdle();
     queue.push(chunk);
     wake();
-  });
+  };
+  const requests = /* @__PURE__ */ new Map();
+  if (protocol) {
+    const scope = new AbortController();
+    requests.set("protocol", scope);
+    const send = (packet) => {
+      if (!settled && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(packet) + "\n");
+    };
+    const emit = (event) => enqueue(JSON.stringify(event) + "\n");
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+      let packet;
+      try {
+        packet = JSON.parse(line);
+      } catch {
+        return;
+      }
+      protocol.handle(packet, send, emit, scope.signal);
+      if (protocol.done && !child.stdin.writableEnded) child.stdin.end();
+    });
+  } else if (!approve) child.stdout.on("data", enqueue);
+  else {
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+      let packet;
+      try {
+        packet = JSON.parse(line);
+      } catch {
+        return enqueue(line + "\n");
+      }
+      const id = packet?.request_id;
+      if (packet?.type === "control_cancel_request") {
+        requests.get(id)?.abort();
+        requests.delete(id);
+        return;
+      }
+      if (packet?.type === "control_request" && id) {
+        const req = packet.request;
+        const scope = new AbortController();
+        requests.set(id, scope);
+        const respond = (allowed, updatedInput = req?.input) => {
+          if (scope.signal.aborted || settled || child.stdin.writableEnded) return;
+          requests.delete(id);
+          const response = allowed === true ? { behavior: "allow", updatedInput } : { behavior: "deny", message: "Permission not granted by DSH." };
+          child.stdin.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id, response } }) + "\n");
+        };
+        if (req?.subtype !== "can_use_tool") respond(false);
+        else if (req.tool_name === "AskUserQuestion") {
+          const questions = req.input?.questions;
+          Promise.resolve().then(() => ask?.(questions, scope.signal)).then((values) => {
+            if (!values) return respond(false);
+            const answers = Object.fromEntries(questions.map((q, i) => [q.question, values[i].join(", ")]));
+            respond(true, { questions, answers });
+          }).catch(() => respond(false));
+        } else Promise.resolve().then(() => approve(req.tool_name, req.input, scope.signal)).then(respond, () => respond(false));
+        return;
+      }
+      if (packet?.type === "result") child.stdin.end();
+      enqueue(line + "\n");
+    });
+  }
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
     stderr = (stderr + chunk).slice(-16e3);
@@ -1184,6 +1244,8 @@ async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, 
   const settle = (next) => {
     if (settled) return;
     settled = true;
+    for (const req of requests.values()) req.abort();
+    requests.clear();
     outcome = next;
     if (timer !== void 0) clearTimeout(timer);
     if (idleTimer !== void 0) clearTimeout(idleTimer);
@@ -1259,6 +1321,7 @@ async function* runCli({ binPath, argv, cwd, env, timeoutMs, signal, stdinText, 
     if (idleTimer !== void 0) clearTimeout(idleTimer);
     if (finishTimer !== void 0) clearTimeout(finishTimer);
     if (signal !== void 0) signal.removeEventListener("abort", onAbort);
+    for (const req of requests.values()) req.abort();
     if (!settled) {
       try {
         child.kill();
@@ -1339,15 +1402,210 @@ function classifyUpdateOutcome({ beforeVersion, afterVersion, output }) {
   return "up-to-date";
 }
 
+// plugins/cli-bridge/src/host/native-input.js
+import { pipeline } from "node:stream/promises";
+import { createWriteStream, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import { extname, join as join3, posix, win32 } from "node:path";
+import { pathToFileURL } from "node:url";
+var skillName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+var skillToken = (provider, name) => (provider === "codex" ? "$" : "/") + name;
+function nativeSkillCatalog(messages) {
+  const source = messages?.findLast((m) => m?.source?.kind === "skill-catalog")?.source;
+  if (!Array.isArray(source?.entries)) return "";
+  const lines = source.entries.filter((e) => typeof e?.name === "string" && skillName.test(e.name)).map((e) => "- " + e.name + " \u2014 " + String(e.description ?? "").replace(/\s+/g, " ").trim());
+  return lines.length ? ["Workspace skills (use locally available skills or the supplied instructions):", ...lines].join("\n") : "";
+}
+function displayPath(path, translatePath) {
+  return translatePath && /^(?:[A-Za-z]:[\\/]|\\\\wsl[.$])/i.test(path) ? translatePath(path) : path;
+}
+function skillText(message, label, translatePath) {
+  const name = message.source.name;
+  const raw = !Array.isArray(message.content) ? String(message.content ?? "") : message.content.map((b) => b?.type === "text" ? b.text : "").join("\n");
+  const match = /^<skill_content name="([^"]+)">\s*<skill_resources>([\s\S]*?)<\/skill_resources>\s*<skill_instructions>\r?\n?([\s\S]*)<\/skill_instructions>\s*<\/skill_content>\s*$/.exec(raw);
+  if (!match || match[1] !== name) return raw;
+  const resources = match[2].trim().replace(/^Base directory for this skill: (.+)$/m, (_, path) => "Base directory: " + displayPath(path.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"), translatePath));
+  return ["Skill " + label + " (instructions supplied for this request)", resources, match[3].trim()].join("\n");
+}
+var fileHandle = /^\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([a-f0-9]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")\. Read that path [^\r\n]*\]$/i;
+function fileText(name, path, native, translatePath, info = "") {
+  if (!path) return "[file attachment unavailable: " + name + "]";
+  const file = displayPath(path, translatePath);
+  const mention = /\s/.test(file) ? '@"' + file + '"' : "@" + file;
+  const marker = "[Read-only file " + JSON.stringify(name) + info + "] " + mention;
+  native.files.push({ name, path: file, marker });
+  return marker;
+}
+function userText(text, skills, native, translatePath) {
+  const handle = fileHandle.exec(text);
+  if (handle) {
+    try {
+      return fileText(
+        JSON.parse(handle[1]),
+        JSON.parse(handle[4]),
+        native,
+        translatePath,
+        " (" + handle[2] + " bytes, sha256:" + handle[3] + ")"
+      );
+    } catch {
+      return text;
+    }
+  }
+  if (skills.size) {
+    text = text.replace(/(^|\s)\/([a-z0-9-]+)(?=\s|$)/g, (all, space, name) => {
+      if (!skills.has(name)) return all;
+      skills.set(name, true);
+      return space + skillToken(native.provider, name);
+    });
+  }
+  return text.replace(/(^|\s)@(?:"([^"\r\n]+)"|([^\s"]+))/g, (all, space, quoted, plain) => {
+    const raw = quoted ?? plain;
+    const path = translatePath && !win32.isAbsolute(raw) ? raw.replaceAll("\\", "/") : displayPath(raw, translatePath);
+    const marker = quoted ? '@"' + path + '"' : "@" + path;
+    if (quoted || /[./\\]/.test(path) || /^[A-Z][A-Z0-9_-]+$/.test(path)) {
+      native.files.push({ name: win32.basename(path), path, marker });
+    }
+    return space + marker;
+  });
+}
+async function filePath(ref, attachments, tempDir, index) {
+  try {
+    const path2 = attachments?.fileHostPath?.(ref);
+    if (path2) return path2;
+  } catch {
+  }
+  if (ref?.path) return ref.path;
+  if (!tempDir || !attachments?.readFileStream || !ref?.attachmentId) return;
+  const extension = extname(String(ref.name ?? ""));
+  const path = join3(tempDir, "file-" + index + (/^\.[\w-]{1,16}$/.test(extension) ? extension : ""));
+  try {
+    await pipeline(attachments.readFileStream(ref), createWriteStream(path, { flags: "wx", mode: 384 }));
+    return path;
+  } catch {
+  }
+}
+async function nativeMessages(messages, { native, attachments, translatePath, tempDir }) {
+  let fileIndex = 0;
+  const result = messages.slice();
+  for (let start = 0; start < messages.length; ) {
+    if (messages[start]?.role !== "user") {
+      start++;
+      continue;
+    }
+    const skills = /* @__PURE__ */ new Map();
+    const injections = [];
+    let end = start;
+    while (messages[end]?.role === "user") {
+      const source = messages[end].source;
+      if (source?.kind === "skill-invocation" && typeof source.name === "string" && skillName.test(source.name)) {
+        skills.set(source.name, false);
+        injections.push(end);
+      }
+      end++;
+    }
+    const convert = (text) => userText(text, skills, native, translatePath);
+    for (let i = start; i < end; i++) {
+      const message = messages[i];
+      const source = message.source?.kind;
+      if (source && source !== "user") continue;
+      if (typeof message.content === "string") {
+        result[i] = { ...message, content: convert(message.content) };
+        continue;
+      }
+      if (!Array.isArray(message.content)) continue;
+      const content = [];
+      for (const block of message.content) {
+        if (block?.type === "text") {
+          content.push({ ...block, text: convert(String(block.text ?? "")) });
+        } else if (block?.type === "file") {
+          const ref = block.attachment;
+          const path = await filePath(ref, attachments, tempDir, ++fileIndex);
+          content.push({ type: "text", text: fileText(ref?.name ?? "unnamed", path, native, translatePath) });
+        } else {
+          content.push(block);
+        }
+      }
+      result[i] = { ...message, content };
+    }
+    for (const i of injections) {
+      const message = messages[i];
+      const { name } = message.source;
+      const label = skills.get(name) ? name : skillToken(native.provider, name);
+      result[i] = { ...message, content: skillText(message, label, translatePath) };
+    }
+    start = end;
+  }
+  return result;
+}
+function resourceLink(file, cwd) {
+  const windows = win32.isAbsolute(cwd) && !posix.isAbsolute(cwd);
+  const path = windows ? win32 : posix;
+  if (!path.isAbsolute(file.path) && !path.isAbsolute(cwd)) return null;
+  const absolute = path.resolve(cwd, file.path);
+  return { type: "resource_link", name: file.name, uri: pathToFileURL(absolute, { windows }).href };
+}
+function imageBlocks(prompt, images, claude) {
+  const blocks = [];
+  let offset = 0;
+  for (const image of images) {
+    const index = prompt.indexOf(image.marker, offset);
+    if (index < 0) continue;
+    let data;
+    try {
+      data = readFileSync2(image.hostPath).toString("base64");
+    } catch {
+      continue;
+    }
+    if (index > offset) blocks.push({ type: "text", text: prompt.slice(offset, index) });
+    blocks.push(claude ? { type: "image", source: { type: "base64", media_type: image.mimeType, data } } : { type: "image", mimeType: image.mimeType, data });
+    offset = index + image.marker.length;
+  }
+  if (offset < prompt.length) blocks.push({ type: "text", text: prompt.slice(offset) });
+  return blocks;
+}
+function acpContent(prompt, native, cwd, capabilities) {
+  const vision = capabilities?.image === true;
+  const blocks = imageBlocks(prompt, vision ? native.images : [], false);
+  const seen = /* @__PURE__ */ new Set();
+  const files = vision ? native.files : [...native.files, ...native.images];
+  for (const file of files) {
+    if (!prompt.includes(file.marker)) continue;
+    let link;
+    try {
+      link = resourceLink(file, cwd);
+    } catch {
+      continue;
+    }
+    if (link && !seen.has(link.uri)) {
+      if (file.mimeType) link.mimeType = file.mimeType;
+      blocks.push(link);
+      seen.add(link.uri);
+    }
+  }
+  return blocks;
+}
+function headlessInput(provider, prompt, native, tempDir, translatePath) {
+  if (provider.id === "claude" && provider.promptOnStdin) {
+    const content = imageBlocks(prompt, native.images, true);
+    const message = { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" };
+    return { streamInput: true, stdinText: JSON.stringify(message) + "\n" };
+  }
+  if (provider.id === "grok" && Buffer.byteLength(prompt) > 16e3) {
+    const file = join3(tempDir, "prompt.txt");
+    writeFileSync(file, prompt, { mode: 384 });
+    return { promptFile: displayPath(file, translatePath) };
+  }
+  return { stdinText: provider.promptOnStdin ? prompt : void 0 };
+}
+
 // plugins/cli-bridge/src/host/acp.js
-var DEFAULT_THOUGHT_ROOT = join3(
-  process.env.ANTIGRAVITY_GEMINI_DIR ?? join3(homedir3(), ".gemini"),
+var DEFAULT_THOUGHT_ROOT = join4(
+  process.env.ANTIGRAVITY_GEMINI_DIR ?? join4(homedir3(), ".gemini"),
   "antigravity-cli",
   "brain"
 );
 function createThoughtTailer(conversationId, root) {
   if (typeof conversationId !== "string" || conversationId === "" || typeof root !== "string") return null;
-  const file = join3(root, conversationId, ".system_generated", "logs", "transcript.jsonl");
+  const file = join4(root, conversationId, ".system_generated", "logs", "transcript.jsonl");
   let processed = 0;
   let misses = 0;
   return {
@@ -1355,7 +1613,7 @@ function createThoughtTailer(conversationId, root) {
     read() {
       let text;
       try {
-        text = readFileSync2(file, "utf8");
+        text = readFileSync3(file, "utf8");
       } catch {
         misses += 1;
         return misses > 90 ? null : [];
@@ -1474,7 +1732,28 @@ function createAcpSession({
   let buffer = "";
   let nextId = 1;
   let sessionReady = false;
+  let promptCapabilities = {};
   let conversationId = null;
+  let commands = [];
+  let inspector;
+  const children = /* @__PURE__ */ new Map();
+  function childUpdate(parent, update) {
+    const id = update.sessionId;
+    if (!id || typeof id !== "string" || id === conversationId || id === parent) return;
+    const prior = children.get(id);
+    if (prior ? prior.parent !== parent : children.size >= 128) return;
+    const info = { ...prior, ...update, parent };
+    children.set(id, info);
+    inspector?.record("agent:" + id, info.title || id, info, info.state?.state ?? "unknown");
+  }
+  function publishCommands(update) {
+    commands = (Array.isArray(update.availableCommands) ? update.availableCommands : []).filter((c) => typeof c?.name === "string" && /^[\w.:-]{1,100}$/.test(c.name)).slice(0, 512).map((c) => ({
+      name: c.name,
+      description: String(c.description ?? "").slice(0, 500),
+      hint: String(c.input?.hint ?? "").slice(0, 200)
+    }));
+    inspector?.update({ commands });
+  }
   let currentModelId = null;
   let currentModeId = null;
   let availableModes = [];
@@ -1497,6 +1776,8 @@ function createAcpSession({
   const notifyClosed = () => {
     if (closedNotified) return;
     closedNotified = true;
+    inspector?.update({ commands: [] });
+    inspector = void 0;
     if (typeof onClosed === "function") {
       try {
         onClosed(session);
@@ -1533,7 +1814,10 @@ function createAcpSession({
         buffer = buffer.slice(index + 1);
         if (line === "") continue;
         try {
-          inbox.push(JSON.parse(line));
+          const msg = JSON.parse(line);
+          if (msg?.method === "session/update" && msg.params?.update?.sessionUpdate === "available_commands_update" && conversationId && msg.params.sessionId === conversationId) {
+            publishCommands(msg.params.update);
+          } else inbox.push(msg);
         } catch {
         }
       }
@@ -1590,6 +1874,9 @@ function createAcpSession({
     return null;
   };
   const session = {
+    get commands() {
+      return commands;
+    },
     get conversationId() {
       return conversationId;
     },
@@ -1623,6 +1910,12 @@ function createAcpSession({
     destroy,
     async *runTurn({
       prompt,
+      native,
+      approve,
+      activity,
+      ask,
+      nativeCommand: nativeCommand2,
+      onSubmitted,
       model = null,
       timeoutMs,
       signal,
@@ -1657,6 +1950,7 @@ function createAcpSession({
       let setupQueue = [];
       let promptId = null;
       let usage;
+      const permissionScope = new AbortController();
       let done = false;
       let failure;
       let timedOut = false;
@@ -1692,7 +1986,14 @@ function createAcpSession({
           return;
         }
         activeSetup = null;
-        promptId = request("session/prompt", { sessionId: conversationId, prompt: [{ type: "text", text: prompt }] });
+        if (nativeCommand2 && !commands.some((c) => "/" + c.name === nativeCommand2.split(" ")[0])) {
+          failure = { message: "CLI command no longer available", code: "CLI_COMMAND" };
+          done = true;
+          return;
+        }
+        const content = native ? acpContent(prompt, native, cwd, promptCapabilities) : [{ type: "text", text: prompt }];
+        onSubmitted?.();
+        promptId = request("session/prompt", { sessionId: conversationId, prompt: content });
       };
       const onAbort = () => {
         aborted = true;
@@ -1710,6 +2011,16 @@ function createAcpSession({
         }, timeoutMs);
         if (typeof timer.unref === "function") timer.unref();
       }
+      inspector = activity;
+      activity?.update({ commands });
+      for (const info of children.values()) childUpdate(info.parent, info);
+      activity?.bindCancel((id) => {
+        const child2 = children.get(id);
+        if (done || destroyed || !child2?.capabilities?.cancel || !["running", "requires_action"].includes(child2.state?.state)) {
+          throw Error("Cannot cancel this agent");
+        }
+        write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: id } });
+      });
       if (!aborted) {
         if (startedAlreadyReady) {
           queueModelAndMode();
@@ -1717,26 +2028,87 @@ function createAcpSession({
         } else {
           initId = request("initialize", {
             protocolVersion: 1,
-            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+              ...activity ? { subagents: {} } : {}
+            }
           });
         }
       }
       try {
-        while (!aborted && !timedOut) {
+        while (!done && !aborted && !timedOut) {
           if ((closed !== null || destroyed) && inbox.length === 0) break;
           const out = [];
           while (inbox.length > 0) {
             const message = inbox.shift();
             if (message.method === "session/request_permission") {
-              const options = Array.isArray(message.params?.options) ? message.params.options : [];
-              const allow = options.find((option) => option?.kind === "allow_once" || option?.kind === "allow_always") ?? options.find((option) => typeof option?.optionId === "string" && /allow|approve|proceed/i.test(option.optionId)) ?? options[0];
-              const reject = permissionMode === "read-only" ? options.find((option) => option?.kind === "reject_once" || option?.kind === "reject_always") ?? options.find((option) => typeof option?.optionId === "string" && /reject|deny/i.test(option.optionId)) : void 0;
-              const chosen = reject ?? allow;
-              write({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId: chosen?.optionId } } });
+              const child2 = children.get(message.params?.sessionId);
+              const related = promptId !== null && (!message.params?.sessionId || message.params.sessionId === conversationId || !!child2);
+              const choices = (Array.isArray(message.params?.options) ? message.params.options : []).filter((c) => typeof c?.optionId === "string" && ["allow_once", "reject_once", "allow_always", "reject_always"].includes(c.kind));
+              const allow = choices.find((choice) => choice.kind === "allow_once");
+              const reject = choices.find((choice) => choice.kind === "reject_once");
+              const tool = message.params?.toolCall ?? {};
+              if (related) activity?.record(
+                "approval:" + message.id,
+                tool.title ?? "ACP",
+                { options: choices.map((c) => ({ name: c.name, kind: c.kind })), input: tool.rawInput ?? tool.locations },
+                "DSH"
+              );
+              const select = (chosen) => {
+                if (permissionScope.signal.aborted || destroyed || done) return;
+                const outcome = chosen?.optionId ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" };
+                write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
+              };
+              const respond = (granted) => select(granted === true ? allow : reject);
+              if (!related || permissionMode === "read-only" || !approve) respond(false);
+              else if (permissionMode === "danger-full-access" && ask && choices.some((c) => c.kind.endsWith("_always"))) {
+                const options = choices.map((c, i) => ({ label: i + 1 + " \xB7 " + c.kind, description: String(c.name ?? "") }));
+                const question = [tool.title ?? tool.kind, JSON.stringify(tool.rawInput ?? tool.locations)].join("\n");
+                Promise.resolve().then(() => ask([{
+                  header: "ACP \xB7 " + (child2?.title ?? conversationId),
+                  question,
+                  isOther: false,
+                  options
+                }], permissionScope.signal)).then((values) => {
+                  select(choices[options.findIndex((o) => o.label === values?.[0]?.[0])] ?? reject);
+                }).catch(() => respond(false));
+              } else if (!allow) respond(false);
+              else {
+                const input = tool.rawInput ?? tool.locations;
+                const details = child2 ? { agent: child2.sessionId, cwd: child2.cwd, input } : input;
+                Promise.resolve().then(() => approve(tool.title || tool.kind || "tool", details, permissionScope.signal)).then(respond, () => respond(false));
+              }
               continue;
             }
             if (message.method === "session/update") {
+              const owner = message.params?.sessionId ?? conversationId;
+              if (owner !== conversationId && !children.has(owner)) continue;
               const update = message.params?.update ?? {};
+              if (update.sessionUpdate === "subagent_update") {
+                childUpdate(owner, update);
+                continue;
+              }
+              if (owner !== conversationId || ["session_message", "session_message_chunk"].includes(update.sessionUpdate)) {
+                const label = children.get(owner)?.title || owner;
+                const body = update.content?.text ?? JSON.stringify(update) + "\n";
+                activity?.record("child-output:" + owner, label, body, update.sessionUpdate, true);
+                lastActivity = Date.now();
+                continue;
+              }
+              if (update.sessionUpdate === "available_commands_update") publishCommands(update);
+              if (update.sessionUpdate === "plan") activity?.update({ plan: update.entries });
+              if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+                const detail = { input: update.rawInput, output: update.rawOutput, content: update.content, locations: update.locations };
+                const value = Object.values(detail).some((v) => v != null) ? JSON.stringify(detail) + "\n" : void 0;
+                activity?.record(update.toolCallId, update.title ?? update.kind, value, update.status, true);
+              }
+              if (update.sessionUpdate === "agent_message_chunk" && update.content?.type !== "text" && update.content?.type) {
+                activity?.record("media:" + update.content.type, update.content.type, JSON.stringify(update.content) + "\n", null, true);
+              }
+              if (["config_option_update", "current_mode_update", "session_info_update"].includes(update.sessionUpdate)) {
+                activity?.record(update.sessionUpdate, update.sessionUpdate, update);
+              }
               if (update.sessionUpdate === "agent_message_chunk") {
                 const text = typeof update.content?.text === "string" ? update.content.text : "";
                 if (text !== "") {
@@ -1783,10 +2155,10 @@ function createAcpSession({
                 setupId = null;
                 activeSetup = null;
                 if (message.error !== void 0) {
-                  if (startedAlreadyReady && finishedStep?.kind === "set_model") {
+                  if (finishedStep?.kind === "set_mode" || finishedStep?.kind === "set_model") {
                     failure = {
-                      message: `${binPath} ACP rejected model switch: ${message.error.message ?? JSON.stringify(message.error)}`,
-                      code: "ACP_MODEL_SWITCH_FAILED"
+                      message: `${binPath} ACP rejected ${finishedStep.method}: ${message.error.message ?? JSON.stringify(message.error)}`,
+                      code: startedAlreadyReady ? "ACP_MODEL_SWITCH_FAILED" : "ACP_FAILED"
                     };
                     done = true;
                     continue;
@@ -1808,6 +2180,7 @@ function createAcpSession({
               }
               if (message.id === initId) {
                 initId = null;
+                promptCapabilities = message.result?.agentCapabilities?.promptCapabilities ?? {};
                 if (acpAuth === true) {
                   const methods = new Set((message.result?.authMethods ?? []).map((m) => m?.id).filter(Boolean));
                   const methodId = env?.XAI_API_KEY && methods.has("xai.api_key") ? "xai.api_key" : methods.has("cached_token") ? "cached_token" : null;
@@ -1890,6 +2263,8 @@ function createAcpSession({
           }
         }
       } finally {
+        activity?.bindCancel(void 0);
+        permissionScope.abort();
         if (timer !== void 0) clearTimeout(timer);
         if (signal !== void 0) signal.removeEventListener("abort", onAbort);
         busy = false;
@@ -1994,10 +2369,216 @@ function createAcpSessionPool({ idleTtlMs = DEFAULT_ACP_IDLE_TTL_MS, maxSize = D
   };
 }
 
+// plugins/cli-bridge/src/host/activity.js
+import { randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
+import { join as join5 } from "node:path";
+var LIMIT = 4 * 1024 * 1024;
+var keyOf = (sessionId, route) => JSON.stringify([sessionId, route]);
+var encode = (value) => typeof value === "string" ? value : JSON.stringify(value ?? "");
+async function grokCatalog(roots) {
+  async function names(dir, ext) {
+    const found = /* @__PURE__ */ new Set();
+    for (const root of roots) {
+      const entries = await readdir(join5(root, ".grok", dir), { withFileTypes: true }).catch(() => []);
+      for (const file of entries) {
+        if (!file.isFile() || !file.name.endsWith(ext)) continue;
+        const name = file.name.slice(0, -ext.length);
+        if (/^[a-zA-Z0-9_][\w.-]{0,99}$/.test(name)) found.add(name);
+        if (found.size >= 256) break;
+      }
+    }
+    return [...found].sort();
+  }
+  return { workflows: await names("workflows", ".js"), agents: await names("agents", ".md") };
+}
+function createActivityStore() {
+  const sessions = /* @__PURE__ */ new Map();
+  function begin(sessionId, route) {
+    if (!sessionId) return;
+    const key = keyOf(sessionId, route);
+    sessions.get(key)?.close();
+    sessions.delete(key);
+    const rows = /* @__PURE__ */ new Map();
+    const pending = /* @__PURE__ */ new Map();
+    const data = { id: randomUUID(), version: 0, running: true, truncated: false };
+    let size = 0;
+    let steering;
+    let cancelChild;
+    const update = (patch) => {
+      if (data.running || patch?.commands) Object.assign(data, patch, { version: data.version + 1 });
+    };
+    function record(id, title, value, status, append = false) {
+      if (!data.running) return;
+      id = String(id);
+      const old = rows.get(id);
+      let text = value == null ? old?.text ?? "" : (append ? old?.text ?? "" : "") + encode(value);
+      if (text.length > LIMIT) {
+        text = text.slice(-LIMIT);
+        data.truncated = true;
+      }
+      size += text.length - (old?.text.length ?? 0);
+      rows.set(id, { id, title: String(title || old?.title || id).slice(0, 200), text, status: status ?? old?.status });
+      while (rows.size > 256 || size > LIMIT) {
+        const first = rows.keys().next().value;
+        size -= rows.get(first).text.length;
+        rows.delete(first);
+        data.truncated = true;
+      }
+      update();
+    }
+    function ask(questions, signal) {
+      if (signal.aborted || !data.running || !Array.isArray(questions) || !questions.length || questions.length > 32 || pending.size >= 8 || JSON.stringify(questions).length > 64e3 || questions.some((q) => typeof q?.question !== "string" || q.options != null && (!Array.isArray(q.options) || q.options.some((o) => typeof o?.label !== "string")))) return;
+      const id = randomUUID();
+      return new Promise((resolve) => {
+        const cancel = () => finish(null);
+        const finish = (answers) => {
+          signal.removeEventListener("abort", cancel);
+          pending.delete(id);
+          update();
+          resolve(answers);
+        };
+        pending.set(id, { id, questions, finish });
+        signal.addEventListener("abort", cancel, { once: true });
+        update();
+      });
+    }
+    const entry = {
+      record,
+      ask,
+      update,
+      bindCancel(fn) {
+        cancelChild = fn;
+        update({ canCancel: !!fn });
+      },
+      bindSteer(fn) {
+        steering = fn;
+        update({ canSteer: !!fn });
+      },
+      snapshot(body) {
+        if (body.id === data.id && body.version === data.version) return { unchanged: true };
+        return {
+          ...data,
+          rows: body.details ? [...rows.values()] : void 0,
+          count: rows.size,
+          questions: [...pending.values()].map(({ id, questions }) => ({ id, questions }))
+        };
+      },
+      async submit(body) {
+        if (!data.running || body.id !== data.id) throw Error("CLI turn has ended");
+        if (body.action === "cli-cancel-child") {
+          if (!cancelChild) throw Error("No active agent");
+          return cancelChild(body.childId);
+        }
+        if (body.action === "cli-steer") {
+          if (!steering || typeof body.text !== "string" || !body.text.trim()) throw Error("Cannot steer this turn");
+          await steering(body.text);
+          return;
+        }
+        const req = pending.get(body.requestId);
+        const answers = body.answers;
+        if (!req || answers !== null && (!Array.isArray(answers) || answers.length !== req.questions.length || answers.some((a, i) => !Array.isArray(a) || !a.length || !req.questions[i].multiSelect && a.length !== 1 || a.some((x) => typeof x !== "string" || !x.trim())))) throw Error("Invalid or expired CLI answer");
+        req.finish(answers);
+      },
+      close() {
+        for (const q of pending.values()) q.finish(null);
+        steering = void 0;
+        cancelChild = void 0;
+        update({ running: false, canSteer: false, canCancel: false });
+      }
+    };
+    sessions.set(key, entry);
+    for (const [k, item] of sessions) {
+      if (sessions.size <= 16) break;
+      if (!item.snapshot({}).running) sessions.delete(k);
+    }
+    return entry;
+  }
+  return {
+    begin,
+    async handle(body) {
+      if (typeof body.sessionId !== "string" || typeof body.route !== "string") throw Error("Invalid CLI session");
+      const entry = sessions.get(keyOf(body.sessionId, body.route));
+      if (body.action === "cli-activity") return entry?.snapshot(body) ?? null;
+      if (!entry) throw Error("CLI turn unavailable");
+      await entry.submit(body);
+      return null;
+    },
+    clear() {
+      for (const entry of sessions.values()) entry.close();
+      sessions.clear();
+    }
+  };
+}
+function observeOutput(activity, p) {
+  if (!activity || !p) return;
+  const { record } = activity;
+  if (p.type === "system" && p.subtype === "init" && Array.isArray(p.slash_commands)) {
+    activity.update({ commands: p.slash_commands.filter((name) => typeof name === "string" && /^[\w.:-]{1,100}$/.test(name)).slice(0, 512).map((name) => ({ name })) });
+  } else if (p.type === "system" && p.task_id) {
+    record(p.task_id, p.description, p.summary ?? p.last_tool_name ?? p.description, p.status ?? p.subtype);
+  } else if (p.type === "assistant" || p.type === "user") {
+    for (const b of Array.isArray(p.message?.content) ? p.message.content : []) {
+      if (b?.type === "tool_use") {
+        if (b.name === "TodoWrite") activity.update({ plan: b.input?.todos });
+        record(b.id, b.name, b.input, "running");
+      }
+      if (b?.type === "tool_result") record(b.tool_use_id, null, "\n" + encode(b.content), b.is_error ? "failed" : "completed", true);
+    }
+  } else if (p.event === "step_update" && p.step_update?.step_type === "tool") {
+    const s = p.step_update;
+    record(s.step_index, s.tool_name ?? s.tool_info?.name, s.tool_info?.output ?? s.tool_info?.parameters, s.state);
+  } else if (p.type?.startsWith?.("item.") && p.item) {
+    const i = p.item;
+    if (i.type === "todo_list") activity.update({ plan: i.items });
+    else if (!["reasoning", "agent_message"].includes(i.type)) {
+      record(i.id, i.command ?? i.tool ?? i.type, i.aggregated_output || i.result || i.changes || (i.type === "command_execution" ? void 0 : i), i.exit_code ? "failed" : i.status ?? p.type);
+    }
+  } else if (["tool_call", "tool_use", "tool_call_update", "tool_result"].includes(p.type)) {
+    record(p.id ?? p.toolCallId ?? p.tool_call_id, p.title ?? p.name, p.output ?? p.result ?? p, p.status ?? p.type);
+  }
+}
+function nativeCommand(messages, provider, turn, plan) {
+  const last = messages.at(-1);
+  if (last?.role !== "user" || last.source?.kind !== "user") return;
+  const text = typeof last.content === "string" ? last.content : last.content?.length === 1 && last.content[0]?.type === "text" ? last.content[0].text : "";
+  const match = /^\/cli-([\w.:-]+)(?:[ \t]+([^\r\n]*))?$/.exec(text?.trim() ?? "");
+  if (!match) return;
+  const [, name, args = ""] = match;
+  if (turn.plan || plan.handoff || plan.deltaMessages?.length > 1) throw Error("\u8BF7\u5728\u666E\u901A\u4F1A\u8BDD\u4E2D\u5355\u72EC\u53D1\u9001 CLI \u547D\u4EE4\u3002");
+  if (provider.id === "antigravity" && name === "model") {
+    const parsed = /^(\S+)\s+(.+)$/.exec(args);
+    if (!parsed) throw Error("/cli-model MODEL PROMPT");
+    return { model: parsed[1], text: parsed[2] };
+  }
+  if (provider.id === "codex" && turn.codexServer) {
+    if (name === "fork" && !args && plan.resumeEntry?.nativeSessionId) return { fork: true };
+    if (name === "review") {
+      if (!args) return { review: { type: "uncommittedChanges" } };
+      if (/^base [^\s-]\S*$/.test(args)) return { review: { type: "baseBranch", branch: args.slice(5) } };
+      if (/^commit [a-f0-9]{7,64}$/i.test(args)) return { review: { type: "commit", sha: args.slice(7) } };
+      throw Error("/cli-review [base main | commit SHA]");
+    }
+  }
+  if (/^(?:permissions?|sandbox|mode|yolo|approve|settings|config|autopilot|bypass|trust)$/i.test(name)) {
+    throw Error("\u8BF7\u5728 DSH \u7684\u4F1A\u8BDD\u8BBE\u7F6E\u4E2D\u8C03\u6574\u6743\u9650\u3002");
+  }
+  if (provider.acp && plan.resumeEntry?.acpSession?.commands?.some((c) => c.name === name)) {
+    return { acp: "/" + name + (args ? " " + args : "") };
+  }
+  if (provider.id === "claude" && provider.promptOnStdin && plan.resumeEntry?.commands?.some((c) => c.name === name)) {
+    return { claude: "/" + name + (args ? " " + args : "") };
+  }
+  throw Error("\u5F53\u524D CLI \u4F1A\u8BDD\u672A\u63D0\u4F9B\u6B64\u547D\u4EE4\u3002\u8BF7\u5148\u53D1\u9001\u666E\u901A\u6D88\u606F\u5EFA\u7ACB\u4F1A\u8BDD\uFF0C\u6216\u4F7F\u7528\u539F\u751F\u7EC8\u7AEF\u3002");
+}
+
 // plugins/cli-bridge/src/host/providers.js
 import { existsSync } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { join as join4 } from "node:path";
+import { join as join6 } from "node:path";
+function claudeFastModel(id) {
+  return /^(?:opus|claude-opus-5(?:-5)?|claude-fable-5-2)(?:\[1m\])?$/i.test(id);
+}
 var BUILTIN = [
   {
     id: "claude",
@@ -2018,7 +2599,8 @@ var BUILTIN = [
     credentialPaths: [".claude/.credentials.json", ".claude/credentials.json"],
     probeArgs: ["auth", "status"],
     streamJson: true,
-    /** Claude Code's file-reading tool accepts image files written to disk. */
+    supportsFastMode: true,
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
     supportsImages: true,
     /** Supports `claude -p --resume <session_id>` for same-vendor continuation and model switches. */
     nativeSession: true,
@@ -2035,6 +2617,12 @@ var BUILTIN = [
     args: (model, prompt, options) => {
       const permissionMode = CLAUDE_PERMISSION_MODE[effectiveSandboxMode(options?.permissionMode)];
       const argv = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", permissionMode];
+      if (options?.streamInput) argv.push("--input-format", "stream-json");
+      if (options?.approvalStdio) argv.push("--permission-prompt-tool", "stdio");
+      if (options?.effort && !/haiku/i.test(model)) argv.push("--effort", options.effort);
+      if (options?.serviceTier && claudeFastModel(model)) {
+        argv.push("--settings", JSON.stringify({ fastMode: options.serviceTier === "fast" }));
+      }
       if (typeof options?.resumeSessionId === "string" && options.resumeSessionId !== "") {
         argv.push("--resume", options.resumeSessionId);
       }
@@ -2216,8 +2804,9 @@ var BUILTIN = [
       const argv = ["--no-auto-update"];
       const mode = effectiveSandboxMode(options?.permissionMode);
       if (mode === "read-only") argv.push("--sandbox", "read-only");
-      else if (mode === "workspace-write") argv.push("--sandbox", "workspace", "--always-approve");
+      else if (mode === "workspace-write") argv.push("--sandbox", "workspace");
       else argv.push("--sandbox", "off", "--always-approve");
+      if (options?.effort) argv.push("--reasoning-effort", options.effort);
       argv.push("agent", "stdio");
       return argv;
     },
@@ -2235,11 +2824,12 @@ var BUILTIN = [
       const argv = ["--no-auto-update", "--no-alt-screen", "--output-format", "streaming-json"];
       const mode = effectiveSandboxMode(options?.permissionMode);
       if (mode === "read-only") argv.push("--sandbox", "read-only");
-      else if (mode === "workspace-write") argv.push("--sandbox", "workspace", "--always-approve");
+      else if (mode === "workspace-write") argv.push("--sandbox", "workspace");
       else argv.push("--sandbox", "off", "--always-approve");
       if (!isDefaultModel(model)) argv.push("--model", model);
       if (typeof options?.effort === "string" && options.effort !== "") argv.push("--effort", options.effort);
-      argv.push("-p", prompt);
+      if (options?.promptFile) argv.push("--prompt-file", options.promptFile);
+      else argv.push("-p", prompt);
       return argv;
     }
   }
@@ -2279,7 +2869,7 @@ function buildProviders(config) {
       credentialPaths: Array.isArray(extra.credentialPaths) ? extra.credentialPaths : base.credentialPaths,
       env: extra.env !== null && typeof extra.env === "object" ? extra.env : {},
       supportsImages: typeof extra.images === "boolean" ? extra.images : base.supportsImages === true,
-      supportsFastMode: typeof extra.fastMode === "boolean" ? true : base.supportsFastMode === true,
+      supportsFastMode: base.supportsFastMode === true,
       defaultFastMode: typeof extra.fastMode === "boolean" ? extra.fastMode : void 0,
       streamJson: typeof extra.streamJson === "boolean" ? extra.streamJson : base.streamJson === true,
       acp: typeof extra.acp === "boolean" ? extra.acp : base.acp === true,
@@ -2302,7 +2892,7 @@ function hasEnvCredential(provider) {
 function quickDetect(provider) {
   const binPath = provider.command !== void 0 ? provider.command : whichSync(provider.bin, pathDirs());
   const home = homedir4();
-  let credentialPath = (provider.credentialPaths ?? []).map((entry) => isAnyFile(entry) || isDir(entry) ? entry : join4(home, entry)).find((candidate) => existsSync(candidate));
+  let credentialPath = (provider.credentialPaths ?? []).map((entry) => isAnyFile(entry) || isDir(entry) ? entry : join6(home, entry)).find((candidate) => existsSync(candidate));
   if (credentialPath === void 0 && Array.isArray(provider.envCredentials)) {
     const envVar = provider.envCredentials.find((name) => {
       const val = provider.env?.[name] ?? process.env[name];
@@ -2347,8 +2937,8 @@ ${discoverRun.err ?? ""}`);
 }
 
 // plugins/cli-bridge/src/host/state.js
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname as dirname2, join as join5 } from "node:path";
+import { mkdirSync, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname as dirname2, join as join7 } from "node:path";
 function sanitizeHiddenModelsList(list) {
   if (!Array.isArray(list)) return [];
   const seen = /* @__PURE__ */ new Set();
@@ -2362,7 +2952,7 @@ function sanitizeHiddenModelsList(list) {
   }
   return out;
 }
-function readState(filePath = STATE_FILE) {
+function readState(filePath2 = STATE_FILE) {
   const knownIds = new Set(BUILTIN.map((provider) => provider.id));
   const knownRoutes = new Set(BUILTIN.map((provider) => `${ROUTE_PREFIX}${provider.id}`));
   const fastCapableIds = new Set(BUILTIN.filter((provider) => provider.supportsFastMode === true).map((provider) => provider.id));
@@ -2383,7 +2973,7 @@ function readState(filePath = STATE_FILE) {
     }
     return false;
   };
-  const raw = readJson(filePath);
+  const raw = readJson(filePath2);
   const state = { connected: {}, wslConnected: {}, fastMode: {}, hiddenModels: {} };
   const connected = raw?.connected;
   if (connected !== null && typeof connected === "object") {
@@ -2418,10 +3008,10 @@ function readState(filePath = STATE_FILE) {
   }
   return state;
 }
-function writeState(state, filePath = STATE_FILE) {
+function writeState(state, filePath2 = STATE_FILE) {
   try {
-    mkdirSync(join5(filePath, ".."), { recursive: true });
-    writeFileSync(filePath, JSON.stringify(state, null, 2), "utf8");
+    mkdirSync(join7(filePath2, ".."), { recursive: true });
+    writeFileSync2(filePath2, JSON.stringify(state, null, 2), "utf8");
     return true;
   } catch {
     return false;
@@ -2475,10 +3065,10 @@ function sanitizeCachedModels(models) {
 function sameCachedModels(a, b) {
   return JSON.stringify(sanitizeCachedModels(a)) === JSON.stringify(sanitizeCachedModels(b));
 }
-function readModelCache(filePath = MODELS_CACHE_FILE) {
+function readModelCache(filePath2 = MODELS_CACHE_FILE) {
   const knownIds = new Set(BUILTIN.map((provider) => provider.id));
   const empty = { version: 1, local: {}, wsl: {} };
-  const raw = readJson(filePath);
+  const raw = readJson(filePath2);
   if (raw === void 0 || raw === null || typeof raw !== "object") return empty;
   if (raw.local !== null && typeof raw.local === "object") {
     for (const [providerId, entry] of Object.entries(raw.local)) {
@@ -2509,24 +3099,24 @@ function readModelCache(filePath = MODELS_CACHE_FILE) {
   }
   return empty;
 }
-function writeModelCache(cache, filePath = MODELS_CACHE_FILE) {
+function writeModelCache(cache, filePath2 = MODELS_CACHE_FILE) {
   try {
-    mkdirSync(dirname2(filePath), { recursive: true });
+    mkdirSync(dirname2(filePath2), { recursive: true });
     const payload = JSON.stringify({
       version: 1,
       local: cache?.local ?? {},
       wsl: cache?.wsl ?? {}
     }, null, 2);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${filePath2}.${process.pid}.${Date.now()}.tmp`;
     try {
-      writeFileSync(tmpPath, payload, "utf8");
-      renameSync(tmpPath, filePath);
+      writeFileSync2(tmpPath, payload, "utf8");
+      renameSync(tmpPath, filePath2);
     } catch {
       try {
         unlinkSync(tmpPath);
       } catch {
       }
-      writeFileSync(filePath, payload, "utf8");
+      writeFileSync2(filePath2, payload, "utf8");
     }
     return true;
   } catch {
@@ -2897,10 +3487,10 @@ function createStateController(rt) {
 // plugins/cli-bridge/src/host/detection.js
 import { spawn as spawn3 } from "node:child_process";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname3, join as join7 } from "node:path";
+import { dirname as dirname3, join as join9 } from "node:path";
 
 // plugins/cli-bridge/src/host/parsers.js
-import { readFileSync as readFileSync3 } from "node:fs";
+import { readFileSync as readFileSync4 } from "node:fs";
 function parseCodexServiceTierValue(value) {
   if (typeof value !== "string") return null;
   const normalized = value.trim().toLowerCase();
@@ -2910,7 +3500,7 @@ function parseCodexServiceTierValue(value) {
 }
 function readCodexConfigFastMode(configPath) {
   try {
-    const raw = readFileSync3(configPath, "utf8");
+    const raw = readFileSync4(configPath, "utf8");
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed === "" || trimmed.startsWith("#")) continue;
@@ -3516,12 +4106,12 @@ function parseCodexRateLimits(result) {
 }
 
 // plugins/cli-bridge/src/host/updates.js
-import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream, mkdirSync as mkdirSync2, realpathSync, rmSync } from "node:fs";
+import { createHash, randomUUID as randomUUID2 } from "node:crypto";
+import { createWriteStream as createWriteStream2, mkdirSync as mkdirSync2, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join8 } from "node:path";
 import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { pipeline as pipeline2 } from "node:stream/promises";
 var CODEX_STORE_PACKAGE_ID = "9PLM9XGG6VKS";
 var CODEX_RELEASES_BASE_URL = "https://releases.openai.com/codex/releases";
 var CODEX_NPM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
@@ -3614,10 +4204,10 @@ function resolveCodexReleaseAsset(releaseJson, version, target) {
 function codexDesktopWslInstallScript({
   archivePath,
   expectedVersion,
-  runtimeId = randomUUID(),
+  runtimeId = randomUUID2(),
   fromWindowsPath = false
 }) {
-  const safeId = String(runtimeId).replace(/[^a-zA-Z0-9._-]/g, "") || randomUUID();
+  const safeId = String(runtimeId).replace(/[^a-zA-Z0-9._-]/g, "") || randomUUID2();
   const archiveExpr = fromWindowsPath ? `archive_file=$(wslpath -u ${shSingleQuote(archivePath)})` : `archive_file=${shSingleQuote(archivePath)}`;
   return [
     "set -eu",
@@ -3659,7 +4249,7 @@ function codexDesktopWslInstallScript({
 }
 async function downloadCodexLinuxRuntime(version, target, {
   fetchImpl = globalThis.fetch,
-  tempDir = join6(tmpdir(), "dsh-cli-bridge", "codex-runtime"),
+  tempDir = join8(tmpdir(), "dsh-cli-bridge", "codex-runtime"),
   maxBytes = CODEX_RUNTIME_MAX_BYTES
 } = {}) {
   if (!CODEX_VERSION_RE.test(String(version ?? ""))) {
@@ -3676,7 +4266,7 @@ async function downloadCodexLinuxRuntime(version, target, {
   }
   const asset = resolveCodexReleaseAsset(await metaRes.json(), version, target);
   mkdirSync2(tempDir, { recursive: true });
-  const archivePath = join6(tempDir, `codex-${version}-${randomUUID()}.tar.gz`);
+  const archivePath = join8(tempDir, `codex-${version}-${randomUUID2()}.tar.gz`);
   const cleanup = () => {
     try {
       rmSync(archivePath, { force: true });
@@ -3707,7 +4297,7 @@ async function downloadCodexLinuxRuntime(version, target, {
       }
     });
     const source = typeof dlRes.body.getReader === "function" ? Readable.fromWeb(dlRes.body) : Readable.from(dlRes.body);
-    await pipeline(source, verifier, createWriteStream(archivePath, { flags: "wx", mode: 384 }), { signal: dlSignal });
+    await pipeline2(source, verifier, createWriteStream2(archivePath, { flags: "wx", mode: 384 }), { signal: dlSignal });
     const actualSha = hash.digest("hex");
     if (actualSha !== asset.sha256) {
       throw new Error("Downloaded Codex Linux runtime failed SHA-256 verification.");
@@ -4089,7 +4679,7 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
     let signedIn = null;
     let quota = [];
     let publishedEarly = false;
-    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join7(homedir5(), ".codex", "config.toml")) : null;
+    const configFastMode = provider.id === "codex" ? readCodexConfigFastMode(join9(homedir5(), ".codex", "config.toml")) : null;
     if (detected.binPath !== null) {
       const verProbe = await probeVersion(detected.binPath, provider);
       version = verProbe.version;
@@ -4102,7 +4692,7 @@ ${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", par
           discovered = parseModelList(discoverRun.out);
         }
         if (discovered.length === 0 && typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
-          const cacheFile = join7(homedir5(), provider.modelsCachePath);
+          const cacheFile = join9(homedir5(), provider.modelsCachePath);
           const rawCache = readJson(cacheFile);
           if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
         }
@@ -4559,6 +5149,660 @@ ${run.err}`);
 
 // plugins/cli-bridge/src/host/http.js
 import { randomBytes } from "node:crypto";
+import { homedir as homedir7 } from "node:os";
+
+// plugins/cli-bridge/src/host/terminal-session.js
+import { mkdirSync as mkdirSync3, renameSync as renameSync2, writeFileSync as writeFileSync4 } from "node:fs";
+import { readdir as readdir2, readFile, stat } from "node:fs/promises";
+import { homedir as homedir6 } from "node:os";
+import { join as join11 } from "node:path";
+
+// plugins/cli-bridge/src/host/prompt.js
+import { createHash as createHash2 } from "node:crypto";
+import { copyFileSync, existsSync as existsSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join10 } from "node:path";
+function normalizeTextForHash(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").trim();
+}
+function hashText(text) {
+  return createHash2("sha256").update(normalizeTextForHash(text), "utf8").digest("hex");
+}
+function extractAssistantPlainText(message) {
+  if (message === null || typeof message !== "object") return "";
+  if (typeof message.content === "string") return normalizeTextForHash(message.content);
+  if (!Array.isArray(message.content)) return "";
+  const parts = [];
+  for (const block of message.content) {
+    if (block?.type === "text") parts.push(String(block.text ?? ""));
+  }
+  return normalizeTextForHash(parts.join(""));
+}
+function hashMessages(messages) {
+  const hash = createHash2("sha256");
+  const list = Array.isArray(messages) ? messages : [];
+  hash.update(`len:${list.length}
+`, "utf8");
+  for (const message of list) {
+    if (message === null || typeof message !== "object") {
+      hash.update("null\n", "utf8");
+      continue;
+    }
+    const role = String(message.role ?? "");
+    const canonicalBlocks = [];
+    if (typeof message.content === "string") {
+      canonicalBlocks.push(["text", message.content.replace(/\r\n/g, "\n")]);
+    } else if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block === null || typeof block !== "object") continue;
+        if (block.type === "text") {
+          canonicalBlocks.push(["text", String(block.text ?? "").replace(/\r\n/g, "\n")]);
+        } else if (block.type === "tool-call") {
+          canonicalBlocks.push(["tool-call", block.id, String(block.name ?? ""), String(block.arguments ?? "")]);
+        } else if (block.type === "image") {
+          const att = block.attachment ?? {};
+          canonicalBlocks.push(["image", String(att.attachmentId ?? att.id ?? att.path ?? att.name ?? att.mediaType ?? "")]);
+        } else if (block.type === "file") {
+          const att = block.attachment ?? {};
+          canonicalBlocks.push(["file", String(att.attachmentId ?? att.id ?? att.path ?? att.name ?? "")]);
+        }
+      }
+    }
+    hash.update(JSON.stringify([role, message.source?.kind, message.source?.name, message.toolCallId, message.isError, canonicalBlocks]) + "\n", "utf8");
+  }
+  return hash.digest("hex");
+}
+var automaticSources = /* @__PURE__ */ new Set(["runtime-context", "skill-catalog", "agent-instructions", "system-prompt", "time-context", "latest-reminder"]);
+function isReminder(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  return trimmed.startsWith("<system-reminder>") && trimmed.endsWith("</system-reminder>");
+}
+function selectCliMessages(messages, includeSystemPrompt = false, sessionInstructions = false) {
+  if (!Array.isArray(messages)) return [];
+  if (includeSystemPrompt) return messages;
+  const selected = [];
+  for (const message of messages) {
+    if (!message) continue;
+    if (sessionInstructions && (message.source?.kind === "agent-instructions" || message.source?.kind === "system-prompt")) {
+      selected.push(message);
+      continue;
+    }
+    if (message.role === "system" || message.role === "developer") continue;
+    const kind = message.source?.kind;
+    if (message.role === "user" && kind !== "user" && kind !== "skill-invocation") {
+      if (automaticSources.has(kind)) continue;
+      if (isReminder(message.content)) continue;
+      if (Array.isArray(message.content)) {
+        const content = message.content.filter((block) => block?.type !== "text" || !isReminder(block.text));
+        if (content.length === 0) continue;
+        if (content.length !== message.content.length) {
+          selected.push({ ...message, content });
+          continue;
+        }
+      }
+    }
+    selected.push(message);
+  }
+  return selected;
+}
+function estimateMessagesChars(options, includeSystemPrompt = false) {
+  let chars = 0;
+  if (includeSystemPrompt && typeof options?.system === "string") chars += options.system.length;
+  for (const message of options?.messages ?? []) {
+    if (message === null || typeof message !== "object") continue;
+    if (typeof message.content === "string") {
+      chars += message.content.length;
+      continue;
+    }
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type === "text") chars += String(block.text ?? "").length;
+      else if (block?.type === "tool-call") chars += String(block.name ?? "").length + String(block.arguments ?? "").length;
+      else if (block?.type === "reasoning") {
+        const raw = String(block.text ?? "").trim();
+        if (raw.startsWith("\u25B8")) chars += Math.min(raw.length, 320);
+      }
+    }
+  }
+  return chars;
+}
+function extractCliActionLine(reasoningText) {
+  if (typeof reasoningText !== "string") return null;
+  const trimmed = reasoningText.trim();
+  if (!trimmed.startsWith("\u25B8")) return null;
+  const lines = trimmed.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter((line) => line !== "");
+  if (lines.length === 0) return null;
+  const joined = lines.length === 1 ? lines[0] : `${lines[0]} => ${lines.slice(1).join(" | ")}`;
+  return joined.length > 320 ? `${joined.slice(0, 320)}\u2026` : joined;
+}
+var MAX_ACTION_LEDGER_LINES = 24;
+var MAX_ACTION_LEDGER_CHARS = 4e3;
+function blocksToText(blocks, { images, imageSlots, preserveToolLedger = true } = {}) {
+  if (typeof blocks === "string") return blocks.trim();
+  if (!Array.isArray(blocks)) return "";
+  const parts = [];
+  const actions = [];
+  for (const block of blocks) {
+    switch (block?.type) {
+      case "text":
+        parts.push(String(block.text ?? ""));
+        break;
+      case "tool-call":
+        parts.push(`[assistant called tool "${block.name}"${block.id ? ` (${block.id})` : ""} with ${String(block.arguments ?? "").slice(0, 2e3)}]`);
+        break;
+      case "image":
+        if (imageSlots !== void 0 && block?.attachment !== void 0) {
+          const slotIndex = imageSlots.length + 1;
+          const token = `[[DSH_IMAGE_${slotIndex}]]`;
+          imageSlots.push({ index: slotIndex, token, attachment: block.attachment });
+          parts.push(token);
+        } else if (images !== void 0 && block?.attachment !== void 0) {
+          images.push(block.attachment);
+        } else {
+          parts.push("[image attachment omitted: this route accepts text only]");
+        }
+        break;
+      case "file": {
+        const name = String(block.attachment?.name ?? "unnamed");
+        const pathHint = typeof block.attachment?.path === "string" && block.attachment.path !== "" ? ` (${block.attachment.path})` : "";
+        parts.push(`[file attachment: ${name}${pathHint}]`);
+        break;
+      }
+      case "reasoning":
+        if (preserveToolLedger) {
+          const action = extractCliActionLine(block.text);
+          if (action !== null) actions.push(action);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (actions.length > 0) {
+    let selected = actions;
+    if (selected.length > MAX_ACTION_LEDGER_LINES) {
+      const head = selected.slice(0, 6);
+      const tail = selected.slice(-18);
+      selected = [...head, `[... ${selected.length - head.length - tail.length} tool steps omitted ...]`, ...tail];
+    }
+    const ledgerLines = [];
+    let ledgerChars = 0;
+    for (const line of selected) {
+      if (ledgerChars + line.length + 3 > MAX_ACTION_LEDGER_CHARS && ledgerLines.length > 0) {
+        ledgerLines.push("- [... additional tool steps truncated ...]");
+        break;
+      }
+      ledgerLines.push(`- ${line}`);
+      ledgerChars += line.length + 3;
+    }
+    parts.unshift(`[CLI tool actions in this turn:
+${ledgerLines.join("\n")}
+]`);
+  }
+  return parts.filter((part) => part.trim() !== "").join("\n").trim();
+}
+var IMAGE_EXTENSIONS = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif"
+};
+async function saveImageToDisk(attachments, ref, dir, index) {
+  const extension = IMAGE_EXTENSIONS[ref?.mediaType] ?? "png";
+  const file = join10(dir, `image-${index}.${extension}`);
+  try {
+    const hostPath = typeof attachments?.imageHostPath === "function" ? attachments.imageHostPath(ref) : void 0;
+    if (typeof hostPath === "string" && hostPath !== "" && existsSync2(hostPath)) {
+      copyFileSync(hostPath, file);
+      return file;
+    }
+  } catch {
+  }
+  try {
+    if (typeof attachments?.readImage === "function") {
+      const stored = await attachments.readImage(ref);
+      if (stored?.data !== void 0 && stored.data !== null) {
+        writeFileSync3(file, stored.data);
+        return file;
+      }
+    }
+  } catch {
+  }
+  return void 0;
+}
+function sliceOversizedText(text, budget) {
+  if (text.length <= budget) return text;
+  if (budget <= 120) return text.slice(Math.max(0, text.length - budget));
+  const headSize = Math.floor(budget * 0.3);
+  const tailSize = Math.max(0, budget - headSize - 120);
+  let head = text.slice(0, headSize);
+  const headNl = head.lastIndexOf("\n");
+  if (headNl > headSize * 0.6) head = head.slice(0, headNl);
+  let tail = text.slice(text.length - tailSize);
+  const tailNl = tail.indexOf("\n");
+  if (tailNl >= 0 && tailNl < tailSize * 0.3) tail = tail.slice(tailNl + 1);
+  const omitted = Math.max(0, text.length - head.length - tail.length);
+  return `${head}
+
+[... trimmed by CLI Bridge: ${omitted} characters omitted ...]
+
+${tail}`;
+}
+function trimTranscriptEntries(entries, budget) {
+  if (entries.length === 0) return "";
+  const full = entries.map((entry) => entry.text).join("\n\n");
+  if (full.length <= budget) return full;
+  const lastIndex = entries.length - 1;
+  const lastEntry = entries[lastIndex];
+  if (lastEntry.text.length + 120 >= budget) {
+    return sliceOversizedText(lastEntry.text, budget);
+  }
+  const firstUserIndex = entries.findIndex((entry) => entry.role === "user");
+  const includeFirstUser = firstUserIndex >= 0 && firstUserIndex < lastIndex;
+  const markerReserve = 120;
+  let headText = null;
+  let remaining = budget - markerReserve;
+  if (includeFirstUser) {
+    const headCap = Math.min(Math.floor(budget * 0.2), 6e3);
+    const rawFirst = entries[firstUserIndex].text;
+    if (rawFirst.length <= headCap && rawFirst.length + lastEntry.text.length + 4 <= remaining) {
+      headText = rawFirst;
+      remaining -= headText.length + 2;
+    } else if (headCap > 300 && headCap + lastEntry.text.length + 4 <= remaining) {
+      headText = sliceOversizedText(rawFirst, headCap);
+      remaining -= headText.length + 2;
+    }
+  }
+  const tailEntries = [];
+  let tailChars = 0;
+  const stopAt = headText !== null ? firstUserIndex + 1 : 0;
+  for (let i = lastIndex; i >= stopAt; i -= 1) {
+    const candidate = entries[i].text;
+    const addLen = candidate.length + (tailEntries.length > 0 ? 2 : 0);
+    if (tailEntries.length > 0 && tailChars + addLen > remaining) break;
+    tailEntries.push(candidate);
+    tailChars += addLen;
+  }
+  tailEntries.reverse();
+  const keptStartIndex = lastIndex - tailEntries.length + 1;
+  const omittedCount = keptStartIndex - (headText !== null ? firstUserIndex + 1 : 0);
+  const parts = [];
+  if (headText !== null) parts.push(headText);
+  if (omittedCount > 0) {
+    parts.push(`[... ${omittedCount} earlier message(s) omitted by CLI Bridge to stay within prompt budget ...]`);
+  }
+  parts.push(...tailEntries);
+  const joined = parts.join("\n\n");
+  return joined.length <= budget ? joined : sliceOversizedText(joined, budget);
+}
+function formatHandoffSection(handoff) {
+  if (handoff === null || handoff === void 0 || typeof handoff !== "object") return null;
+  const toLabel = handoff.toModel ? `${handoff.toProviderName} (${handoff.toModel})` : String(handoff.toProviderName ?? "this CLI");
+  const fromLabel = handoff.fromModel ? `${handoff.fromProviderName} (${handoff.fromModel})` : String(handoff.fromProviderName ?? "another agent");
+  if (handoff.kind === "cross-vendor") {
+    return [
+      "### HANDOFF CONTEXT",
+      `Earlier turns in this conversation were handled by ${fromLabel}. You (${toLabel}) are now continuing this session.`,
+      "Concise summaries of prior CLI tool actions are included inline where available. Workspace files on disk may already reflect earlier edits; rely on your own tools and inspect current files directly rather than assuming the previous agent's tools, MCP servers, or internal state."
+    ].join("\n");
+  }
+  if (handoff.kind === "cross-vendor-return") {
+    return [
+      "### HANDOFF CONTEXT",
+      `Your native CLI session is being resumed. Between your previous turn and now, intervening turn(s) were handled by ${fromLabel} (shown below).`,
+      "Workspace files on disk may have changed during those intervening turns; inspect current file contents before making further edits."
+    ].join("\n");
+  }
+  if (handoff.kind === "external-history") {
+    return [
+      "### HANDOFF CONTEXT",
+      `Earlier turns in this conversation were handled by another model or agent in DeepSeek Harness. You (${toLabel}) are now continuing this session.`,
+      "Workspace files on disk may already reflect earlier changes; rely on your own tools and inspect current files directly rather than assuming the previous agent's tools or internal state."
+    ].join("\n");
+  }
+  return null;
+}
+async function materializeImageSlots(entries, imageSlots, { images, tempDir, attachments, savedImages, translatePath, native }) {
+  if (images !== true || imageSlots.length === 0 || tempDir === void 0) {
+    return null;
+  }
+  const saved = [];
+  const replacements = /* @__PURE__ */ new Map();
+  for (const slot of imageSlots) {
+    const rawFile = await saveImageToDisk(attachments, slot.attachment, tempDir, slot.index);
+    if (rawFile !== void 0) {
+      const displayFile = typeof translatePath === "function" ? translatePath(rawFile) : rawFile;
+      saved.push(displayFile);
+      const marker = `[Attached image #${slot.index}: ${displayFile}]`;
+      native?.images.push({
+        marker,
+        hostPath: rawFile,
+        path: displayFile,
+        name: slot.attachment.name || "image-" + slot.index,
+        mimeType: slot.attachment.mediaType ?? "image/png"
+      });
+      replacements.set(slot.token, marker);
+    } else {
+      replacements.set(slot.token, `[image attachment #${slot.index} unavailable]`);
+    }
+  }
+  for (const entry of entries) {
+    for (const [token, replacement] of replacements) {
+      if (entry.text.includes(token)) entry.text = entry.text.split(token).join(replacement);
+    }
+  }
+  if (Array.isArray(savedImages)) savedImages.push(...saved);
+  if (native || saved.length === 0) return null;
+  return [
+    `### IMAGES (${saved.length})`,
+    "The user attached these image files to the conversation (also referenced inline at each turn). Open each one with",
+    "your file-reading tool before answering, and describe what it shows instead of talking about the file itself:",
+    ...saved.map((file, index) => `${index + 1}. ${file}`)
+  ].join("\n");
+}
+function formatTranscriptEntries(messages, { includeSystemPrompt, images, imageSlots, preserveToolLedger, simple = false }) {
+  const entries = [];
+  for (const message of messages ?? []) {
+    if (message === null || typeof message !== "object") continue;
+    const blockOpts = {
+      imageSlots: images === true ? imageSlots : void 0,
+      preserveToolLedger
+    };
+    if (message.role === "system" || message.role === "developer" || includeSystemPrompt && message.source?.kind === "agent-instructions") {
+      if (!includeSystemPrompt) continue;
+      const text = blocksToText(message.content, blockOpts);
+      if (text !== "") entries.push({ role: "system", text: `### SYSTEM
+${text}` });
+      continue;
+    }
+    if (message.role === "user") {
+      const text = blocksToText(message.content, blockOpts);
+      if (text !== "") entries.push({ role: "user", skill: message.source?.kind === "skill-invocation", text: simple ? text : `### USER
+${text}` });
+      continue;
+    }
+    if (message.role === "assistant") {
+      const text = blocksToText(message.content, blockOpts);
+      if (text !== "") entries.push({ role: "assistant", text: `### ASSISTANT
+${text}` });
+      continue;
+    }
+    if (message.role === "tool") {
+      const text = blocksToText(message.content, blockOpts);
+      const id = message.toolCallId ?? message.source?.callId;
+      const label = message.isError ? "TOOL ERROR" : "TOOL RESULT";
+      entries.push({ role: "tool", text: `### ${label}${id ? " " + id : ""}
+${text || "[empty result]"}` });
+    }
+  }
+  return entries;
+}
+function formatPermissionSection(permissionMode) {
+  if (permissionMode === "read-only") {
+    return [
+      "### PERMISSION MODE: READ-ONLY",
+      "This session is read-only. Do not create, modify, or delete files, and do not run",
+      "commands that change system or repository state. Investigate and answer only."
+    ].join("\n");
+  }
+  if (permissionMode === "workspace-write") {
+    return [
+      "### PERMISSION MODE: WORKSPACE WRITE",
+      "You may change files inside the session workspace, but not outside it, and not the",
+      "system configuration it depends on."
+    ].join("\n");
+  }
+  return null;
+}
+function budgetNativeTurn(entries, budget, { native, tempDir, translatePath }) {
+  const start = entries.findLastIndex((e) => e.role === "assistant" || e.role === "tool") + 1;
+  const current = entries.slice(start);
+  if (!current.some((entry) => entry.role === "user")) return entries;
+  const combined = () => current.map((entry) => entry.text).join("\n\n");
+  if (tempDir && combined().length > budget) {
+    const spill = (name, text) => {
+      const hostPath = join10(tempDir, name);
+      writeFileSync3(hostPath, text, { mode: 384 });
+      const path = translatePath ? translatePath(hostPath) : hostPath;
+      const marker = "Read the full " + name + " before answering: " + JSON.stringify(path);
+      native.files.push({ name, path, marker });
+      return marker;
+    };
+    let index = 0;
+    for (const entry of current) {
+      if (entry.skill && combined().length > budget) {
+        entry.text = spill("skill-" + ++index + ".md", entry.text);
+      }
+    }
+    if (combined().length > budget) {
+      const full = combined();
+      const ref = spill("request.md", full);
+      if (budget < ref.length) throw new Error("maxPromptChars is too small for the request file path.");
+      let preview = full;
+      const kept = [ref];
+      let remaining = budget - ref.length;
+      for (const { marker } of [...native.images, ...native.files]) {
+        if (!preview.includes(marker) || marker.length + 2 > remaining) continue;
+        kept.push(marker);
+        remaining -= marker.length + 2;
+        preview = preview.replaceAll(marker, "");
+      }
+      kept.push(sliceOversizedText(preview, Math.max(0, remaining - 2)));
+      return [{ role: "user", text: kept.filter(Boolean).join("\n\n") }];
+    }
+  }
+  return [...entries.slice(0, start), { role: "user", text: combined() }];
+}
+async function composePrompt(options, config, delta) {
+  const {
+    cwd,
+    includeSystemPrompt,
+    maxPromptChars,
+    images,
+    preserveToolLedger = true,
+    permissionMode,
+    handoff = null,
+    native,
+    skillCatalog
+  } = config;
+  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
+  const list = selectCliMessages(options.messages, includeSystemPrompt, config.sessionInstructions);
+  const simple = !handoff && list.every((m) => m?.role === "user");
+  const imageSlots = [];
+  let entries = formatTranscriptEntries(native ? await nativeMessages(list, config) : list, {
+    includeSystemPrompt: includeSystemPrompt || config.sessionInstructions,
+    images,
+    imageSlots,
+    preserveToolLedger,
+    simple
+  });
+  const imageSection = await materializeImageSlots(entries, imageSlots, config);
+  const prefix = [];
+  const system = typeof options.system === "string" ? options.system.trim() : "";
+  if (!delta && includeSystemPrompt && system) {
+    const cap = Math.floor(limit * 0.25);
+    prefix.push("<harness_system_prompt>\n" + sliceOversizedText(system, cap) + "\n</harness_system_prompt>");
+  }
+  if (!delta && skillCatalog) {
+    const cap = Math.min(16e3, Math.floor(limit * 0.15));
+    if (cap > 120) {
+      const catalog = skillCatalog.length > cap ? skillCatalog.slice(0, skillCatalog.lastIndexOf("\n", cap)) : skillCatalog;
+      if (catalog.includes("\n")) prefix.push(catalog);
+    }
+  }
+  const notice = formatHandoffSection(handoff);
+  if (notice) prefix.push(notice);
+  const suffix = [imageSection, config.toolInstructions].filter(Boolean);
+  if (includeSystemPrompt) {
+    const permission = formatPermissionSection(permissionMode);
+    if (permission) suffix.push(permission);
+    suffix.push([
+      delta ? "DeepSeek Harness is continuing this session with one model turn." : "DeepSeek Harness is routing one model turn to you.",
+      "Session workspace: " + cwd,
+      "Reply with the assistant message for this session, in the language of the last USER message.",
+      "Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.",
+      "If the request needs file edits or commands, do them in the session workspace."
+    ].join("\n"));
+  }
+  const overhead = [...prefix, ...suffix].reduce((sum, section) => sum + section.length + 2, 0);
+  if (config.toolInstructions && overhead >= limit) throw new Error("maxPromptChars is too small for tool and permission instructions.");
+  const budget = Math.max(0, limit - overhead);
+  if (native) entries = budgetNativeTurn(entries, budget, config);
+  const body = trimTranscriptEntries(entries, budget);
+  let prompt = [...prefix, body, ...suffix].filter(Boolean).join("\n\n");
+  if (native) {
+    native.images = native.images.filter((image) => prompt.includes(image.marker));
+    if (config.savedImages) config.savedImages.splice(0, config.savedImages.length, ...native.images.map((i) => i.path));
+    if (native.provider === "codex" && native.images.length) {
+      for (const image of native.images) prompt = prompt.replace(image.marker, "");
+      prompt = prompt.trim();
+    }
+  }
+  return sliceOversizedText(prompt, limit);
+}
+function buildPrompt(options, config) {
+  return composePrompt(options, config, false);
+}
+function buildDeltaPrompt(messages, config) {
+  return composePrompt({ messages }, config, true);
+}
+
+// plugins/cli-bridge/src/host/terminal-session.js
+var validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/.test(id);
+function createTerminalBindings(stateFile) {
+  const root = stateFile ? stateFile + ".terminals" : null;
+  const memory = /* @__PURE__ */ new Map();
+  const key = (sessionId, route, cwd) => hashText(JSON.stringify([sessionId, route, cwd]));
+  return {
+    save(sessionId, route, cwd, text, nativeId) {
+      if (!sessionId || !validId(nativeId) || !text) return;
+      const id = key(sessionId, route, cwd);
+      const entry = { nativeId, answer: hashText(text) };
+      memory.set(id, entry);
+      if (memory.size > 256) memory.delete(memory.keys().next().value);
+      if (!root) return;
+      try {
+        mkdirSync3(root, { recursive: true, mode: 448 });
+        const path = join11(root, id + ".json");
+        const temp = path + "." + process.pid + ".tmp";
+        writeFileSync4(temp, JSON.stringify(entry), { mode: 384 });
+        renameSync2(temp, path);
+      } catch {
+      }
+    },
+    lookup(sessionId, route, cwd, text) {
+      const id = key(sessionId, route, cwd);
+      const entry = memory.get(id) ?? (root && readJson(join11(root, id + ".json")));
+      return validId(entry?.nativeId) && entry.answer === hashText(text) ? entry.nativeId : null;
+    }
+  };
+}
+async function legacyAntigravityId(root, message, text, time) {
+  if (!root || !text || !Array.isArray(message.content)) return null;
+  const ids = /* @__PURE__ */ new Set();
+  for (const block of message.content) {
+    if (block.type !== "reasoning" || typeof block.text !== "string") continue;
+    for (const match of block.text.replaceAll("\\", "/").matchAll(/antigravity-cli\/brain\/([a-f\d-]{36})\/\.system_generated\/steps\//gi)) {
+      ids.add(match[1]);
+    }
+  }
+  if (ids.size !== 1) return null;
+  const [id] = ids;
+  try {
+    const file = join11(root, id, ".system_generated", "logs", "transcript.jsonl");
+    if ((await stat(file)).size > 16 * 1024 * 1024) return null;
+    const lines = (await readFile(file, "utf8")).trim().split("\n");
+    const last = JSON.parse(lines.at(-1));
+    if (last.type === "PLANNER_RESPONSE" && last.source === "MODEL" && Math.abs(Date.parse(last.created_at) - time) < 12e4 && hashText(last.content) === hashText(text)) return id;
+  } catch {
+  }
+  return null;
+}
+async function legacyCodexId(home, cwd, turns, time, text) {
+  if (!text || !cwd || !Number.isFinite(time)) return null;
+  const minutes = /* @__PURE__ */ new Map();
+  for (const turn of turns) {
+    if (!Number.isFinite(turn)) continue;
+    for (let offset = -1; offset <= 2; offset++) {
+      const date = new Date(turn + offset * 6e4);
+      const local = new Date(date.getTime() - date.getTimezoneOffset() * 6e4).toISOString();
+      const day = local.slice(0, 10);
+      if (!minutes.has(day)) minutes.set(day, /* @__PURE__ */ new Set());
+      minutes.get(day).add(local.slice(0, 16).replace(":", "-"));
+    }
+  }
+  const digest = hashText(text);
+  let match = null;
+  for (const [day, starts] of minutes) {
+    const dir = join11(home, "sessions", ...day.split("-"));
+    const files = await readdir2(dir, { withFileTypes: true }).catch(() => []);
+    for (const file of files) {
+      if (!file.isFile() || !file.name.startsWith("rollout-") || !starts.has(file.name.slice(8, 24)) || !file.name.endsWith(".jsonl")) continue;
+      try {
+        const path = join11(dir, file.name);
+        if ((await stat(path)).size > 32 * 1024 * 1024) continue;
+        const lines = (await readFile(path, "utf8")).trim().split("\n");
+        const { type, payload: meta } = JSON.parse(lines[0]);
+        if (type !== "session_meta" || meta.originator !== "dsh_cli_bridge" || meta.cwd !== cwd || !validId(meta.id) || !file.name.endsWith("-" + meta.id + ".jsonl")) continue;
+        let answer = "";
+        let completed = null;
+        for (const line of lines.slice(1)) {
+          const { type: type2, payload, timestamp } = JSON.parse(line);
+          if (type2 === "event_msg" && payload.type === "task_started") {
+            answer = "";
+            completed = null;
+          } else if (type2 === "response_item" && payload.type === "message" && payload.role === "assistant") {
+            for (const block of payload.content) if (block.type === "output_text") answer += block.text;
+          } else if (type2 === "event_msg" && payload.type === "task_complete") {
+            completed = Date.parse(timestamp);
+          }
+        }
+        if (!Number.isFinite(completed) || Math.abs(completed - time) > 1e4 || hashText(answer) !== digest) continue;
+        if (match && match !== meta.id) return null;
+        match = meta.id;
+      } catch {
+      }
+    }
+  }
+  return match;
+}
+async function terminalSession(rt, { sessionId, route }) {
+  const target = rt.resolveRoute(route);
+  if (!target || typeof sessionId !== "string" || !sessionId) throw Error("Invalid CLI session");
+  const { ctx, services, terminalBindings } = rt;
+  const activity = await services.activity.handle({ action: "cli-activity", sessionId, route });
+  if (activity?.running) return { status: "running" };
+  const session = ctx.get("sessions")?.get(sessionId) ?? await ctx.get("sessionData")?.open(sessionId, { mode: "read" });
+  if (!session?.readEvents) return { status: "missing" };
+  const cwd = rt.cfg.cwd || session.header.cwd;
+  const distro = target.distro ?? parseWslUncPath(cwd)?.distro;
+  const events = await session.readEvents();
+  const visible = session.surface?.nodes && new Set(session.surface.nodes);
+  const isChat = (e) => e.type === "assistant/message" || e.type === "user/message";
+  const latest = events.findLast((e) => isChat(e) && (!visible || visible.has(e.seq)));
+  if (!latest && events.some(isChat)) return { status: "missing" };
+  let nativeId = null;
+  if (latest) {
+    const message = latest.data.message;
+    if (!rt.nativeSessionsEnabled || target.provider.nativeSession === false || latest.seq < session.inheritedEventCount || latest.type !== "assistant/message" || message?.source?.provider !== route) return { status: "missing" };
+    const text = extractAssistantPlainText(message);
+    nativeId = terminalBindings.lookup(sessionId, route, cwd, text);
+    if (!nativeId && !distro) {
+      if (target.provider.id === "antigravity") {
+        nativeId = await legacyAntigravityId(rt.thoughtRoot, message, text, latest.time);
+      } else if (target.provider.id === "codex") {
+        const home = target.provider.env?.CODEX_HOME || process.env.CODEX_HOME || join11(homedir6(), ".codex");
+        const turns = events.filter((e) => e.type === "user/message" && (!visible || visible.has(e.seq)) && e.seq >= (session.inheritedEventCount ?? 0)).map((e) => e.time);
+        nativeId = await legacyCodexId(home, cwd, turns, latest.time, text);
+      }
+      if (nativeId) terminalBindings.save(sessionId, route, cwd, text, nativeId);
+    }
+    if (!nativeId) return { status: "missing" };
+  }
+  const binPath = distro ? rt.wslProbeCache.get(distro)?.providers?.[target.provider.id]?.binPath : await services.detection.resolveLocalBinary(target.provider);
+  if (!binPath && !distro) return { status: "unavailable" };
+  return { status: nativeId ? "resume" : "blank", nativeId, messageId: latest?.data.message.id ?? null, binPath, cwd };
+}
 
 // shared/http.js
 function jsonResponse(res, status, value) {
@@ -4653,6 +5897,28 @@ function registerHttpRoute(rt) {
               return;
             }
             const targetDistro = typeof payload?.distro === "string" && payload.distro.trim() !== "" ? payload.distro.trim() : null;
+            if (payload?.action === "cli-terminal") {
+              const terminal = await terminalSession(rt, payload);
+              jsonResponse(res, 200, { ok: true, nonce, terminal });
+              return;
+            }
+            if (["cli-activity", "cli-answer", "cli-steer", "cli-cancel-child"].includes(payload?.action)) {
+              const activity = await services.activity.handle(payload);
+              jsonResponse(res, 200, { ok: true, nonce, activity });
+              return;
+            }
+            if (payload?.action === "cli-catalog") {
+              const target = rt.resolveRoute(payload.route);
+              if (target?.provider.id !== "grok" || !ctx.get("sessions")?.get(payload.sessionId)) {
+                jsonResponse(res, 400, { ok: false, error: "Invalid Grok session" });
+                return;
+              }
+              const linuxHome = rt.wslProbeCache.get(target.distro)?.home;
+              const home = target.distro ? linuxHome && toWslUncPath(target.distro, linuxHome) : homedir7();
+              const catalog = await grokCatalog([rt.sessionCwd(payload), home].filter(Boolean));
+              jsonResponse(res, 200, { ok: true, nonce, catalog });
+              return;
+            }
             if (payload?.action === "refresh") {
               if (targetDistro !== null) {
                 await services.wslEnv.refreshWslDistros();
@@ -4769,523 +6035,10 @@ function registerHttpRoute(rt) {
   }, "dsh-workbench: settings route");
 }
 
-// plugins/cli-bridge/src/host/prompt.js
-import { createHash as createHash2 } from "node:crypto";
-import { copyFileSync, existsSync as existsSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join8 } from "node:path";
-function normalizeTextForHash(text) {
-  return String(text ?? "").replace(/\r\n/g, "\n").trim();
-}
-function hashText(text) {
-  return createHash2("sha256").update(normalizeTextForHash(text), "utf8").digest("hex");
-}
-function extractAssistantPlainText(message) {
-  if (message === null || typeof message !== "object") return "";
-  if (typeof message.content === "string") return normalizeTextForHash(message.content);
-  if (!Array.isArray(message.content)) return "";
-  const parts = [];
-  for (const block of message.content) {
-    if (block?.type === "text") parts.push(String(block.text ?? ""));
-  }
-  return normalizeTextForHash(parts.join(""));
-}
-function hashMessages(messages) {
-  const hash = createHash2("sha256");
-  const list = Array.isArray(messages) ? messages : [];
-  hash.update(`len:${list.length}
-`, "utf8");
-  for (const message of list) {
-    if (message === null || typeof message !== "object") {
-      hash.update("null\n", "utf8");
-      continue;
-    }
-    const role = String(message.role ?? "");
-    const canonicalBlocks = [];
-    if (typeof message.content === "string") {
-      canonicalBlocks.push(["text", message.content.replace(/\r\n/g, "\n")]);
-    } else if (Array.isArray(message.content)) {
-      for (const block of message.content) {
-        if (block === null || typeof block !== "object") continue;
-        if (block.type === "text") {
-          canonicalBlocks.push(["text", String(block.text ?? "").replace(/\r\n/g, "\n")]);
-        } else if (block.type === "tool-call") {
-          canonicalBlocks.push(["tool-call", String(block.name ?? ""), String(block.arguments ?? "")]);
-        } else if (block.type === "image") {
-          const att = block.attachment ?? {};
-          canonicalBlocks.push(["image", String(att.id ?? att.path ?? att.name ?? att.mediaType ?? "")]);
-        } else if (block.type === "file") {
-          const att = block.attachment ?? {};
-          canonicalBlocks.push(["file", String(att.id ?? att.path ?? att.name ?? "")]);
-        }
-      }
-    }
-    hash.update(JSON.stringify([role, canonicalBlocks]) + "\n", "utf8");
-  }
-  return hash.digest("hex");
-}
-var automaticSources = /* @__PURE__ */ new Set(["runtime-context", "skill-catalog", "agent-instructions", "time-context", "latest-reminder"]);
-function isReminder(text) {
-  if (typeof text !== "string") return false;
-  const trimmed = text.trim();
-  return trimmed.startsWith("<system-reminder>") && trimmed.endsWith("</system-reminder>");
-}
-function selectCliMessages(messages, includeSystemPrompt = false) {
-  if (!Array.isArray(messages)) return [];
-  if (includeSystemPrompt) return messages;
-  const selected = [];
-  for (const message of messages) {
-    if (!message || message.role === "system" || message.role === "developer") continue;
-    const kind = message.source?.kind;
-    if (message.role === "user" && kind !== "user" && kind !== "skill-invocation") {
-      if (automaticSources.has(kind)) continue;
-      if (isReminder(message.content)) continue;
-      if (Array.isArray(message.content)) {
-        const content = message.content.filter((block) => block?.type !== "text" || !isReminder(block.text));
-        if (content.length === 0) continue;
-        if (content.length !== message.content.length) {
-          selected.push({ ...message, content });
-          continue;
-        }
-      }
-    }
-    selected.push(message);
-  }
-  return selected;
-}
-function estimateMessagesChars(options, includeSystemPrompt = false) {
-  let chars = 0;
-  if (includeSystemPrompt && typeof options?.system === "string") chars += options.system.length;
-  for (const message of options?.messages ?? []) {
-    if (message === null || typeof message !== "object") continue;
-    if (typeof message.content === "string") {
-      chars += message.content.length;
-      continue;
-    }
-    if (!Array.isArray(message.content)) continue;
-    for (const block of message.content) {
-      if (block?.type === "text") chars += String(block.text ?? "").length;
-      else if (block?.type === "tool-call") chars += String(block.name ?? "").length + String(block.arguments ?? "").length;
-      else if (block?.type === "reasoning") {
-        const raw = String(block.text ?? "").trim();
-        if (raw.startsWith("\u25B8")) chars += Math.min(raw.length, 320);
-      }
-    }
-  }
-  return chars;
-}
-function extractCliActionLine(reasoningText) {
-  if (typeof reasoningText !== "string") return null;
-  const trimmed = reasoningText.trim();
-  if (!trimmed.startsWith("\u25B8")) return null;
-  const lines = trimmed.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter((line) => line !== "");
-  if (lines.length === 0) return null;
-  const joined = lines.length === 1 ? lines[0] : `${lines[0]} => ${lines.slice(1).join(" | ")}`;
-  return joined.length > 320 ? `${joined.slice(0, 320)}\u2026` : joined;
-}
-var MAX_ACTION_LEDGER_LINES = 24;
-var MAX_ACTION_LEDGER_CHARS = 4e3;
-function blocksToText(blocks, { images, imageSlots, preserveToolLedger = true } = {}) {
-  if (typeof blocks === "string") return blocks.trim();
-  if (!Array.isArray(blocks)) return "";
-  const parts = [];
-  const actions = [];
-  for (const block of blocks) {
-    switch (block?.type) {
-      case "text":
-        parts.push(String(block.text ?? ""));
-        break;
-      case "tool-call":
-        parts.push(`[assistant called tool "${block.name}" with ${String(block.arguments ?? "").slice(0, 2e3)}]`);
-        break;
-      case "image":
-        if (imageSlots !== void 0 && block?.attachment !== void 0) {
-          const slotIndex = imageSlots.length + 1;
-          const token = `[[DSH_IMAGE_${slotIndex}]]`;
-          imageSlots.push({ index: slotIndex, token, attachment: block.attachment });
-          parts.push(token);
-        } else if (images !== void 0 && block?.attachment !== void 0) {
-          images.push(block.attachment);
-        } else {
-          parts.push("[image attachment omitted: this route accepts text only]");
-        }
-        break;
-      case "file": {
-        const name = String(block.attachment?.name ?? "unnamed");
-        const pathHint = typeof block.attachment?.path === "string" && block.attachment.path !== "" ? ` (${block.attachment.path})` : "";
-        parts.push(`[file attachment: ${name}${pathHint}]`);
-        break;
-      }
-      case "reasoning":
-        if (preserveToolLedger) {
-          const action = extractCliActionLine(block.text);
-          if (action !== null) actions.push(action);
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  if (actions.length > 0) {
-    let selected = actions;
-    if (selected.length > MAX_ACTION_LEDGER_LINES) {
-      const head = selected.slice(0, 6);
-      const tail = selected.slice(-18);
-      selected = [...head, `[... ${selected.length - head.length - tail.length} tool steps omitted ...]`, ...tail];
-    }
-    const ledgerLines = [];
-    let ledgerChars = 0;
-    for (const line of selected) {
-      if (ledgerChars + line.length + 3 > MAX_ACTION_LEDGER_CHARS && ledgerLines.length > 0) {
-        ledgerLines.push("- [... additional tool steps truncated ...]");
-        break;
-      }
-      ledgerLines.push(`- ${line}`);
-      ledgerChars += line.length + 3;
-    }
-    parts.unshift(`[CLI tool actions in this turn:
-${ledgerLines.join("\n")}
-]`);
-  }
-  return parts.filter((part) => part.trim() !== "").join("\n").trim();
-}
-var IMAGE_EXTENSIONS = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/webp": "webp",
-  "image/gif": "gif"
-};
-async function saveImageToDisk(attachments, ref, dir, index) {
-  const extension = IMAGE_EXTENSIONS[ref?.mediaType] ?? "png";
-  const file = join8(dir, `image-${index}.${extension}`);
-  try {
-    const hostPath = attachments !== void 0 && typeof attachments.imageHostPath === "function" ? attachments.imageHostPath(ref) : void 0;
-    if (typeof hostPath === "string" && hostPath !== "" && existsSync2(hostPath)) {
-      copyFileSync(hostPath, file);
-      return file;
-    }
-    if (attachments !== void 0 && typeof attachments.readImage === "function") {
-      const stored = await attachments.readImage(ref);
-      if (stored?.data !== void 0 && stored.data !== null) {
-        writeFileSync2(file, stored.data);
-        return file;
-      }
-    }
-  } catch {
-  }
-  return void 0;
-}
-function sliceOversizedText(text, budget) {
-  if (text.length <= budget) return text;
-  if (budget <= 120) return text.slice(Math.max(0, text.length - budget));
-  const headSize = Math.floor(budget * 0.3);
-  const tailSize = Math.max(0, budget - headSize - 120);
-  let head = text.slice(0, headSize);
-  const headNl = head.lastIndexOf("\n");
-  if (headNl > headSize * 0.6) head = head.slice(0, headNl);
-  let tail = text.slice(text.length - tailSize);
-  const tailNl = tail.indexOf("\n");
-  if (tailNl >= 0 && tailNl < tailSize * 0.3) tail = tail.slice(tailNl + 1);
-  const omitted = Math.max(0, text.length - head.length - tail.length);
-  return `${head}
-
-[... trimmed by CLI Bridge: ${omitted} characters omitted ...]
-
-${tail}`;
-}
-function trimTranscriptEntries(entries, budget) {
-  if (entries.length === 0) return "";
-  const full = entries.map((entry) => entry.text).join("\n\n");
-  if (full.length <= budget) return full;
-  const lastIndex = entries.length - 1;
-  const lastEntry = entries[lastIndex];
-  if (lastEntry.text.length >= budget) {
-    return sliceOversizedText(lastEntry.text, budget);
-  }
-  const firstUserIndex = entries.findIndex((entry) => entry.role === "user");
-  const includeFirstUser = firstUserIndex >= 0 && firstUserIndex < lastIndex;
-  const markerReserve = 120;
-  let headText = null;
-  let remaining = budget - markerReserve;
-  if (includeFirstUser) {
-    const headCap = Math.min(Math.floor(budget * 0.2), 6e3);
-    const rawFirst = entries[firstUserIndex].text;
-    if (rawFirst.length <= headCap && rawFirst.length + lastEntry.text.length + 4 <= remaining) {
-      headText = rawFirst;
-      remaining -= headText.length + 2;
-    } else if (headCap > 300 && headCap + lastEntry.text.length + 4 <= remaining) {
-      headText = sliceOversizedText(rawFirst, headCap);
-      remaining -= headText.length + 2;
-    }
-  }
-  const tailEntries = [];
-  let tailChars = 0;
-  const stopAt = headText !== null ? firstUserIndex + 1 : 0;
-  for (let i = lastIndex; i >= stopAt; i -= 1) {
-    const candidate = entries[i].text;
-    const addLen = candidate.length + (tailEntries.length > 0 ? 2 : 0);
-    if (tailEntries.length > 0 && tailChars + addLen > remaining) break;
-    tailEntries.push(candidate);
-    tailChars += addLen;
-  }
-  tailEntries.reverse();
-  const keptStartIndex = lastIndex - tailEntries.length + 1;
-  const omittedCount = keptStartIndex - (headText !== null ? firstUserIndex + 1 : 0);
-  const parts = [];
-  if (headText !== null) parts.push(headText);
-  if (omittedCount > 0) {
-    parts.push(`[... ${omittedCount} earlier message(s) omitted by CLI Bridge to stay within prompt budget ...]`);
-  }
-  parts.push(...tailEntries);
-  const joined = parts.join("\n\n");
-  return joined.length <= budget ? joined : sliceOversizedText(joined, budget);
-}
-function formatHandoffSection(handoff) {
-  if (handoff === null || handoff === void 0 || typeof handoff !== "object") return null;
-  const toLabel = handoff.toModel ? `${handoff.toProviderName} (${handoff.toModel})` : String(handoff.toProviderName ?? "this CLI");
-  const fromLabel = handoff.fromModel ? `${handoff.fromProviderName} (${handoff.fromModel})` : String(handoff.fromProviderName ?? "another agent");
-  if (handoff.kind === "cross-vendor") {
-    return [
-      "### HANDOFF CONTEXT",
-      `Earlier turns in this conversation were handled by ${fromLabel}. You (${toLabel}) are now continuing this session.`,
-      "Concise summaries of prior CLI tool actions are included inline where available. Workspace files on disk may already reflect earlier edits; rely on your own tools and inspect current files directly rather than assuming the previous agent's tools, MCP servers, or internal state."
-    ].join("\n");
-  }
-  if (handoff.kind === "cross-vendor-return") {
-    return [
-      "### HANDOFF CONTEXT",
-      `Your native CLI session is being resumed. Between your previous turn and now, intervening turn(s) were handled by ${fromLabel} (shown below).`,
-      "Workspace files on disk may have changed during those intervening turns; inspect current file contents before making further edits."
-    ].join("\n");
-  }
-  if (handoff.kind === "external-history") {
-    return [
-      "### HANDOFF CONTEXT",
-      `Earlier turns in this conversation were handled by another model or agent in DeepSeek Harness. You (${toLabel}) are now continuing this session.`,
-      "Workspace files on disk may already reflect earlier changes; rely on your own tools and inspect current files directly rather than assuming the previous agent's tools or internal state."
-    ].join("\n");
-  }
-  return null;
-}
-async function materializeImageSlots(entries, imageSlots, { images, tempDir, attachments, savedImages, translatePath }) {
-  if (images !== true || imageSlots.length === 0 || tempDir === void 0) {
-    return null;
-  }
-  const saved = [];
-  const replacements = /* @__PURE__ */ new Map();
-  for (const slot of imageSlots) {
-    const rawFile = await saveImageToDisk(attachments, slot.attachment, tempDir, slot.index);
-    if (rawFile !== void 0) {
-      const displayFile = typeof translatePath === "function" ? translatePath(rawFile) : rawFile;
-      saved.push(displayFile);
-      replacements.set(slot.token, `[Attached image #${slot.index}: ${displayFile}]`);
-    } else {
-      replacements.set(slot.token, `[image attachment #${slot.index} unavailable]`);
-    }
-  }
-  for (const entry of entries) {
-    for (const [token, replacement] of replacements) {
-      if (entry.text.includes(token)) entry.text = entry.text.split(token).join(replacement);
-    }
-  }
-  if (Array.isArray(savedImages)) savedImages.push(...saved);
-  if (saved.length === 0) return null;
-  return [
-    `### IMAGES (${saved.length})`,
-    "The user attached these image files to the conversation (also referenced inline at each turn). Open each one with",
-    "your file-reading tool before answering, and describe what it shows instead of talking about the file itself:",
-    ...saved.map((file, index) => `${index + 1}. ${file}`)
-  ].join("\n");
-}
-function formatTranscriptEntries(messages, { includeSystemPrompt, images, imageSlots, preserveToolLedger }) {
-  const entries = [];
-  for (const message of messages ?? []) {
-    if (message === null || typeof message !== "object") continue;
-    const blockOpts = {
-      imageSlots: images === true ? imageSlots : void 0,
-      preserveToolLedger
-    };
-    if (message.role === "system" || message.role === "developer") {
-      if (!includeSystemPrompt) continue;
-      const text = blocksToText(message.content, blockOpts);
-      if (text !== "") entries.push({ role: "system", text: `### SYSTEM
-${text}` });
-      continue;
-    }
-    if (message.role === "user") {
-      const text = blocksToText(message.content, blockOpts);
-      if (text !== "") entries.push({ role: "user", text: `### USER
-${text}` });
-      continue;
-    }
-    if (message.role === "assistant") {
-      const text = blocksToText(message.content, blockOpts);
-      if (text !== "") entries.push({ role: "assistant", text: `### ASSISTANT
-${text}` });
-      continue;
-    }
-    if (message.role === "tool") {
-      const text = blocksToText(message.content, blockOpts);
-      if (text !== "") entries.push({ role: "tool", text: `### TOOL RESULT
-${text}` });
-    }
-  }
-  return entries;
-}
-function formatPermissionSection(permissionMode) {
-  if (permissionMode === "read-only") {
-    return [
-      "### PERMISSION MODE: READ-ONLY",
-      "This session is read-only. Do not create, modify, or delete files, and do not run",
-      "commands that change system or repository state. Investigate and answer only."
-    ].join("\n");
-  }
-  if (permissionMode === "workspace-write") {
-    return [
-      "### PERMISSION MODE: WORKSPACE WRITE",
-      "You may change files inside the session workspace, but not outside it, and not the",
-      "system configuration it depends on."
-    ].join("\n");
-  }
-  return null;
-}
-async function buildPrompt(options, {
-  cwd,
-  includeSystemPrompt,
-  maxPromptChars,
-  attachments,
-  images,
-  tempDir,
-  translatePath = null,
-  permissionMode = null,
-  savedImages = null,
-  preserveToolLedger = true,
-  handoff = null
-}) {
-  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
-  const imageSlots = [];
-  const entries = formatTranscriptEntries(selectCliMessages(options.messages, includeSystemPrompt), {
-    includeSystemPrompt,
-    images,
-    imageSlots,
-    preserveToolLedger
-  });
-  const imageSection = await materializeImageSlots(entries, imageSlots, {
-    images,
-    tempDir,
-    attachments,
-    savedImages,
-    translatePath
-  });
-  const prefixSections = [];
-  const systemText = typeof options.system === "string" ? options.system.trim() : "";
-  if (includeSystemPrompt && systemText !== "") {
-    const sysCap = Math.max(4e3, Math.floor(limit * 0.25));
-    const boundedSystem = systemText.length > sysCap ? sliceOversizedText(systemText, sysCap) : systemText;
-    prefixSections.push(`<harness_system_prompt>
-${boundedSystem}
-</harness_system_prompt>`);
-  }
-  const handoffSection = formatHandoffSection(handoff);
-  if (handoffSection !== null) prefixSections.push(handoffSection);
-  const suffixSections = [];
-  if (imageSection !== null) suffixSections.push(imageSection);
-  const permSection = formatPermissionSection(permissionMode);
-  if (permSection !== null) suffixSections.push(permSection);
-  if (includeSystemPrompt) {
-    suffixSections.push([
-      "DeepSeek Harness is routing one model turn to you.",
-      `Session workspace: ${cwd}`,
-      "Reply with the assistant message for this session, in the language of the last USER message.",
-      "Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.",
-      "If the request needs file edits or commands, do them in the session workspace."
-    ].join("\n"));
-  } else if (cwd) {
-    suffixSections.push(`Session workspace: ${cwd}`);
-  }
-  const overheadChars = [...prefixSections, ...suffixSections].join("\n\n").length + 4;
-  const transcriptBudget = Math.max(1e3, limit - overheadChars);
-  const transcriptText = trimTranscriptEntries(entries, transcriptBudget);
-  const sections = [...prefixSections];
-  if (transcriptText !== "") sections.push(transcriptText);
-  sections.push(...suffixSections);
-  const prompt = sections.join("\n\n");
-  return prompt.length > limit ? sliceOversizedText(prompt, limit) : prompt;
-}
-async function buildDeltaPrompt(deltaMessages, {
-  cwd,
-  includeSystemPrompt,
-  maxPromptChars,
-  attachments,
-  images,
-  tempDir,
-  translatePath = null,
-  permissionMode = null,
-  savedImages = null,
-  preserveToolLedger = true,
-  handoff = null
-}) {
-  const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
-  const list = selectCliMessages(deltaMessages, includeSystemPrompt);
-  const hasInterveningTurns = handoff !== null || list.some((m) => m?.role === "assistant" || m?.role === "tool");
-  const imageSlots = [];
-  let entries;
-  if (hasInterveningTurns) {
-    entries = formatTranscriptEntries(list, {
-      includeSystemPrompt,
-      images,
-      imageSlots,
-      preserveToolLedger
-    });
-  } else {
-    entries = [];
-    for (const message of list) {
-      if (message === null || typeof message !== "object") continue;
-      if ((message.role === "system" || message.role === "developer") && !includeSystemPrompt) continue;
-      const text = blocksToText(message.content, {
-        imageSlots: images === true ? imageSlots : void 0,
-        preserveToolLedger
-      });
-      if (text !== "") entries.push({ role: message.role, text });
-    }
-  }
-  const imageSection = await materializeImageSlots(entries, imageSlots, {
-    images,
-    tempDir,
-    attachments,
-    savedImages,
-    translatePath
-  });
-  const prefixSections = [];
-  const handoffSection = formatHandoffSection(handoff);
-  if (handoffSection !== null) prefixSections.push(handoffSection);
-  const suffixSections = [];
-  if (imageSection !== null) suffixSections.push(imageSection);
-  const permSection = formatPermissionSection(permissionMode);
-  if (permSection !== null) suffixSections.push(permSection);
-  if (includeSystemPrompt) {
-    suffixSections.push([
-      "DeepSeek Harness is continuing this session with one model turn.",
-      `Session workspace: ${cwd}`,
-      "Reply with the assistant message for this session, in the language of the latest user request.",
-      "Do not echo headers or transcripts, and do not ask interactive follow-up questions."
-    ].join("\n"));
-  } else if (cwd) {
-    suffixSections.push(`Session workspace: ${cwd}`);
-  }
-  const overheadChars = [...prefixSections, ...suffixSections].join("\n\n").length + 4;
-  const bodyBudget = Math.max(1e3, limit - overheadChars);
-  const bodyText = trimTranscriptEntries(entries, bodyBudget);
-  const sections = [...prefixSections];
-  if (bodyText !== "") sections.push(bodyText);
-  sections.push(...suffixSections);
-  const prompt = sections.join("\n\n");
-  return prompt.length > limit ? sliceOversizedText(prompt, limit) : prompt;
-}
-
 // plugins/cli-bridge/src/host/runtime-context.js
 import { existsSync as existsSync3, rmSync as rmSync2 } from "node:fs";
-import { homedir as homedir6 } from "node:os";
-import { join as join9 } from "node:path";
+import { homedir as homedir8 } from "node:os";
+import { join as join12 } from "node:path";
 
 // plugins/cli-bridge/src/host/session-continuity.js
 function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSIONS } = {}) {
@@ -5397,6 +6150,7 @@ function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSI
     assistantText = "",
     transport,
     nativeSessionId = null,
+    commands,
     acpSession = null
   }) {
     if (typeof dshSessionId !== "string" || dshSessionId === "") {
@@ -5431,6 +6185,7 @@ function createSessionContinuityStore({ acpPool, maxSessions = MAX_TRACKED_SESSI
         wslDistro,
         transport,
         nativeSessionId: canKeepAcp ? acpSession.conversationId ?? nativeSessionId ?? null : nativeSessionId,
+        commands,
         acpSession: canKeepAcp ? acpSession : null,
         cwd,
         permissionMode,
@@ -5613,18 +6368,14 @@ function createRuntimeContext(ctx, config) {
     return process.cwd();
   }
   function permissionModeOf(options) {
-    if (cfg.respectPermissionPresets === false) return null;
+    if (cfg.respectPermissionPresets === false) return "danger-full-access";
     try {
-      const sessions = ctx.get("sessions");
-      const session = options?.sessionId !== void 0 && sessions !== void 0 ? sessions.get(options.sessionId) : void 0;
-      if (session === void 0) return null;
+      const session = options?.sessionId && ctx.get("sessions")?.get(options.sessionId);
+      if (!session) return "read-only";
       const policy = ctx.get("sandboxPolicy");
-      const own = policy?.overrideOf?.(session);
-      if (typeof own === "string" && own !== "") return own;
-      const fallback = policy?.defaultMode;
-      return typeof fallback === "string" && fallback !== "" ? fallback : null;
+      return effectiveSandboxMode(policy?.resolve?.({ session })?.mode ?? policy?.overrideOf?.(session) ?? policy?.defaultMode);
     } catch {
-      return null;
+      return "read-only";
     }
   }
   function normalizeAvailableModels(provider, rawList) {
@@ -5646,7 +6397,9 @@ function createRuntimeContext(ctx, config) {
       if (Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
         item.contextWindow = model.contextWindow;
       }
-      if (model.fastTier !== void 0) {
+      if (provider.id === "claude" && !claudeFastModel(model.id)) {
+        item.fastTier = null;
+      } else if (model.fastTier !== void 0) {
         item.fastTier = model.fastTier;
       }
       out.push(item);
@@ -5660,7 +6413,7 @@ function createRuntimeContext(ctx, config) {
     if (!hasLiveDiscovered && cached?.broken !== true && cached?.signedIn !== false && cached?.missing !== true) {
       if (quickDetect(provider).binPath !== null || isConnected(provider.route)) {
         if (typeof provider.modelsCachePath === "string" && provider.modelsCachePath !== "") {
-          const rawCache = readJson(join9(homedir6(), provider.modelsCachePath));
+          const rawCache = readJson(join12(homedir8(), provider.modelsCachePath));
           if (rawCache !== void 0) discovered = parseCodexModelsCache(rawCache);
         }
         if (!Array.isArray(discovered) || discovered.length === 0) {
@@ -5682,7 +6435,7 @@ function createRuntimeContext(ctx, config) {
     const cached = probeCache.get(provider.id);
     if (typeof cached?.configFastMode === "boolean") return cached.configFastMode;
     if (provider.id === "codex") {
-      return readCodexConfigFastMode(join9(homedir6(), ".codex", "config.toml"));
+      return readCodexConfigFastMode(join12(homedir8(), ".codex", "config.toml"));
     }
     return null;
   }
@@ -5698,6 +6451,10 @@ function createRuntimeContext(ctx, config) {
     if (provider.supportsFastMode !== true) return void 0;
     const route = distro !== null ? wslRouteFor(distro, provider.id) : provider.route;
     const enabled = effectiveFastMode(provider, distro);
+    if (provider.id === "claude") {
+      if (!claudeFastModel(modelId)) return void 0;
+      return enabled ? "fast" : state.fastMode?.[route] === false ? "default" : void 0;
+    }
     const models = distro !== null ? wslAvailableModelsOf(distro, provider) : availableModelsOf(provider);
     const match = rememberModels(route, models).find((entry) => entry.id === modelId);
     if (enabled) {
@@ -5767,7 +6524,7 @@ function createRuntimeContext(ctx, config) {
       defaultMaxTokens: maxTokens
     };
     const efforts = Array.isArray(match?.reasoningEfforts) && match.reasoningEfforts.length > 0 ? match.reasoningEfforts : Array.isArray(provider.reasoningEfforts) ? provider.reasoningEfforts : [];
-    if (efforts.length > 0) {
+    if (efforts.length > 0 && !(provider.id === "claude" && /haiku/i.test(modelId))) {
       const defaultEffort = typeof match?.defaultReasoningEffort === "string" && efforts.includes(match.defaultReasoningEffort) ? match.defaultReasoningEffort : void 0;
       info.reasoning = {
         efforts: efforts.map((id) => ({ id, name: formatReasoningEffortName(id) || id })),
@@ -5899,6 +6656,9 @@ function createRuntimeContext(ctx, config) {
     hiddenModelsOf,
     isModelHidden,
     includeSystemPrompt,
+    includeSkillCatalog: cfg.includeSkillCatalog === true,
+    includeSessionInstructions: cfg.includeSessionInstructions === true,
+    harnessToolsEnabled: cfg.harnessTools === true,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,
     preserveToolLedger,
@@ -5912,6 +6672,7 @@ function createRuntimeContext(ctx, config) {
     thoughtRoot,
     acpPool,
     sessionStore,
+    terminalBindings: createTerminalBindings(stateFile),
     probeCache,
     advertisedCache,
     inFlightActions,
@@ -5953,9 +6714,9 @@ function createRuntimeContext(ctx, config) {
 }
 
 // plugins/cli-bridge/src/host/skills.js
-import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
-import { homedir as homedir7 } from "node:os";
-import { dirname as dirname4, join as join10 } from "node:path";
+import { existsSync as existsSync4, readdirSync as readdirSync2, readFileSync as readFileSync5, statSync as statSync2 } from "node:fs";
+import { homedir as homedir9 } from "node:os";
+import { dirname as dirname4, join as join13 } from "node:path";
 function createSkillsService(rt) {
   const {
     ctx,
@@ -5977,7 +6738,7 @@ function createSkillsService(rt) {
       }
       for (const entry of entries) {
         if (entry.name.startsWith(".")) continue;
-        const entryDir = join10(root.dir, entry.name);
+        const entryDir = join13(root.dir, entry.name);
         if (!entry.isDirectory()) {
           if (!entry.isSymbolicLink()) continue;
           try {
@@ -5988,7 +6749,7 @@ function createSkillsService(rt) {
         }
         let text;
         try {
-          text = readFileSync4(join10(entryDir, "SKILL.md"), "utf8");
+          text = readFileSync5(join13(entryDir, "SKILL.md"), "utf8");
         } catch {
           continue;
         }
@@ -6007,7 +6768,7 @@ function createSkillsService(rt) {
     return found.sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.name.localeCompare(b.name));
   }
   function scanCodexPlugins(rootHome) {
-    const cacheDir = join10(rootHome, ".codex", "plugins", "cache");
+    const cacheDir = join13(rootHome, ".codex", "plugins", "cache");
     const found = [];
     const seen = /* @__PURE__ */ new Set();
     let markets;
@@ -6018,7 +6779,7 @@ function createSkillsService(rt) {
     }
     for (const market of markets) {
       if (!market.isDirectory() || market.name.startsWith(".")) continue;
-      const marketDir = join10(cacheDir, market.name);
+      const marketDir = join13(cacheDir, market.name);
       let plugins;
       try {
         plugins = readdirSync2(marketDir, { withFileTypes: true });
@@ -6027,7 +6788,7 @@ function createSkillsService(rt) {
       }
       for (const plugin of plugins) {
         if (!plugin.isDirectory() || plugin.name.startsWith(".")) continue;
-        const pluginDir = join10(marketDir, plugin.name);
+        const pluginDir = join13(marketDir, plugin.name);
         let versions = [];
         try {
           versions = readdirSync2(pluginDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith(".")).map((d) => d.name).sort();
@@ -6085,32 +6846,32 @@ function createSkillsService(rt) {
   function scanSkills(rootHome, providerId = "antigravity") {
     if (providerId === "codex") {
       return scanSkillRoots([
-        { dir: join10(rootHome, ".codex", "skills"), builtin: false },
-        { dir: join10(rootHome, ".agents", "skills"), builtin: false },
-        { dir: join10(rootHome, ".codex", "skills", ".system"), builtin: true }
+        { dir: join13(rootHome, ".codex", "skills"), builtin: false },
+        { dir: join13(rootHome, ".agents", "skills"), builtin: false },
+        { dir: join13(rootHome, ".codex", "skills", ".system"), builtin: true }
       ]);
     }
     if (providerId === "claude") {
       return scanSkillRoots([
-        { dir: join10(rootHome, ".claude", "skills"), builtin: false },
-        { dir: join10(rootHome, ".agents", "skills"), builtin: false }
+        { dir: join13(rootHome, ".claude", "skills"), builtin: false },
+        { dir: join13(rootHome, ".agents", "skills"), builtin: false }
       ]);
     }
     if (providerId === "grok") {
       return scanSkillRoots([
-        { dir: join10(rootHome, ".grok", "skills"), builtin: false },
-        { dir: join10(rootHome, ".agents", "skills"), builtin: false }
+        { dir: join13(rootHome, ".grok", "skills"), builtin: false },
+        { dir: join13(rootHome, ".agents", "skills"), builtin: false }
       ]);
     }
     return scanSkillRoots([
-      { dir: join10(rootHome, ".gemini", "config", "skills"), builtin: false },
-      { dir: join10(rootHome, ".gemini", "skills"), builtin: false },
-      { dir: join10(rootHome, ".gemini", "antigravity", "skills"), builtin: false },
-      { dir: join10(rootHome, ".agents", "skills"), builtin: false },
-      { dir: join10(rootHome, ".gemini", "antigravity-cli", "builtin", "skills"), builtin: true },
-      { dir: join10(rootHome, ".gemini", "antigravity-cli", "builtin", "contrib", "skills"), builtin: true },
-      { dir: join10(rootHome, ".gemini", "antigravity", "builtin", "skills"), builtin: true },
-      { dir: join10(rootHome, ".gemini", "antigravity", "builtin", "contrib", "skills"), builtin: true }
+      { dir: join13(rootHome, ".gemini", "config", "skills"), builtin: false },
+      { dir: join13(rootHome, ".gemini", "skills"), builtin: false },
+      { dir: join13(rootHome, ".gemini", "antigravity", "skills"), builtin: false },
+      { dir: join13(rootHome, ".agents", "skills"), builtin: false },
+      { dir: join13(rootHome, ".gemini", "antigravity-cli", "builtin", "skills"), builtin: true },
+      { dir: join13(rootHome, ".gemini", "antigravity-cli", "builtin", "contrib", "skills"), builtin: true },
+      { dir: join13(rootHome, ".gemini", "antigravity", "builtin", "skills"), builtin: true },
+      { dir: join13(rootHome, ".gemini", "antigravity", "builtin", "contrib", "skills"), builtin: true }
     ]);
   }
   const WSL_SKILL_SCAN_SH = `
@@ -6170,7 +6931,7 @@ fi
     let cur = cwd;
     for (let depth = 0; depth < 20; depth += 1) {
       try {
-        if (existsSync4(join10(cur, ".git"))) return cur;
+        if (existsSync4(join13(cur, ".git"))) return cur;
       } catch {
         break;
       }
@@ -6183,7 +6944,7 @@ fi
   function buildSkillCandidate({ entryName, hostPath, resourceDir, source, rank, distro = null, linuxFile = null }) {
     let text;
     try {
-      text = readFileSync4(hostPath, "utf8");
+      text = readFileSync5(hostPath, "utf8");
     } catch {
       return null;
     }
@@ -6243,10 +7004,10 @@ fi
     if (typeof cwd === "string" && cwd.trim() !== "") {
       const addProject = (base, offset) => {
         roots.push(
-          { dir: join10(base, ".codex", "skills"), source: "project-codex", rank: 220 + offset },
-          { dir: join10(base, ".claude", "skills"), source: "project-claude", rank: 225 + offset },
-          { dir: join10(base, ".gemini", "skills"), source: "project-antigravity", rank: 230 + offset },
-          { dir: join10(base, ".grok", "skills"), source: "project-grok", rank: 235 + offset }
+          { dir: join13(base, ".codex", "skills"), source: "project-codex", rank: 220 + offset },
+          { dir: join13(base, ".claude", "skills"), source: "project-claude", rank: 225 + offset },
+          { dir: join13(base, ".gemini", "skills"), source: "project-antigravity", rank: 230 + offset },
+          { dir: join13(base, ".grok", "skills"), source: "project-grok", rank: 235 + offset }
         );
       };
       addProject(cwd, 0);
@@ -6255,15 +7016,15 @@ fi
         addProject(gitRoot, 1);
       }
     }
-    const home = homedir7();
+    const home = homedir9();
     if (typeof home === "string" && home !== "") {
       roots.push(
-        { dir: join10(home, ".codex", "skills"), source: "user-codex", rank: 520 },
-        { dir: join10(home, ".claude", "skills"), source: "user-claude", rank: 525 },
-        { dir: join10(home, ".gemini", "config", "skills"), source: "user-antigravity", rank: 530 },
-        { dir: join10(home, ".gemini", "skills"), source: "user-antigravity", rank: 531 },
-        { dir: join10(home, ".gemini", "antigravity", "skills"), source: "user-antigravity", rank: 532 },
-        { dir: join10(home, ".grok", "skills"), source: "user-grok", rank: 535 }
+        { dir: join13(home, ".codex", "skills"), source: "user-codex", rank: 520 },
+        { dir: join13(home, ".claude", "skills"), source: "user-claude", rank: 525 },
+        { dir: join13(home, ".gemini", "config", "skills"), source: "user-antigravity", rank: 530 },
+        { dir: join13(home, ".gemini", "skills"), source: "user-antigravity", rank: 531 },
+        { dir: join13(home, ".gemini", "antigravity", "skills"), source: "user-antigravity", rank: 532 },
+        { dir: join13(home, ".grok", "skills"), source: "user-grok", rank: 535 }
       );
     }
     const byName = /* @__PURE__ */ new Map();
@@ -6276,7 +7037,7 @@ fi
       }
       for (const entry of entries) {
         if (entry.name.startsWith(".")) continue;
-        const entryDir = join10(root.dir, entry.name);
+        const entryDir = join13(root.dir, entry.name);
         if (!entry.isDirectory()) {
           if (!entry.isSymbolicLink()) continue;
           try {
@@ -6285,7 +7046,7 @@ fi
             continue;
           }
         }
-        const hostPath = join10(entryDir, "SKILL.md");
+        const hostPath = join13(entryDir, "SKILL.md");
         const candidate = buildSkillCandidate({
           entryName: entry.name,
           hostPath,
@@ -6319,7 +7080,7 @@ fi
       rootHome = cached?.home ? toWslUncPath(distro, cached.home) : null;
     } else {
       binPath = quickDetect(provider).binPath;
-      rootHome = homedir7();
+      rootHome = homedir9();
     }
     if (binPath === null) {
       return { ok: true, env: distro, extensions: { plugins: [], mcp: [], skills: [], missing: true } };
@@ -6426,7 +7187,7 @@ fi
                 }
                 let text = null;
                 try {
-                  text = readFileSync4(locator.hostPath, "utf8");
+                  text = readFileSync5(locator.hostPath, "utf8");
                 } catch {
                   if (typeof locator.distro === "string" && typeof locator.linuxFile === "string") {
                     const cat = await services.wslEnv.runWslCapture(["-d", locator.distro, "--", "cat", locator.linuxFile], 6e3);
@@ -6482,9 +7243,373 @@ fi
 
 // plugins/cli-bridge/src/host/stream.js
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { mkdirSync as mkdirSync3 } from "node:fs";
+import { mkdirSync as mkdirSync4 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join11 } from "node:path";
+import { join as join15 } from "node:path";
+
+// plugins/cli-bridge/src/host/harness.js
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { writeFileSync as writeFileSync5 } from "node:fs";
+import { join as join14 } from "node:path";
+function service(ctx, name) {
+  try {
+    return ctx.get?.(name);
+  } catch {
+    return void 0;
+  }
+}
+function beginHarnessTurn(rt, options, provider) {
+  const { ctx, cfg } = rt;
+  const id = options.sessionId;
+  const agent = id ? service(ctx, "agents")?.get?.(id) : void 0;
+  const plan = !!agent && service(ctx, "planMode")?.get?.(agent)?.active === true;
+  const permissionMode = plan ? "read-only" : rt.permissionModeOf(options);
+  const interrupt = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, interrupt.signal]) : interrupt.signal;
+  let dispose;
+  if (agent && cfg.interruptOnSteer !== false && ctx.on) {
+    const check = (messages) => {
+      if (messages?.some((m) => m.source?.kind === "user")) interrupt.abort();
+    };
+    dispose = ctx.on("session/event", (session, event) => {
+      if (session === agent.session && event.type === "agent/inbox/spliced" && event.data.target === "next-step") {
+        check(event.data.inserted);
+      }
+    });
+    check(agent.inbox?.nextStep);
+  }
+  const approval = agent && service(ctx, "approval");
+  const interactive = permissionMode === "workspace-write" && !!approval?.request;
+  const web = !!agent && !!rt.services.activity && !!service(ctx, "webServer");
+  let writableRoots = [];
+  if (interactive) {
+    try {
+      const roots = service(ctx, "sandboxPolicy")?.resolve?.({ session: agent.session })?.additionalWritableRoots;
+      if (Array.isArray(roots)) writableRoots = roots.filter((path) => typeof path === "string" && path !== "");
+    } catch {
+    }
+  }
+  let asked = false;
+  const approve = async (tool, input, requestSignal = signal) => {
+    asked = true;
+    if (requestSignal.aborted || permissionMode === "read-only") return false;
+    if (permissionMode === "danger-full-access") return true;
+    if (!approval?.request) return false;
+    try {
+      const details = JSON.stringify(input ?? {});
+      if (details.length > 16e3) return false;
+      const result = await approval.request({
+        agent,
+        signal: requestSignal,
+        toolName: provider.id + "." + tool,
+        reason: provider.name + " \xB7 " + tool + "\n" + details
+      });
+      return result === "allowed-once" && !requestSignal.aborted;
+    } catch {
+      return false;
+    }
+  };
+  return {
+    signal,
+    permissionMode,
+    plan,
+    approve,
+    writableRoots,
+    web,
+    approvalStdio: provider.id === "claude" && (interactive || web),
+    codexServer: provider.id === "codex" && (interactive || web) && cfg.codexAppServer !== false,
+    get asked() {
+      return asked;
+    },
+    get steered() {
+      return interrupt.signal.aborted && !options.signal?.aborted;
+    },
+    close() {
+      if (typeof dispose === "function") dispose();
+    }
+  };
+}
+function harnessTools(options, plan, enabled) {
+  const tools = /* @__PURE__ */ new Map();
+  if (!enabled || !Array.isArray(options.tools)) return tools;
+  for (const tool of options.tools) {
+    if (!tool?.name || typeof tool.name !== "string" || tool.deferLoading) continue;
+    if (plan && !["exit_plan_mode", "ask_user_question"].includes(tool.name)) continue;
+    if (tool.name === "exit_plan_mode" && !plan) continue;
+    tools.set(tool.name, { name: tool.name, description: tool.description, parameters: tool.parameters });
+  }
+  return tools;
+}
+function createToolChannel(tools, plan, config) {
+  const marker = "DSH_CALL_" + randomUUID3().replaceAll("-", "") + " ";
+  const sections = [];
+  if (plan) {
+    sections.push("DSH plan mode is active. Inspect only. Do not implement changes or use a vendor plan approval. " + (tools.has("exit_plan_mode") ? "Submit the complete Markdown plan starting with # via exit_plan_mode for user review." : "Reply with a plan for review."));
+  }
+  if (tools.size) {
+    let catalog = JSON.stringify([...tools.values()]);
+    const cap = Math.min(12e3, Math.floor(config.maxPromptChars * 0.2));
+    if (catalog.length > cap) {
+      const hostPath = join14(config.tempDir, "dsh-tools.json");
+      writeFileSync5(hostPath, catalog, { mode: 384 });
+      const path = config.translatePath ? config.translatePath(hostPath) : hostPath;
+      const ref = "Read the tool schemas at " + JSON.stringify(path);
+      config.native.files.push({ marker: ref, path, name: "dsh-tools.json" });
+      const names = [...tools.keys()].join(", ");
+      catalog = ref + (names.length < cap ? "\nAvailable names: " + names : "");
+    }
+    sections.push([
+      "DSH tools for this step (including any connected MCP tools and subagents). Use these for DSH operations.",
+      "To request one, return ONLY the following single line, replacing NAME and the arguments object. No Markdown or explanation.",
+      marker + '{"name":"NAME","arguments":{}}',
+      "Only use this step\u2019s marker. DSH validates and runs the call, then returns its result on the next step. Otherwise answer normally.",
+      catalog
+    ].join("\n"));
+  }
+  let pending = "";
+  let possible = tools.size > 0;
+  return {
+    instructions: sections.join("\n\n"),
+    filter(chunk, trusted = true) {
+      if (!possible) return chunk;
+      pending += chunk;
+      const start = pending.trimStart();
+      if (trusted && (marker.startsWith(start) || start.startsWith(marker))) return "";
+      possible = false;
+      const plain = pending;
+      pending = "";
+      return plain;
+    },
+    get pending() {
+      return pending;
+    },
+    call() {
+      const raw = pending.trim();
+      if (!raw.startsWith(marker)) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw.slice(marker.length));
+      } catch {
+        return;
+      }
+      if (!tools.has(parsed?.name) || Object.keys(parsed).length !== 2 || !parsed.arguments || typeof parsed.arguments !== "object" || Array.isArray(parsed.arguments)) return;
+      return { type: "tool-call", id: "call_" + randomUUID3().replaceAll("-", ""), name: parsed.name, arguments: JSON.stringify(parsed.arguments) };
+    }
+  };
+}
+function* toolCallEvents(block, index) {
+  yield { type: "block-start", index, blockType: "tool-call" };
+  yield { type: "tool-call-delta", index, id: block.id, name: block.name, argumentsDelta: block.arguments };
+  yield { type: "block-end", index, block };
+}
+
+// plugins/cli-bridge/src/host/codex-turn.js
+function codexTurn({
+  cwd,
+  model,
+  prompt,
+  imageFiles,
+  effort,
+  serviceTier,
+  resumeSessionId,
+  persistSession,
+  approve,
+  writableRoots,
+  activity,
+  ask,
+  permissionMode = "workspace-write",
+  command
+}) {
+  const initial = { id: 1, method: "initialize", params: { clientInfo: { name: "dsh_cli_bridge", version: "1.0.0" } } };
+  const base = { cwd, approvalPolicy: permissionMode === "workspace-write" ? "on-request" : "never", sandbox: permissionMode };
+  if (!isDefaultModel(model)) base.model = model;
+  const streamed = /* @__PURE__ */ new Set();
+  const summaries = /* @__PURE__ */ new Map();
+  const pending = /* @__PURE__ */ new Map();
+  const inputs = /* @__PURE__ */ new Map();
+  let serial = 4;
+  let hasText = false;
+  let threadId;
+  let turnId;
+  let usage;
+  let done = false;
+  let submitted = false;
+  let restricted = false;
+  return {
+    initial: JSON.stringify(initial) + "\n",
+    get done() {
+      return done;
+    },
+    get submitted() {
+      return submitted;
+    },
+    handle(packet, send, emit, signal) {
+      if (done || !packet) return;
+      const { id, method, params, result, error } = packet;
+      if (!method && pending.has(id)) {
+        pending.get(id)(error);
+        return;
+      }
+      const fail = (message) => {
+        done = true;
+        emit({ type: "turn.failed", error: { message } });
+      };
+      if (!method && error) return fail(error.message ?? "Codex app-server failed");
+      if (!method && id === 1) {
+        send({ method: "initialized", params: {} });
+        send(resumeSessionId ? { id: 2, method: command?.fork ? "thread/fork" : "thread/resume", params: { ...base, threadId: resumeSessionId } } : { id: 2, method: "thread/start", params: { ...base, ephemeral: !persistSession } });
+        return;
+      }
+      if (!method && id === 2) {
+        threadId = result?.thread?.id;
+        if (!threadId) return fail("Codex returned no thread id");
+        emit({ type: "thread.started", thread_id: threadId });
+        restricted = permissionMode === "read-only" || result.sandbox?.type === "readOnly";
+        if (restricted && permissionMode !== "read-only") emit({ type: "bridge.notice", text: "Codex \u542F\u52A8\u65F6\u8FD4\u56DE\u53EA\u8BFB\u6743\u9650\uFF0C\u672C\u6B21\u6309\u53EA\u8BFB\u8FD0\u884C\u3002" });
+        if (command?.fork) {
+          done = true;
+          emit({ type: "text", text: "Codex \u5DF2\u5207\u6362\u81F3\u65B0\u5206\u652F `" + threadId + "`\uFF0C\u539F\u7EBF\u7A0B `" + resumeSessionId + "`\u3002" });
+          emit({ type: "turn.completed" });
+          return;
+        }
+        const input = [{ type: "text", text: prompt }, ...imageFiles.map((path) => ({ type: "localImage", path }))];
+        submitted = true;
+        if (command?.review) {
+          send({ id: 3, method: "review/start", params: { threadId, target: command.review, delivery: "inline" } });
+          return;
+        }
+        send({ id: 3, method: "turn/start", params: {
+          threadId,
+          input,
+          cwd,
+          effort,
+          serviceTier,
+          approvalPolicy: base.approvalPolicy,
+          sandboxPolicy: restricted ? { type: "readOnly", networkAccess: false } : permissionMode === "danger-full-access" && result.sandbox?.type === "dangerFullAccess" ? { type: "dangerFullAccess" } : { type: "workspaceWrite", writableRoots, networkAccess: false }
+        } });
+        return;
+      }
+      if (!method && id === 3) {
+        turnId = result?.turn?.id;
+        if (turnId && !command) activity?.bindSteer((text) => new Promise((resolve, reject) => {
+          if (done || signal.aborted) return reject(Error("Codex turn ended"));
+          const id2 = serial++;
+          const abort = () => finish(Error("Codex turn ended"));
+          const timer = setTimeout(() => finish(Error("Codex steer acknowledgement timed out")), 15e3);
+          function finish(error2) {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", abort);
+            pending.delete(id2);
+            if (error2) reject(Error(error2.message));
+            else {
+              activity.record("steer:" + id2, "turn/steer", text, "accepted");
+              resolve();
+            }
+          }
+          pending.set(id2, finish);
+          signal.addEventListener("abort", abort, { once: true });
+          send({ id: id2, method: "turn/steer", params: { threadId, expectedTurnId: turnId, input: [{ type: "text", text }] } });
+        }));
+        return;
+      }
+      const sameTurn = threadId && params?.threadId === threadId && (!turnId || !params.turnId || params.turnId === turnId);
+      if (method && id != null) {
+        if (sameTurn && method === "item/tool/requestUserInput") {
+          const scope = new AbortController();
+          inputs.set(id, scope);
+          const requestSignal = AbortSignal.any([signal, scope.signal]);
+          const reply = (values) => {
+            inputs.delete(id);
+            if (requestSignal.aborted || done) return;
+            const answers = values ? Object.fromEntries(params.questions.map((q, i) => [q.id, { answers: values[i] }])) : {};
+            send({ id, result: { answers } });
+          };
+          Promise.resolve().then(() => ask?.(params.questions, requestSignal)).then(reply, () => reply(null));
+          return;
+        }
+        const permissions = method === "item/permissions/requestApproval";
+        const supported = permissions || method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval";
+        if (!supported || !sameTurn) {
+          send({ id, error: { code: -32601, message: "Unsupported or unrelated request" } });
+          return;
+        }
+        const respond = (ok) => {
+          if (signal.aborted || done) return;
+          send({ id, result: permissions ? { permissions: ok ? params.permissions : {}, scope: "turn" } : { decision: ok ? "accept" : "decline" } });
+        };
+        if (restricted) respond(false);
+        else Promise.resolve().then(() => approve(method, params, signal)).then(respond, () => respond(false));
+        return;
+      }
+      if (!sameTurn) return;
+      if (method === "serverRequest/resolved") {
+        inputs.get(params.requestId)?.abort();
+      } else if (method === "item/agentMessage/delta" && params.delta) {
+        hasText = true;
+        streamed.add(params.itemId);
+        emit({ type: "text", text: params.delta });
+      } else if (method === "turn/plan/updated") {
+        activity?.update({ plan: params.plan, explanation: params.explanation });
+      } else if (method === "turn/diff/updated") {
+        activity?.record("turn:diff", "Diff", params.diff);
+      } else if (method === "item/commandExecution/outputDelta" || method === "item/fileChange/outputDelta") {
+        activity?.record(params.itemId, null, params.delta, "running", true);
+      } else if (method === "item/reasoning/summaryTextDelta") {
+        summaries.set(params.itemId, (summaries.get(params.itemId) ?? "") + params.delta);
+        activity?.record("summary:" + params.itemId, "Codex", params.delta, null, true);
+      } else if (method === "item/plan/delta") {
+        activity?.record(params.itemId, "Plan", params.delta, null, true);
+      } else if (method === "item/started" || method === "item/completed") {
+        const item = params.item;
+        if (!item || item.type === "agentMessage" && streamed.has(item.id)) return;
+        if (item.type === "reasoning") {
+          if (method === "item/completed") {
+            const text = item.summary?.join("\n") || summaries.get(item.id);
+            summaries.delete(item.id);
+            if (text) emit({ type: "reasoning", text });
+          }
+          return;
+        }
+        if (item.type === "exitedReviewMode" && method === "item/completed" && !hasText && item.review) {
+          emit({ type: "text", text: item.review });
+          return;
+        }
+        if (item.type === "agentMessage" && item.text) hasText = true;
+        if (["collabAgentToolCall", "plan", "imageGeneration", "dynamicToolCall"].includes(item.type)) {
+          activity?.record(item.id, item.tool ?? item.type, item.text ?? item, item.status ?? method);
+        }
+        const type = {
+          agentMessage: "agent_message",
+          commandExecution: "command_execution",
+          fileChange: "file_change",
+          mcpToolCall: "mcp_tool_call",
+          webSearch: "web_search"
+        }[item.type];
+        if (type) emit({ type: method.replace("/", "."), item: {
+          ...item,
+          type,
+          exit_code: item.exitCode,
+          aggregated_output: item.aggregatedOutput
+        } });
+      } else if (method === "thread/tokenUsage/updated") {
+        const tokens = params.tokenUsage?.last;
+        if (tokens) usage = {
+          input_tokens: tokens.inputTokens,
+          output_tokens: tokens.outputTokens,
+          cached_input_tokens: tokens.cachedInputTokens,
+          total_tokens: tokens.totalTokens
+        };
+      } else if (method === "turn/completed" && (!turnId || params.turn?.id === turnId)) {
+        if (params.turn?.status !== "completed") return fail(params.turn?.error?.message ?? "Codex turn failed");
+        for (const text of summaries.values()) emit({ type: "reasoning", text });
+        done = true;
+        emit({ type: "turn.completed", usage });
+      }
+    }
+  };
+}
+
+// plugins/cli-bridge/src/host/stream.js
 var AGY_NETWORK_WARNING = /(?:^|\r?\n)[ \t]*⚠\uFE0F?[ \t]+(There was a network issue connecting to the server, please try again\.)\s*$/i;
 function createStreamService(rt) {
   const {
@@ -6492,6 +7617,8 @@ function createStreamService(rt) {
     providers,
     state,
     includeSystemPrompt,
+    includeSessionInstructions: sessionInstructions,
+    harnessToolsEnabled,
     strictWorkspaceIsolation,
     nativeSessionsEnabled,
     preserveToolLedger,
@@ -6506,7 +7633,6 @@ function createStreamService(rt) {
     services,
     spawnEnv,
     sessionCwd,
-    permissionModeOf,
     resolveServiceTier,
     modelsOf,
     modelInfo,
@@ -6521,6 +7647,17 @@ function createStreamService(rt) {
   } = rt;
   let wslAdapterHandle = null;
   async function* stream(provider, options, explicitWslDistro = null) {
+    const turn = beginHarnessTurn(rt, options, provider);
+    try {
+      const route = explicitWslDistro ? wslRouteFor(explicitWslDistro, provider.id) : provider.route;
+      turn.activity = services.activity?.begin(options.sessionId, route);
+      yield* runTurn(provider, options, explicitWslDistro, turn);
+    } finally {
+      turn.activity?.close();
+      turn.close();
+    }
+  }
+  async function* runTurn(provider, options, explicitWslDistro, turn) {
     const hostCwd = sessionCwd(options);
     const uncWorkspace = process.platform === "win32" ? parseWslUncPath(hostCwd) : null;
     let wslDistro = explicitWslDistro;
@@ -6622,16 +7759,25 @@ function createStreamService(rt) {
     }
     const cwd = wslDistro !== null ? toWslLinuxPath(wslDistro, hostCwd) : hostCwd;
     const acceptsImages = provider.supportsImages === true;
-    const permissionMode = permissionModeOf(options);
+    const { permissionMode } = turn;
+    const offered = harnessTools(options, turn.plan, harnessToolsEnabled);
     const dshSessionId = typeof options?.sessionId === "string" && options.sessionId.trim() !== "" ? options.sessionId.trim() : null;
     const allowNative = nativeSessionsEnabled && provider.nativeSession === true && dshSessionId !== null;
-    const messages = selectCliMessages(options?.messages, includeSystemPrompt);
-    const systemHash = includeSystemPrompt ? hashText(typeof options?.system === "string" ? options.system : "") : "";
-    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt);
+    const messages = selectCliMessages(options?.messages, includeSystemPrompt, sessionInstructions);
+    const skillCatalog = !includeSystemPrompt && rt.includeSkillCatalog ? nativeSkillCatalog(options.messages) : "";
+    const systemHash = hashText(JSON.stringify([
+      includeSystemPrompt ? options.system : skillCatalog,
+      turn.plan,
+      [...offered.values()],
+      provider.id === "grok" ? options.reasoningEffort : null,
+      turn.codexServer,
+      turn.writableRoots
+    ]));
+    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt) + skillCatalog.length;
     const vendorKey = sessionStore.vendorKeyOf(provider.id, wslDistro);
     const translatePath = wslDistro !== null ? (file) => toWslLinuxPath(wslDistro, file) : null;
     const activeThoughtRoot = provider.thoughtSummaries === true ? wslDistro !== null ? wslProbeCache.get(wslDistro)?.home ? toWslUncPath(wslDistro, `${wslProbeCache.get(wslDistro).home}/.gemini/antigravity-cli/brain`) : null : thoughtRoot : null;
-    const effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro);
+    let effectiveModel = resolveCliModelId(provider, options.model, options.reasoningEffort, wslDistro);
     let plan = sessionStore.planTurn({
       dshSessionId,
       provider,
@@ -6643,10 +7789,25 @@ function createStreamService(rt) {
       messages,
       allowNative
     });
+    let command;
+    let oneTurnText;
+    try {
+      command = nativeCommand(messages, provider, turn, plan);
+      if (command?.model) {
+        const models = wslDistro ? wslModelsOf(wslDistro, provider) : modelsOf(provider);
+        if (!models.some((m) => m.id === command.model) || isDefaultModel(command.model)) throw Error("\u8BF7\u9009\u62E9\u5217\u8868\u4E2D\u7684\u6A21\u578B ID\u3002");
+        effectiveModel = resolveCliModelId(provider, command.model, options.reasoningEffort, wslDistro);
+        oneTurnText = command.text;
+        command = void 0;
+      }
+    } catch (error) {
+      yield { type: "finish", reason: { kind: "error", failure: { message: error.message, code: "CLI_COMMAND" } } };
+      return;
+    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const attemptPlan = plan;
       const isDeltaAttempt = attemptPlan.mode === "delta";
-      const tempDir = acceptsImages ? join11(tmpdir2(), "dsh-cli-bridge", randomBytes2(6).toString("hex")) : void 0;
+      const tempDir = join15(tmpdir2(), "dsh-cli-bridge", randomBytes2(12).toString("hex"));
       let nextIndex = 0;
       let open = null;
       let openTool = null;
@@ -6665,6 +7826,7 @@ function createStreamService(rt) {
       let usedTransport = null;
       let retryFullAfterFinally = false;
       const cliController = {};
+      let channel;
       function* endBlock() {
         if (open === null) return;
         const block = open.type === "text" ? { type: "text", text: open.text } : { type: "reasoning", text: open.text };
@@ -6727,13 +7889,16 @@ function createStreamService(rt) {
         }
         for (const event of emitProcess(chunk)) yield event;
       }
-      function* emitText(chunk) {
+      function* emitText(chunk, trusted = true) {
+        text += chunk;
+        yield* answer(channel ? channel.filter(chunk, trusted) : chunk);
+      }
+      function* answer(chunk) {
         if (chunk === "") return;
         if (open === null || open.type !== "text") {
           for (const event of closeRows()) yield event;
           for (const event of beginBlock("text")) yield event;
         }
-        text += chunk;
         for (const event of appendOpen(chunk)) yield event;
       }
       function* consumeLine(line) {
@@ -6743,9 +7908,10 @@ function createStreamService(rt) {
         try {
           payload = JSON.parse(trimmed);
         } catch {
-          for (const event of emitText(cleanOutput(line))) yield event;
+          for (const event of emitText(cleanOutput(line), false)) yield event;
           return;
         }
+        observeOutput(turn.activity, payload);
         if (typeof payload?.session_id === "string" && payload.session_id !== "") {
           capturedNativeSessionId = payload.session_id;
         }
@@ -6849,6 +8015,10 @@ ${mark} \xB7 ${detail}`)) yield event;
           } else if (text.trim() === "" && typeof payload.result === "string" && payload.result !== "") {
             for (const event of emitText(cleanOutput(payload.result))) yield event;
           }
+          return;
+        }
+        if (payload?.type === "bridge.notice") {
+          yield* emitProcess("\u22EF " + payload.text);
           return;
         }
         if (payload?.type === "thread.started") {
@@ -6999,42 +8169,40 @@ ${mark} \xB7 ${detail}`)) yield event;
       }
       let retainedAcpSession = false;
       try {
-        if (tempDir !== void 0) mkdirSync3(tempDir, { recursive: true });
-        const savedImages = [];
+        const native = { provider: provider.id, images: [], files: [] };
         let prompt;
         try {
-          prompt = isDeltaAttempt ? await buildDeltaPrompt(attemptPlan.deltaMessages, {
+          mkdirSync4(tempDir, { recursive: true, mode: 448 });
+          const config = {
             cwd,
             includeSystemPrompt,
+            sessionInstructions,
+            skillCatalog,
             maxPromptChars,
+            native,
             attachments: attachmentsService(),
             images: acceptsImages,
             tempDir,
             translatePath,
             permissionMode,
-            savedImages,
             preserveToolLedger,
             handoff: attemptPlan.handoff
-          }) : await buildPrompt(options, {
-            cwd,
-            includeSystemPrompt,
-            maxPromptChars,
-            attachments: attachmentsService(),
-            images: acceptsImages,
-            tempDir,
-            translatePath,
-            permissionMode,
-            savedImages,
-            preserveToolLedger,
-            handoff: attemptPlan.handoff
-          });
+          };
+          if (harnessToolsEnabled) {
+            channel = createToolChannel(offered, turn.plan, config);
+            config.toolInstructions = channel.instructions;
+          }
+          const input = isDeltaAttempt ? attemptPlan.deltaMessages : options.messages;
+          const outgoing = oneTurnText ? [...input.slice(0, -1), { ...input.at(-1), content: oneTurnText }] : input;
+          prompt = isDeltaAttempt ? await buildDeltaPrompt(outgoing, config) : await buildPrompt({ ...options, messages: outgoing }, config);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           yield { type: "finish", reason: { kind: "error", failure: { message: `Could not build the prompt: ${message}`, code: "PROMPT_FAILED" } } };
           return;
         }
         const resumeCliOnly = isDeltaAttempt && attemptPlan.resumeEntry?.transport === "cli";
-        const useAcp = provider.acp === true && !resumeCliOnly;
+        const useAcp = !turn.signal.aborted && provider.acp === true && !resumeCliOnly;
+        let acpSubmitted = false;
         let acpProduced = false;
         if (useAcp) {
           const acpArgv = typeof provider.acpArgs === "function" ? [...provider.extraArgs, ...provider.acpArgs({ permissionMode, model: effectiveModel, effort: options.reasoningEffort })] : [...provider.extraArgs, "acp"];
@@ -7055,15 +8223,23 @@ ${mark} \xB7 ${detail}`)) yield event;
           usedTransport = "acp";
           const MAX_EMPTY_REPLY_CONTINUES = 2;
           const CONTINUE_PROMPT = "Continue and complete any remaining work, then provide your final reply to the user.";
-          let acpPrompt = prompt;
+          let acpPrompt = command?.acp ?? prompt;
           let emptyReplyContinues = 0;
           while (true) {
             for await (const event of activeAcpSession.runTurn({
               prompt: acpPrompt,
+              native: emptyReplyContinues === 0 ? native : void 0,
               model: effectiveModel,
               timeoutMs,
-              signal: options.signal,
+              signal: turn.signal,
               permissionMode,
+              approve: turn.approve,
+              activity: turn.activity,
+              ask: turn.web ? turn.activity?.ask : void 0,
+              nativeCommand: command?.acp,
+              onSubmitted: () => {
+                acpSubmitted = true;
+              },
               keepAlive: true
             })) {
               if (event.kind === "acp-session") {
@@ -7136,7 +8312,7 @@ ${stderrText.slice(-1500)}`}`,
                 failure = { message: networkWarning[1], code: "CLI_NETWORK_ERROR" };
               }
             }
-            if (!aborted && failure === void 0 && acpProduced && text.trim() === "" && activeAcpSession.isAlive() && emptyReplyContinues < MAX_EMPTY_REPLY_CONTINUES) {
+            if (!aborted && failure === void 0 && acpProduced && !command && text.trim() === "" && activeAcpSession.isAlive() && emptyReplyContinues < MAX_EMPTY_REPLY_CONTINUES) {
               emptyReplyContinues += 1;
               for (const chunk of emitProcess(`\u22EF ${provider.vendor} paused before replying, continuing (${emptyReplyContinues}/${MAX_EMPTY_REPLY_CONTINUES})...`)) yield chunk;
               acpPrompt = CONTINUE_PROMPT;
@@ -7148,12 +8324,12 @@ ${stderrText.slice(-1500)}`}`,
             acpPool.release(activeAcpSession);
             activeAcpSession = null;
           }
-          if (isDeltaAttempt && !emittedAnyOutput && !aborted && (failure !== void 0 || text.trim() === "")) {
+          if (!command && isDeltaAttempt && !acpSubmitted && !emittedAnyOutput && !aborted && (failure !== void 0 || text.trim() === "")) {
             acpPool.release(activeAcpSession);
             activeAcpSession = null;
             retryFullAfterFinally = true;
           } else {
-            const acpRefused = !isDeltaAttempt && !acpProduced && failure !== void 0 && (failure.code === "ACP_FAILED" || failure.code === "CLI_START_FAILED") && !aborted && failure.code !== "CLI_TIMEOUT";
+            const acpRefused = !isDeltaAttempt && !acpSubmitted && !acpProduced && failure !== void 0 && (failure.code === "ACP_FAILED" || failure.code === "CLI_START_FAILED") && !aborted && failure.code !== "CLI_TIMEOUT";
             if (acpRefused) {
               acpPool.release(activeAcpSession);
               activeAcpSession = null;
@@ -7163,26 +8339,52 @@ ${stderrText.slice(-1500)}`}`,
             }
           }
         }
-        const useLegacy = !retryFullAfterFinally && (!useAcp || !acpProduced && failure === void 0);
+        const useLegacy = !turn.signal.aborted && !aborted && !retryFullAfterFinally && (!useAcp || !command && !acpSubmitted && !acpProduced && failure === void 0);
         if (useLegacy) {
           usedTransport = "cli";
           const printTimeout = provider.printTimeout === true && timeoutMs > 2e3 ? `${Math.max(1, Math.round((timeoutMs - 2e3) / 1e3))}s` : void 0;
           const serviceTier = resolveServiceTier(provider, options.model, wslDistro);
           const resumeSessionId = resumeCliOnly ? attemptPlan.resumeEntry?.nativeSessionId : void 0;
           const persistSession = allowNative && resumeSessionId === void 0;
-          const argv = [
+          let input;
+          try {
+            input = headlessInput(provider, command?.claude ?? prompt, native, tempDir, translatePath);
+          } catch (error) {
+            yield { type: "finish", reason: { kind: "error", failure: { message: String(error), code: "PROMPT_FAILED" } } };
+            return;
+          }
+          const protocol = turn.codexServer ? codexTurn({
+            activity: turn.activity,
+            ask: turn.web ? turn.activity?.ask : void 0,
+            permissionMode,
+            command,
+            cwd,
+            model: effectiveModel,
+            prompt,
+            effort: options.reasoningEffort,
+            serviceTier,
+            imageFiles: native.images.map((image) => image.path),
+            resumeSessionId,
+            persistSession,
+            approve: turn.approve,
+            writableRoots: turn.writableRoots.map((path) => translatePath ? translatePath(path) : path)
+          }) : void 0;
+          const argv = protocol ? [...provider.extraArgs, "app-server", "--listen", "stdio://"] : [
             ...provider.extraArgs,
             ...provider.args(effectiveModel, prompt, {
               effort: options.reasoningEffort,
               serviceTier,
               printTimeout,
               permissionMode,
-              imageFiles: savedImages,
+              imageFiles: native.images.map((image) => image.path),
+              streamInput: input.streamInput,
+              approvalStdio: input.streamInput && turn.approvalStdio,
+              promptFile: input.promptFile,
               resumeSessionId,
               persistSession
             })
           ];
-          const stdinText = provider.promptOnStdin === true ? prompt : void 0;
+          const stdinText = protocol?.initial ?? input.stdinText;
           const cliExecTarget = wslDistro !== null ? {
             binPath: "wsl.exe",
             argv: [
@@ -7207,9 +8409,12 @@ ${stderrText.slice(-1500)}`}`,
             cwd: cliExecTarget.cwd,
             env: cliExecTarget.env,
             timeoutMs,
-            signal: options.signal,
+            signal: turn.signal,
             stdinText,
-            controller: cliController
+            controller: cliController,
+            protocol,
+            ask: turn.web ? turn.activity?.ask : void 0,
+            approve: input.streamInput && turn.approvalStdio ? turn.approve : void 0
           })) {
             if (event.kind === "data") {
               if (provider.streamJson === true) {
@@ -7221,7 +8426,7 @@ ${stderrText.slice(-1500)}`}`,
                 }
               } else {
                 const clean = cleanOutput(event.text);
-                for (const chunk of emitText(clean)) yield chunk;
+                for (const chunk of emitText(clean, false)) yield chunk;
               }
               if (thoughtTailer === null && streamConversationId !== null && typeof activeThoughtRoot === "string") {
                 thoughtTailer = createThoughtTailer(streamConversationId, activeThoughtRoot);
@@ -7256,6 +8461,9 @@ ${stderrText.slice(-1500)}`}`,
               failure = { message: `Could not start ${provider.vendor}: ${message}`, code: "CLI_START_FAILED" };
               continue;
             }
+            if (event.kind === "exit" && !aborted && protocol && !protocol.done && event.code === 0) {
+              failure = { message: "Codex app-server closed before the turn completed.", code: "CLI_FAILED" };
+            }
             if (event.kind === "exit" && !aborted && event.code !== 0) {
               const stderr = cleanOutput(event.stderr ?? "").trim();
               failure = {
@@ -7269,11 +8477,19 @@ ${stderr.slice(-1500)}`}`,
             for (const chunk of consumeLine(buffer)) yield chunk;
             buffer = "";
           }
-          if (isDeltaAttempt && !emittedAnyOutput && !aborted && (failure !== void 0 || text.trim() === "")) {
+          if (!command && isDeltaAttempt && !turn.asked && !protocol?.submitted && !emittedAnyOutput && !aborted && (failure !== void 0 || text.trim() === "")) {
             retryFullAfterFinally = true;
           }
         }
-        if (retryFullAfterFinally && attempt === 0) {
+        if (turn.signal.aborted) aborted = true;
+        if (turn.steered) {
+          sessionStore.invalidateVendor(dshSessionId, vendorKey);
+          yield* closeRows();
+          yield* emitNote("\u22EF \u5DF2\u6536\u5230\u63D2\u8BDD\uFF0C\u5F53\u524D CLI \u6B65\u9AA4\u5DF2\u4E2D\u65AD\u3002\u5DF2\u5B8C\u6210\u7684\u64CD\u4F5C\u53EF\u80FD\u4ECD\u7136\u751F\u6548\u3002");
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (!aborted && retryFullAfterFinally && attempt === 0) {
           sessionStore.invalidateVendor(dshSessionId, vendorKey);
           plan = sessionStore.planTurn({
             dshSessionId,
@@ -7288,8 +8504,11 @@ ${stderr.slice(-1500)}`}`,
           });
           continue;
         }
-        for (const event of endBlock()) yield event;
-        for (const event of flushNotes()) yield event;
+        if (command?.acp && acpSubmitted && !failure && !aborted && !text.trim()) yield* emitText("CLI \u547D\u4EE4\u5DF2\u5B8C\u6210\u3002", false);
+        const call = !command && !aborted && !failure && !turn.signal.aborted ? channel?.call() : void 0;
+        if (!call && channel?.pending && !failure && !aborted) yield* answer(channel.pending);
+        yield* closeRows();
+        if (call) yield* toolCallEvents(call, nextIndex++);
         if (!aborted) {
           const estimatedPromptChars = Math.max(prompt.length, Math.min(fullContextChars, maxPromptChars));
           const estimatedPromptTokens = Math.max(1, Math.ceil(estimatedPromptChars / 4));
@@ -7330,8 +8549,18 @@ ${stderr.slice(-1500)}`}`,
           };
           return;
         }
+        if (call) {
+          sessionStore.invalidateVendor(dshSessionId, vendorKey);
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
         if (dshSessionId !== null) {
-          const keepAcp = allowNative && usedTransport === "acp" ? activeAcpSession : null;
+          if (allowNative) {
+            const route = explicitWslDistro ? wslRouteFor(explicitWslDistro, provider.id) : provider.route;
+            turn.activity?.update({ nativeId: capturedNativeSessionId });
+            rt.terminalBindings.save(dshSessionId, route, hostCwd, text, capturedNativeSessionId);
+          }
+          const keepAcp = allowNative && usedTransport === "acp" && !(oneTurnText && isDefaultModel(options.model)) ? activeAcpSession : null;
           sessionStore.recordSuccess({
             dshSessionId,
             provider,
@@ -7344,6 +8573,7 @@ ${stderr.slice(-1500)}`}`,
             assistantText: text,
             transport: usedTransport,
             nativeSessionId: allowNative ? capturedNativeSessionId : null,
+            commands: turn.activity?.snapshot({}).commands,
             acpSession: keepAcp
           });
           retainedAcpSession = keepAcp !== null;
@@ -7486,9 +8716,9 @@ ${stderr.slice(-1500)}`}`,
 // plugins/cli-bridge/src/host/wsl-env.js
 import { spawn as spawn4 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
-import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync4, readdirSync as readdirSync3, readFileSync as readFileSync5, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync5, readdirSync as readdirSync3, readFileSync as readFileSync6, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync6 } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { dirname as dirname5, join as join12 } from "node:path";
+import { dirname as dirname5, join as join16 } from "node:path";
 function buildLinuxLoginShellCommand(binPath, loginArgs) {
   const binDir = posixDirname(binPath);
   const cmdParts = [shSingleQuote(binPath), ...(loginArgs ?? []).map(shSingleQuote)].join(" ");
@@ -7987,7 +9217,7 @@ ${verRun.err}`);
     try {
       const cutoff = Date.now() - 60 * 6e4;
       for (const entry of readdirSync3(dir)) {
-        const full = join12(dir, entry);
+        const full = join16(dir, entry);
         try {
           if (statSync3(full).mtimeMs < cutoff) rmSync3(full, { force: true });
         } catch {
@@ -8004,12 +9234,12 @@ ${verRun.err}`);
     const action = operation === "update" ? "Update" : "Sign in to";
     const title = operation === "update" ? "Update" : "Sign in";
     const completion = operation === "update" ? "Update finished. Click Refresh in DeepSeek Harness to check the CLI version." : "Sign-in finished. You can return to DeepSeek Harness.";
-    const loginDir = join12(tmpdir3(), "dsh-cli-bridge", "login");
-    mkdirSync4(loginDir, { recursive: true });
+    const loginDir = join16(tmpdir3(), "dsh-cli-bridge", "login");
+    mkdirSync5(loginDir, { recursive: true });
     sweepOldLoginScripts(loginDir);
     const stamp = `${provider.id}-${Date.now()}-${randomBytes3(3).toString("hex")}`;
     if (process.platform === "win32") {
-      const scriptPath2 = join12(loginDir, `login-${stamp}.ps1`);
+      const scriptPath2 = join16(loginDir, `login-${stamp}.ps1`);
       const psArgs = args.map(psSingleQuote).join(", ");
       const invokeLines = distro !== null ? [
         `$env:WSL_UTF8 = '1'`,
@@ -8046,7 +9276,7 @@ ${verRun.err}`);
         "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
         "}"
       ].join("\r\n");
-      writeFileSync3(scriptPath2, `\uFEFF${psScript}`, "utf8");
+      writeFileSync6(scriptPath2, `\uFEFF${psScript}`, "utf8");
       const launchCmd = `$argStr = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + ${psSingleQuote(scriptPath2)} + '"'; Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Normal`;
       const launch = await new Promise((resolveWait) => {
         let err = "";
@@ -8107,7 +9337,7 @@ ${verRun.err}`);
         if (launch.ok) return { status: "launched", terminal: "powershell" };
       }
     }
-    const scriptPath = join12(loginDir, `login-${stamp}.sh`);
+    const scriptPath = join16(loginDir, `login-${stamp}.sh`);
     const shCmd = [shSingleQuote(binPath), ...args.map(shSingleQuote)].join(" ");
     const binDir = dirname5(binPath);
     const shScript = [
@@ -8129,7 +9359,7 @@ ${verRun.err}`);
       "  read -r _dummy",
       "fi"
     ].join("\n");
-    writeFileSync3(scriptPath, shScript, "utf8");
+    writeFileSync6(scriptPath, shScript, "utf8");
     try {
       chmodSync(scriptPath, 448);
     } catch {
@@ -8457,6 +9687,7 @@ ${run.err}`);
 var inject = ["llm"];
 function apply(ctx, config) {
   const rt = createRuntimeContext(ctx, config);
+  rt.services.activity = createActivityStore();
   const stream = createStreamService(rt);
   const detection = createDetectionService(rt);
   const wslEnv = createWslEnvService(rt);
@@ -8484,6 +9715,7 @@ function apply(ctx, config) {
     }
     return () => {
       rt.sessionStore.clear();
+      rt.services.activity.clear();
       rt.probeCache.clear();
       rt.wslProbeCache.clear();
     };

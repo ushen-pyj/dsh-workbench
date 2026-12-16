@@ -1,4 +1,8 @@
 import { randomBytes } from 'node:crypto'
+import { homedir } from 'node:os'
+import { toWslUncPath } from '../../../../shared/wsl.js'
+import { grokCatalog } from './activity.js'
+import { terminalSession } from './terminal-session.js'
 import { createRequestAllowed, jsonResponse, readBody } from '../../../../shared/http.js'
 import { ROUTE_PATH } from './constants.js'
 
@@ -57,6 +61,28 @@ export function registerHttpRoute(rt) {
               ? payload.distro.trim()
               : null
 
+            if (payload?.action === 'cli-terminal') {
+              const terminal = await terminalSession(rt, payload)
+              jsonResponse(res, 200, { ok: true, nonce, terminal })
+              return
+            }
+            if (['cli-activity', 'cli-answer', 'cli-steer', 'cli-cancel-child'].includes(payload?.action)) {
+              const activity = await services.activity.handle(payload)
+              jsonResponse(res, 200, { ok: true, nonce, activity })
+              return
+            }
+            if (payload?.action === 'cli-catalog') {
+              const target = rt.resolveRoute(payload.route)
+              if (target?.provider.id !== 'grok' || !ctx.get('sessions')?.get(payload.sessionId)) {
+                jsonResponse(res, 400, { ok: false, error: 'Invalid Grok session' })
+                return
+              }
+              const linuxHome = rt.wslProbeCache.get(target.distro)?.home
+              const home = target.distro ? linuxHome && toWslUncPath(target.distro, linuxHome) : homedir()
+              const catalog = await grokCatalog([rt.sessionCwd(payload), home].filter(Boolean))
+              jsonResponse(res, 200, { ok: true, nonce, catalog })
+              return
+            }
             if (payload?.action === 'refresh') {
               if (targetDistro !== null) {
                 await services.wslEnv.refreshWslDistros()
