@@ -50,6 +50,12 @@ Supported out of the box:
   (`read-only` / `workspace` / `off`) + `--always-approve` plus ACP permission
   handling. Set `respectPermissionPresets: false` to keep every CLI at full
   access.
+- **CLI prompts** omit the Harness system and developer instructions, automatic
+  reminders (including the skill catalog), and bridge reply rules by default.
+  The CLI still receives conversation history, explicitly invoked skills,
+  attachments, workspace and permission context. Set `includeSystemPrompt: true`
+  to restore forwarding for all CLI Bridge routes. Other Harness providers
+  are unaffected.
 - **Capability chips per CLI.** Each card shows what that vendor actually
   supports (images, live steps, streaming, usage, permission mapping), and the
   settings page states plainly that skills, plugins and MCP servers belong to
@@ -200,7 +206,7 @@ The plugin row in `cordis.patch.yml` accepts (all optional):
     maxPromptChars: 120000     # transcript characters sent to the CLI
     contextWindow: 200000      # advertised context window
     maxOutputTokens: 32000     # advertised output cap
-    includeSystemPrompt: true  # forward the Harness system prompt
+    includeSystemPrompt: false # opt in to Harness prompts and automatic reminders
     estimateUsage: true        # character-based token estimates (real counters win)
     thoughts: true             # read the CLI's on-disk thought summary
     thoughtDir: null           # override ~/.gemini/antigravity-cli/brain

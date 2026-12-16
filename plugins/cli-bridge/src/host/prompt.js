@@ -65,8 +65,44 @@ export function hashMessages(messages) {
   return hash.digest('hex')
 }
 
+// DSH stores automatic context alongside real user messages. Keep the original
+// session immutable, including user-authored examples that quote reminder tags.
+const automaticSources = new Set(['runtime-context', 'skill-catalog', 'agent-instructions', 'time-context', 'latest-reminder'])
+
+function isReminder(text) {
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
+}
+
+export function selectCliMessages(messages, includeSystemPrompt = false) {
+  if (!Array.isArray(messages)) return []
+  if (includeSystemPrompt) return messages
+  const selected = []
+  for (const message of messages) {
+    if (!message || message.role === 'system' || message.role === 'developer') continue
+    const kind = message.source?.kind
+    if (message.role === 'user' && kind !== 'user' && kind !== 'skill-invocation') {
+      if (automaticSources.has(kind)) continue
+      // Older transcripts may lack source metadata. Only discard whole
+      // reminder blocks, never text embedded in a request or an attachment.
+      if (isReminder(message.content)) continue
+      if (Array.isArray(message.content)) {
+        const content = message.content.filter((block) => block?.type !== 'text' || !isReminder(block.text))
+        if (content.length === 0) continue
+        if (content.length !== message.content.length) {
+          selected.push({ ...message, content })
+          continue
+        }
+      }
+    }
+    selected.push(message)
+  }
+  return selected
+}
+
 /** Cheap character estimate of the full conversation context for occupancy reporting. */
-export function estimateMessagesChars(options, includeSystemPrompt = true) {
+export function estimateMessagesChars(options, includeSystemPrompt = false) {
   let chars = 0
   if (includeSystemPrompt && typeof options?.system === 'string') chars += options.system.length
   for (const message of options?.messages ?? []) {
@@ -411,9 +447,8 @@ export function formatPermissionSection(permissionMode) {
  * Build the full prompt string a vendor CLI receives for a fresh session or
  * cross-vendor handoff rebuild.
  *
- * A vendor CLI is itself an agent: it plans, reads files, and runs commands in
- * its own loop. It therefore receives the session transcript plus one
- * instruction, never the Harness tool catalogue.
+ * A vendor CLI runs its own agent loop. Only opt-in requests receive Harness
+ * workflow guidance alongside the transcript.
  */
 export async function buildPrompt(options, {
   cwd,
@@ -430,7 +465,7 @@ export async function buildPrompt(options, {
 }) {
   const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
   const imageSlots = []
-  const entries = formatTranscriptEntries(options.messages, {
+  const entries = formatTranscriptEntries(selectCliMessages(options.messages, includeSystemPrompt), {
     includeSystemPrompt,
     images,
     imageSlots,
@@ -458,13 +493,17 @@ export async function buildPrompt(options, {
   if (imageSection !== null) suffixSections.push(imageSection)
   const permSection = formatPermissionSection(permissionMode)
   if (permSection !== null) suffixSections.push(permSection)
-  suffixSections.push([
-    'DeepSeek Harness is routing one model turn to you.',
-    `Session workspace: ${cwd}`,
-    'Reply with the assistant message for this session, in the language of the last USER message.',
-    'Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.',
-    'If the request needs file edits or commands, do them in the session workspace.',
-  ].join('\n'))
+  if (includeSystemPrompt) {
+    suffixSections.push([
+      'DeepSeek Harness is routing one model turn to you.',
+      `Session workspace: ${cwd}`,
+      'Reply with the assistant message for this session, in the language of the last USER message.',
+      'Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.',
+      'If the request needs file edits or commands, do them in the session workspace.',
+    ].join('\n'))
+  } else if (cwd) {
+    suffixSections.push(`Session workspace: ${cwd}`)
+  }
 
   const overheadChars = [...prefixSections, ...suffixSections].join('\n\n').length + 4
   const transcriptBudget = Math.max(1000, limit - overheadChars)
@@ -498,7 +537,7 @@ export async function buildDeltaPrompt(deltaMessages, {
   handoff = null,
 }) {
   const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS
-  const list = Array.isArray(deltaMessages) ? deltaMessages : []
+  const list = selectCliMessages(deltaMessages, includeSystemPrompt)
   const hasInterveningTurns = handoff !== null || list.some((m) => m?.role === 'assistant' || m?.role === 'tool')
   const imageSlots = []
   let entries
@@ -541,12 +580,16 @@ export async function buildDeltaPrompt(deltaMessages, {
   if (imageSection !== null) suffixSections.push(imageSection)
   const permSection = formatPermissionSection(permissionMode)
   if (permSection !== null) suffixSections.push(permSection)
-  suffixSections.push([
-    'DeepSeek Harness is continuing this session with one model turn.',
-    `Session workspace: ${cwd}`,
-    'Reply with the assistant message for this session, in the language of the latest user request.',
-    'Do not echo headers or transcripts, and do not ask interactive follow-up questions.',
-  ].join('\n'))
+  if (includeSystemPrompt) {
+    suffixSections.push([
+      'DeepSeek Harness is continuing this session with one model turn.',
+      `Session workspace: ${cwd}`,
+      'Reply with the assistant message for this session, in the language of the latest user request.',
+      'Do not echo headers or transcripts, and do not ask interactive follow-up questions.',
+    ].join('\n'))
+  } else if (cwd) {
+    suffixSections.push(`Session workspace: ${cwd}`)
+  }
 
   const overheadChars = [...prefixSections, ...suffixSections].join('\n\n').length + 4
   const bodyBudget = Math.max(1000, limit - overheadChars)

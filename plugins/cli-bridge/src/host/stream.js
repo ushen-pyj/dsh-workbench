@@ -21,7 +21,7 @@ import {
   shortValue,
 } from './tool-summary.js'
 import { installCommandFor, isDefaultModel, pathDirs, runCli, shSingleQuote, whichSync } from './process.js'
-import { buildDeltaPrompt, buildPrompt, estimateMessagesChars, hashText } from './prompt.js'
+import { buildDeltaPrompt, buildPrompt, estimateMessagesChars, hashText, selectCliMessages } from './prompt.js'
 import { quickDetect } from './providers.js'
 
 // agy sends this warning as assistant text and still returns ACP end_turn.
@@ -180,9 +180,11 @@ export function createStreamService(rt) {
       ? options.sessionId.trim()
       : null
     const allowNative = nativeSessionsEnabled && provider.nativeSession === true && dshSessionId !== null
-    const messages = Array.isArray(options?.messages) ? options.messages : []
+    // Changing DSH snapshots must not invalidate a native CLI session or count
+    // toward the CLI's estimated context when they aren't sent.
+    const messages = selectCliMessages(options?.messages, includeSystemPrompt)
     const systemHash = includeSystemPrompt ? hashText(typeof options?.system === 'string' ? options.system : '') : ''
-    const fullContextChars = estimateMessagesChars(options, includeSystemPrompt)
+    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt)
     const vendorKey = sessionStore.vendorKeyOf(provider.id, wslDistro)
     const translatePath = wslDistro !== null ? (file) => toWslLinuxPath(wslDistro, file) : null
     const activeThoughtRoot = provider.thoughtSummaries === true

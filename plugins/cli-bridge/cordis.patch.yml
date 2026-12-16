@@ -9,7 +9,7 @@
 #         maxPromptChars: 120000     # transcript characters sent to the CLI
 #         contextWindow: 200000      # advertised context window
 #         maxOutputTokens: 32000     # advertised output cap
-#         includeSystemPrompt: true  # forward the Harness system prompt
+#         includeSystemPrompt: false # opt in to Harness prompts and automatic reminders
 #         estimateUsage: true        # character-based token estimates (real CLI counters win)
 #         thoughts: true             # read the CLI's on-disk thought summary (~/.gemini/antigravity-cli/brain)
 #         thoughtDir: null           # override that directory

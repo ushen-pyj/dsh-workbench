@@ -96,7 +96,7 @@ export function createRuntimeContext(ctx, config) {
     return true
   }
 
-  const includeSystemPrompt = cfg.includeSystemPrompt !== false
+  const includeSystemPrompt = cfg.includeSystemPrompt === true
   const strictWorkspaceIsolation = cfg.strictWorkspaceIsolation !== false
   const nativeSessionsEnabled = cfg.nativeSessions !== false
   const preserveToolLedger = cfg.preserveToolLedger !== false

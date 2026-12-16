@@ -4823,7 +4823,36 @@ function hashMessages(messages) {
   }
   return hash.digest("hex");
 }
-function estimateMessagesChars(options, includeSystemPrompt = true) {
+var automaticSources = /* @__PURE__ */ new Set(["runtime-context", "skill-catalog", "agent-instructions", "time-context", "latest-reminder"]);
+function isReminder(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  return trimmed.startsWith("<system-reminder>") && trimmed.endsWith("</system-reminder>");
+}
+function selectCliMessages(messages, includeSystemPrompt = false) {
+  if (!Array.isArray(messages)) return [];
+  if (includeSystemPrompt) return messages;
+  const selected = [];
+  for (const message of messages) {
+    if (!message || message.role === "system" || message.role === "developer") continue;
+    const kind = message.source?.kind;
+    if (message.role === "user" && kind !== "user" && kind !== "skill-invocation") {
+      if (automaticSources.has(kind)) continue;
+      if (isReminder(message.content)) continue;
+      if (Array.isArray(message.content)) {
+        const content = message.content.filter((block) => block?.type !== "text" || !isReminder(block.text));
+        if (content.length === 0) continue;
+        if (content.length !== message.content.length) {
+          selected.push({ ...message, content });
+          continue;
+        }
+      }
+    }
+    selected.push(message);
+  }
+  return selected;
+}
+function estimateMessagesChars(options, includeSystemPrompt = false) {
   let chars = 0;
   if (includeSystemPrompt && typeof options?.system === "string") chars += options.system.length;
   for (const message of options?.messages ?? []) {
@@ -5134,7 +5163,7 @@ async function buildPrompt(options, {
 }) {
   const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
   const imageSlots = [];
-  const entries = formatTranscriptEntries(options.messages, {
+  const entries = formatTranscriptEntries(selectCliMessages(options.messages, includeSystemPrompt), {
     includeSystemPrompt,
     images,
     imageSlots,
@@ -5162,13 +5191,17 @@ ${boundedSystem}
   if (imageSection !== null) suffixSections.push(imageSection);
   const permSection = formatPermissionSection(permissionMode);
   if (permSection !== null) suffixSections.push(permSection);
-  suffixSections.push([
-    "DeepSeek Harness is routing one model turn to you.",
-    `Session workspace: ${cwd}`,
-    "Reply with the assistant message for this session, in the language of the last USER message.",
-    "Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.",
-    "If the request needs file edits or commands, do them in the session workspace."
-  ].join("\n"));
+  if (includeSystemPrompt) {
+    suffixSections.push([
+      "DeepSeek Harness is routing one model turn to you.",
+      `Session workspace: ${cwd}`,
+      "Reply with the assistant message for this session, in the language of the last USER message.",
+      "Do not echo the transcript, do not print section headers, and do not ask interactive follow-up questions.",
+      "If the request needs file edits or commands, do them in the session workspace."
+    ].join("\n"));
+  } else if (cwd) {
+    suffixSections.push(`Session workspace: ${cwd}`);
+  }
   const overheadChars = [...prefixSections, ...suffixSections].join("\n\n").length + 4;
   const transcriptBudget = Math.max(1e3, limit - overheadChars);
   const transcriptText = trimTranscriptEntries(entries, transcriptBudget);
@@ -5192,7 +5225,7 @@ async function buildDeltaPrompt(deltaMessages, {
   handoff = null
 }) {
   const limit = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? maxPromptChars : DEFAULT_MAX_PROMPT_CHARS;
-  const list = Array.isArray(deltaMessages) ? deltaMessages : [];
+  const list = selectCliMessages(deltaMessages, includeSystemPrompt);
   const hasInterveningTurns = handoff !== null || list.some((m) => m?.role === "assistant" || m?.role === "tool");
   const imageSlots = [];
   let entries;
@@ -5229,12 +5262,16 @@ async function buildDeltaPrompt(deltaMessages, {
   if (imageSection !== null) suffixSections.push(imageSection);
   const permSection = formatPermissionSection(permissionMode);
   if (permSection !== null) suffixSections.push(permSection);
-  suffixSections.push([
-    "DeepSeek Harness is continuing this session with one model turn.",
-    `Session workspace: ${cwd}`,
-    "Reply with the assistant message for this session, in the language of the latest user request.",
-    "Do not echo headers or transcripts, and do not ask interactive follow-up questions."
-  ].join("\n"));
+  if (includeSystemPrompt) {
+    suffixSections.push([
+      "DeepSeek Harness is continuing this session with one model turn.",
+      `Session workspace: ${cwd}`,
+      "Reply with the assistant message for this session, in the language of the latest user request.",
+      "Do not echo headers or transcripts, and do not ask interactive follow-up questions."
+    ].join("\n"));
+  } else if (cwd) {
+    suffixSections.push(`Session workspace: ${cwd}`);
+  }
   const overheadChars = [...prefixSections, ...suffixSections].join("\n\n").length + 4;
   const bodyBudget = Math.max(1e3, limit - overheadChars);
   const bodyText = trimTranscriptEntries(entries, bodyBudget);
@@ -5490,7 +5527,7 @@ function createRuntimeContext(ctx, config) {
     if (modelCacheFile !== null) writeModelCache(modelCache, modelCacheFile);
     return true;
   }
-  const includeSystemPrompt = cfg.includeSystemPrompt !== false;
+  const includeSystemPrompt = cfg.includeSystemPrompt === true;
   const strictWorkspaceIsolation = cfg.strictWorkspaceIsolation !== false;
   const nativeSessionsEnabled = cfg.nativeSessions !== false;
   const preserveToolLedger = cfg.preserveToolLedger !== false;
@@ -6588,9 +6625,9 @@ function createStreamService(rt) {
     const permissionMode = permissionModeOf(options);
     const dshSessionId = typeof options?.sessionId === "string" && options.sessionId.trim() !== "" ? options.sessionId.trim() : null;
     const allowNative = nativeSessionsEnabled && provider.nativeSession === true && dshSessionId !== null;
-    const messages = Array.isArray(options?.messages) ? options.messages : [];
+    const messages = selectCliMessages(options?.messages, includeSystemPrompt);
     const systemHash = includeSystemPrompt ? hashText(typeof options?.system === "string" ? options.system : "") : "";
-    const fullContextChars = estimateMessagesChars(options, includeSystemPrompt);
+    const fullContextChars = estimateMessagesChars({ system: options.system, messages }, includeSystemPrompt);
     const vendorKey = sessionStore.vendorKeyOf(provider.id, wslDistro);
     const translatePath = wslDistro !== null ? (file) => toWslLinuxPath(wslDistro, file) : null;
     const activeThoughtRoot = provider.thoughtSummaries === true ? wslDistro !== null ? wslProbeCache.get(wslDistro)?.home ? toWslUncPath(wslDistro, `${wslProbeCache.get(wslDistro).home}/.gemini/antigravity-cli/brain`) : null : thoughtRoot : null;
